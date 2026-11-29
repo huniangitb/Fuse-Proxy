@@ -10,8 +10,10 @@ V4 起模块只有后端形态、规则引擎内建，故本套件覆盖：
   6. 旧哈希格式 ban 自愈（内容哈希校验弃用后的迁移）
   7. A23-2 首 stat 失败即放弃本轮加载（不得带着未初始化的 st2 继续跑完
      整个「读文件 + memfd + dlopen」流程再误报「在读取期间被写入」）
+  8. 安装期 .so 稳定性竞态只记 WARN 不记 ERROR（旧实现误报“校验未通过”
+     并把瞬时延迟当坏模块，本例监听 UDS 日志帧判别）
 """
-import subprocess, os, sys, time, shutil
+import subprocess, os, sys, time, shutil, socket, threading
 from pathlib import Path
 
 HERE   = Path(__file__).resolve().parent
@@ -23,6 +25,8 @@ CONF   = "/tmp/fuse_mod_test/injector.conf"  # 本套件 BASE 内，勿与其他
 DAEMON = os.environ.get("FUSE_DAEMON") or os.path.abspath(
     os.path.join(HERE, "..", "build_gnu", "fuse_daemon"))
 MODULE = "backend_bad"
+LOG_SOCKET_NAME = "nsp_log_socket"  # 抽象 UDS，权威在 include/common.h
+RACE_ARM = "/tmp/fuse_mod_test/race_arm"
 
 PASS = 0; FAIL = 0; ERRS = []
 def ok(d): global PASS; PASS += 1; print(f"  ✅ {d}")
@@ -49,6 +53,7 @@ STAT_SHIM_SRC = r"""
 #include <sys/mman.h>
 #include <sys/stat.h>
 #include <time.h>
+#include <unistd.h>
 
 static int (*real_stat64)(const char*, struct stat64*) = NULL;
 static int (*real_stat)(const char*, struct stat*) = NULL;
@@ -126,6 +131,29 @@ int memfd_create(const char* name, unsigned int flags) {
     if (!real_memfd) real_memfd = dlsym(RTLD_NEXT, "memfd_create");
     if (in_deny_window()) note("MEMFD_AFTER_DENY", name);
     return real_memfd(name, flags);
+}
+
+/* A23-3：module_prepare 的 0.5s 稳定性窗口就是一次 usleep(500000)。
+   Python 在触发热重载前 arm 后，这里在 sleep 期间把 .so 截断再写回，
+   使紧随其后的 st2 与 st1 必然不一致（旧实现→.ERROR，新实现→仅 WARN）。 */
+int usleep(useconds_t usec) {
+    static int (*real_usleep)(useconds_t) = NULL;
+    if (!real_usleep) real_usleep = dlsym(RTLD_NEXT, "usleep");
+    const char* arm = getenv("NSP_TEST_RACE_ARM");
+    const char* so = getenv("NSP_TEST_RACE_SO");
+    if (arm && so && usec >= 400000) {
+        struct stat a;
+        if (stat(arm, &a) == 0) {
+            FILE* f = fopen(so, "r+b");
+            if (f) {
+                fseek(f, 0, SEEK_END);
+                long n = ftell(f);
+                if (n > 16) { ftruncate(fileno(f), n / 2); note("RACE_TRUNC", so); }
+                fclose(f);
+            }
+        }
+    }
+    return real_usleep ? real_usleep(usec) : 0;
 }
 """
 
@@ -300,6 +328,58 @@ def backend_serves(timeout=10.0):
         return os.path.isdir(f"{MNT}/0/bhealth")
     except OSError:
         return False
+
+def log_capture_start():
+    """监听 daemon 日志抽象 UDS，把 LOG_SYS 帧累积到内存缓冲区（不落盘）。
+
+    与 A23-2 的垫片事件互补：这里专抓 ERROR 文案。
+    """
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(("\0" + LOG_SOCKET_NAME).encode())
+    srv.listen(8)
+    srv.settimeout(0.3)
+    buf = bytearray()
+    lock = threading.Lock()
+    stop_flag = [False]
+
+    def accept_loop():
+        while not stop_flag[0]:
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                conn.settimeout(0.3)
+                while not stop_flag[0]:
+                    try:
+                        chunk = conn.recv(65536)
+                    except socket.timeout:
+                        continue
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    with lock:
+                        buf.extend(chunk)
+
+    t = threading.Thread(target=accept_loop, daemon=True)
+    t.start()
+    return (srv, t, buf, lock, stop_flag)
+
+
+def log_capture_stop(cap):
+    srv, t, buf, lock, stop = cap
+    stop[0] = True
+    try:
+        srv.close()
+    except OSError:
+        pass
+    t.join(timeout=2)
+    with lock:
+        return bytes(buf).decode("utf-8", "replace")
+
 
 def run_case(label, body, extra_env=None):
     print(f"\n── {label} ──")
@@ -539,6 +619,75 @@ def main():
                             "NSP_TEST_SHIM_LOG": STAT_SHIM_LOG})
     else:
         fail("stat 垫片不可用", "无法验证 A23-2（cc 缺失？）")
+
+    # ── 8. 安装期稳定性竞态：瞬时延迟不得被记成 ERROR“校验未通过” ──
+    def case8(p, m):
+        """A23-3：.so 在 0.5s 稳定性窗口内被截断 → 只记 WARN，不记 ERROR。
+
+        判别信号两条：
+          - 垫片事件：`RACE_TRUNC` 证明 usleep(500000) 期间 .so 被截断；
+          - UDS 日志：旧实现热重载路径会发 LOG_SYS:3 “校验未通过”，新实现
+            只保留 WARN。
+        arm 文件在模块首次加载完成后才写，保证截断只发生在热重载窗口。
+        """
+        so = ROOT / "build_gnu" / f"{MODULE}.so"
+        try:
+            os.remove(RACE_ARM)
+        except OSError:
+            pass
+        try:
+            os.remove(STAT_SHIM_LOG)
+        except OSError:
+            pass
+        deadline = time.time() + 25
+        while time.time() < deadline and memfd_count(p, MODULE) == 0:
+            time.sleep(0.5)
+        if memfd_count(p, MODULE) == 0:
+            return fail("前置", "模块未先加载，无法做热重载判别")
+        Path(RACE_ARM).write_text("armed\n")
+        # 触发热重载：touch 已加载模块的 .so（mtime 变化 + 子目录事件）
+        target = Path(MODDIR) / MODULE / f"{MODULE}.so"
+        os.utime(target, None)
+        # 热重载扫描里的 usleep(500000) 会截断 .so，st2 必然与 st1 不一致
+        deadline = time.time() + 25
+        while time.time() < deadline and memfd_count(p, MODULE) > 0:
+            time.sleep(0.5)
+        try:
+            events = Path(STAT_SHIM_LOG).read_text(errors="replace")
+        except OSError:
+            events = ""
+        ok("稳定性窗口内 .so 被截断（判别用例非空转）") if "RACE_TRUNC" in events else fail(
+            "未截断 .so", f"事件: {events!r}（垫片/时序问题，非产品缺陷）")
+        # 恢复有效文件，等下一次扫描重新加载
+        put_so(so, MODULE)
+        deadline = time.time() + 25
+        while time.time() < deadline and memfd_count(p, MODULE) == 0:
+            time.sleep(0.5)
+        ok("瞬时竞态后模块最终恢复加载") if memfd_count(p, MODULE) > 0 else fail(
+            "竞态后未恢复", "模块 25s 内未重新加载")
+
+    if build_stat_shim():
+        try:
+            os.remove(STAT_SHIM_LOG)
+        except OSError:
+            pass
+        preload = ":".join(p for p in (asan_runtime_path(),
+                                       os.environ.get("LD_PRELOAD", ""), STAT_SHIM_SO) if p)
+        cap = log_capture_start()
+        try:
+            run_case("8. 安装期稳定性竞态不误报校验失败", case8,
+                     extra_env={"LD_PRELOAD": preload,
+                                "NSP_TEST_RACE_ARM": RACE_ARM,
+                                "NSP_TEST_RACE_SO": str(Path(MODDIR) / MODULE / f"{MODULE}.so"),
+                                "NSP_TEST_SHIM_LOG": STAT_SHIM_LOG})
+        finally:
+            uaddr_logs = log_capture_stop(cap)
+        ok("UDS 日志链路非空（判别非空转）") if "热重载" in uaddr_logs else fail(
+            "UDS 未收到日志帧", f"缓冲区: {uaddr_logs[-300:]!r}（判别会退化为假绿）")
+        ok("瞬时稳定性失败未记 ERROR 校验未通过") if "校验未通过" not in uaddr_logs else fail(
+            "瞬时失败被误报为校验失败", f"UDS 日志: {uaddr_logs[-500:]!r}")
+    else:
+        fail("stat 垫片不可用", "无法验证 A23-3（cc 缺失？）")
 
     print(f"\n═══════════════════════════════════════")
     print(f"[{time.strftime('%H:%M:%S')}] 测试完成 | ✅ {PASS} 通过 | ❌ {FAIL} 失败 | 共 {PASS+FAIL}")
