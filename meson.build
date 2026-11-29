@@ -189,6 +189,9 @@ else
       fuse_lib = fuse3_sp.get_variable('libfuse_dep')
       fuse_inc = []
       compat_inc = include_directories('compat')
+      # GNU 子模块构建：通知源码改引子模块的 fuse_kernel.h（系统 linux/fuse.h
+      # 在 Ubuntu 24.04 上太旧，缺 FUSE_DEV_IOC_BACKING_OPEN 等定义）。
+      add_project_arguments('-DNSP_LIBFUSE_SUBPROJECT=1', language: 'c')
     endif
   endif
 

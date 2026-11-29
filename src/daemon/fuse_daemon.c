@@ -68,10 +68,12 @@ extern void fuse_disable_copy_file_range(struct fuse *f) __attribute__((weak));
 #include "module_loader.h"
 #include <fuse3/fuse_log.h>
 /* 透传 ABI：Android 用定制 libfuse 的 fuse_kernel.h（含 V0/V1/V2 旧式 ioctl 与
-   fuse_passthrough_out_v0）；GNU 用系统官方 libfuse——fuse_kernel.h 不随系统包安装，
-   改引内核 UAPI <linux/fuse.h>（提供 FUSE_DEV_IOC_BACKING_OPEN/BACKING_CLOSE 与
-   fuse_backing_map）。 */
-#ifdef TARGET_ANDROID
+   fuse_passthrough_out_v0）；GNU 默认用系统官方 libfuse——fuse_kernel.h 不随系统包
+   安装，改引内核 UAPI <linux/fuse.h>（提供 FUSE_DEV_IOC_BACKING_OPEN/BACKING_CLOSE
+   与 fuse_backing_map）。GNU 改用仓库内 libfuse 子模块时（NSP_LIBFUSE_SUBPROJECT，
+   见 meson.build），系统头可能过旧（Ubuntu 24.04 的 linux-libc-dev 6.8 没有
+   backing_open 系列定义），此时统一用子模块的 fuse_kernel.h（compat 转发头）。 */
+#if defined(TARGET_ANDROID) || defined(NSP_LIBFUSE_SUBPROJECT)
 #include <fuse3/fuse_kernel.h>
 #else
 #include <linux/fuse.h>

@@ -417,6 +417,12 @@ env -u PYTHONPATH -u BASH_ENV PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin
   `git rev-list --count HEAD`（当前分支提交数，递增整数），`-v` 被忽略；旧版把
   `version` 写成 40 位提交哈希，必失败。改动 `scripts/pack-module.sh` 或跑打包后
   用户看到的版本不对，先跑本套件。
+- **R17 CI 构建环境契约**：`tests/test_build_scripts.py` 断言 `module-template/`
+  含 `pack-module.sh` 所需的静态文件与空目录占位（git 不跟踪空目录，`conf/` 缺
+  会让 CI 打包报 `No such file or directory`）；并断言 GNU 子模块构建时
+  `meson.build` 定义 `NSP_LIBFUSE_SUBPROJECT`、`fuse_daemon.c` 改引子模块
+  `fuse_kernel.h`（Ubuntu 24.04 的 linux-libc-dev 6.8 缺 `FUSE_DEV_IOC_BACKING_OPEN`）。
+  改 `meson.build`、`src/daemon/fuse_daemon.c` 或模板增删静态文件时跑本套件。
 
 内存验收：`meson setup build_asan2 -Dtarget_os=gnu -Denable_debug=true -Db_sanitize=address,undefined`（等价 `-Dwith_asan=true -Dwith_ubsan=true`）。**sanitizer 标志必须同时进编译与链接**——只进 `link_flags` 会「链接了运行时但零插桩」，核对方式：`compile_commands.json` 里每条命令都含 `-fsanitize`（`-Dwith_asan/with_ubsan` 仅在 `enable_debug=true` 下生效，release 下给出 warning 并忽略）。
 

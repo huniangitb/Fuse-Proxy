@@ -559,11 +559,12 @@ SUITE_MAP = [
 
     # 构建脚本：build-libssh2 的输出目录白名单（脚本末尾对 $OUT 执行 rm -rf，
     # 误传 / 或 $HOME 会整目录删除）；pack-module 的非发布版本号口径（提交数，
-    # 而非哈希）。两件事都在本套件，改动任一脚本都要跑。
+    # 而非哈希）；GNU 子模块构建的 fuse_kernel.h 契约。改动任一文件都要跑。
     (("test_build_scripts.py",),
-     ("scripts/build-libssh2-android.sh", "scripts/pack-module.sh"),
+     ("scripts/build-libssh2-android.sh", "scripts/pack-module.sh",
+      "meson.build", "src/daemon/fuse_daemon.c"),
      (),
-     "构建脚本硬化（危险路径白名单 + pack 版本号为提交数）"),
+     "构建脚本硬化（危险路径白名单 + pack 版本号 + 库来源契约）"),
 
     # 配置重载的 inotify 过滤：CONFIG_DIR 里还有别的工具维护的文件（包名对照表
     # list.config），旧实现的子串匹配把它当成配置文件，每写一次就整份重载。

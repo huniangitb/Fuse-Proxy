@@ -253,8 +253,27 @@ def check_module_template():
           "缺 " + "、".join(missing_dirs))
 
 
+def check_gnu_subproject_header_contract():
+    """GNU + 子模块 libfuse 必须让源码改引子模块的 fuse_kernel.h。
+
+    Ubuntu 24.04 的 linux-libc-dev 6.8 没有 FUSE_DEV_IOC_BACKING_OPEN
+    等定义；CI 用 -Dlibfuse_source=subproject 构建。若 meson 不定义
+    NSP_LIBFUSE_SUBPROJECT，fuse_daemon.c 会走 <linux/fuse.h> 而编译失败。
+    两端各断言一处“开关 + 分支”，防止只改一半。
+    """
+    meson = open(os.path.join(ROOT, "meson.build"), encoding="utf-8").read()
+    src = open(os.path.join(ROOT, "src", "daemon", "fuse_daemon.c"),
+               encoding="utf-8").read()
+    check("meson 在 libfuse 子模块分支定义 NSP_LIBFUSE_SUBPROJECT",
+          "'-DNSP_LIBFUSE_SUBPROJECT=1'" in meson)
+    check("fuse_daemon 在子模块构建时改引子模块 fuse_kernel.h",
+          "defined(NSP_LIBFUSE_SUBPROJECT)" in src and
+          "#include <fuse3/fuse_kernel.h>" in src)
+
+
 def main():
     check_module_template()
+    check_gnu_subproject_header_contract()
     check_script_exec_bits()
     with tempfile.TemporaryDirectory(prefix="pack_version_") as tmp:
         check_pack_version(tmp, SCRIPT_ROOT)
