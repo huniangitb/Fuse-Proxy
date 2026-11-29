@@ -252,6 +252,13 @@ static void module_reject_after_init(const char* name, void* h, const NspModuleI
    均已回收，见 module_prepare_reject）。
    设计：热重载"先验后换"——先加载校验新模块，通过才卸载旧模块并登记，
    校验失败保留内存中的旧模块。 */
+/* module_prepare 的返回值分两类：
+   MODULE_PREPARE_TRANSIENT —— 文件正被写入/不可 stat，扫描层只保留 WARN 并
+      等下一次扫描重试，绝不打 ERROR“校验未通过”（安装期 cp 与 inotify 扫描
+      竞态的现场）；其余负值 —— 真实校验/初始化失败，保留旧模块并按既有
+      语义记 ERROR。 */
+#define MODULE_PREPARE_TRANSIENT (-1)
+
 static int module_prepare(const char* name, void** h_out, NspModuleInfo* info_out,
                           int* mfd_out) {
     char so_path[PATH_MAX];
@@ -270,13 +277,13 @@ static int module_prepare(const char* name, void** h_out, NspModuleInfo* info_ou
        稳定性块，stat 失败时 st2 保持未初始化却在下方与 st3 比较（UB）。 */
     if (stat(so_path, &st1) != 0) {
         LOG_WRN("模块 %s 的 .so 尚不可 stat（%s），放弃本轮加载", name, strerror(errno));
-        return -1;
+        return MODULE_PREPARE_TRANSIENT;
     }
     usleep(500000);
     if (stat(so_path, &st2) != 0 || st1.st_size != st2.st_size ||
         st1.st_mtime != st2.st_mtime) {
         LOG_WRN("模块 %s 的 .so 正在写入（大小/时间不稳定），延迟加载", name);
-        return -1;
+        return MODULE_PREPARE_TRANSIENT;
     }
     /* **从内存副本加载**（memfd + /proc/self/fd）：模块一旦加载，其映像就只属于
        本进程，磁盘上那份文件无论被原子替换还是**就地覆盖**（truncate + 重写）都
@@ -333,7 +340,7 @@ static int module_prepare(const char* name, void** h_out, NspModuleInfo* info_ou
          st3.st_mtim.tv_nsec != st2.st_mtim.tv_nsec)) {
         LOG_WRN("模块 %s 的 .so 在读取期间被写入，放弃本次加载", name);
         close(mfd);
-        return -1;
+        return MODULE_PREPARE_TRANSIENT;
     }
     char fdp[64];
     snprintf(fdp, sizeof fdp, "/proc/self/fd/%d", mfd);
@@ -1209,7 +1216,16 @@ static bool module_scan_diff(void) {
                 void* nh = NULL;
                 NspModuleInfo ninfo;
                 int nmfd = -1;
-                if (module_prepare(present[p], &nh, &ninfo, &nmfd) != 0) {
+                int prc = module_prepare(present[p], &nh, &ninfo, &nmfd);
+                if (prc != 0) {
+                    if (prc == MODULE_PREPARE_TRANSIENT) {
+                        /* 安装期拷贝/替换 .so 与 inotify 扫描撞车：稳定性窗口
+                           观测到文件在变，本模块自己已记 WARN，这里不得再记
+                           ERROR“校验未通过”误导为坏模块；仍置 pending 等待
+                           下一次扫描。 */
+                        pending = true;
+                        continue;
+                    }
                     LOG_ERR("模块 %s 校验未通过，保留内存中的旧模块", present[p]);
                     /* 未落 ban = 瞬时失败（拷贝中途），定时重试；已落 ban =
                        永久拒绝，等文件变化事件 */
