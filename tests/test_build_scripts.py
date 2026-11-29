@@ -1,22 +1,30 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""构建脚本危险路径硬化判别（build-libssh2-android.sh 的输出目录白名单）。
+"""构建脚本硬化判别。
 
-背景：脚本末尾会对输出目录执行 rm -rf，而 rm 只保护 /（--preserve-root），
-不保护 $HOME、用户数据目录或项目根。旧实现只拒绝「项目源码树内」的路径：
-把 "$HOME" 当输出目录会一路走到 rm -rf "$HOME"（参数传错一次即整目录删除）。
+A. build-libssh2-android.sh 的输出目录白名单：脚本末尾对输出目录执行 rm -rf，
+   而 rm 只保护 /（--preserve-root），不保护 $HOME、用户数据目录或项目根。
+   旧实现只拒绝「项目源码树内」的路径：把 "$HOME" 当输出目录会一路走到
+   rm -rf "$HOME"（参数传错一次即整目录删除）。
 
-本套件用**假 HOME + PATH 桩**验证（不碰真实 $HOME、不删任何真实路径）：
+B. pack-module.sh 的非发布版本号：旧版把 module.prop version 写成 40 位提交哈希，
+   用户不易读；现改为 git rev-list --count HEAD（当前分支提交数，递增整数），
+   与 versionCode 同源。
+
+本套件用**假 HOME + PATH 桩 + 最小模块骨架**验证（不碰真实 $HOME、不删真实路径）：
 
 1. 危险参数（空串、/、$HOME、项目根、无 sftp/fuse-proxy-android 前缀、源码树内）
    必须在**任何 rm / 构建动作之前**被拒：退出码非 0、stderr 含拒绝原因、
    rm 桩与 cmake 桩均未被调用；
 2. 合法输出目录仍能走完全流程（正对照，防止「一律拒绝」的假绿）：
    cmake 桩被调用、rm 桩恰好收到该路径、产物落到该目录。
+3. pack-module.sh 在最小骨架上跑通后，输出打印的“版本号”、module.prop 的
+   version/versionCode 都等于当前分支提交数（纯十进制），且非发布 -v 被忽略。
 
-判别性：旧脚本对本套件的「空串 / $HOME」两条不做拒绝，会调用 rm（桩记录到危险
-路径），故必失败。复验命令（把旧脚本放进一个独立假根，避免它真的把仓库当输出
-目录）：
+判别性：旧脚本对 A 的「空串 / $HOME」两条不做拒绝，会调用 rm（桩记录到危险
+路径），故必失败；旧 pack-module 把 version 写成提交哈希，B 的「十进制整数」
+与「等于提交数」断言必失败，即使传 -v 999 也无效。复验命令（把旧脚本放进独立
+假根）：
 
     mkdir -p /tmp/oldroot/scripts
     git show HEAD:scripts/build-libssh2-android.sh \
@@ -29,6 +37,7 @@
 """
 
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -114,6 +123,87 @@ def read_log(log):
         return ""
 
 
+def check_pack_version(tmp, repo_root, git_root=None):
+    """pack-module 的非发布 version 必须是当前分支提交数（递增整数），不是哈希。
+
+    判别性：旧版把 module.prop version 写成 git rev-parse HEAD（40 位十六进制），
+    对同一脚本喂 -v 999 也照样写哈希。本用例用最小骨架 + 构建目录，跑一次脚本
+    即断言输出里的“版本号”、module.prop 的 version 与 git rev-list --count HEAD
+    三者一致且是十进制整数，且非发布 -v 仍被忽略。
+    """
+    pack = os.path.join(repo_root, "scripts", "pack-module.sh")
+    git_count = subprocess.run(
+        ["git", "rev-list", "--count", "HEAD"], cwd=git_root or repo_root,
+        capture_output=True, text=True).stdout.strip()
+    if not git_count.isdigit():
+        check("pack 版本号：git rev-list 可用", False, git_count)
+        return
+
+    base = os.path.join(tmp, "pack-fixture")
+    module_dir = os.path.join(base, "module")
+    build_dir = os.path.join(base, "build")
+    rules_dir = os.path.join(base, "rules")
+    conf_dir = os.path.join(base, "conf")
+    os.makedirs(os.path.join(module_dir, "bin", "modules", "ftp_module"))
+    os.makedirs(os.path.join(module_dir, "zygisk"))
+    os.makedirs(os.path.join(build_dir, "src", "zygisk"))
+    os.makedirs(os.path.join(rules_dir, "ftp"))
+    os.makedirs(conf_dir)
+    for abi in ("arm64-v8a", "armeabi-v7a"):
+        _write(os.path.join(build_dir, "src", "zygisk", abi + ".so"), "")
+    _write(os.path.join(module_dir, "module.prop"),
+           "id=Namespace-Proxy\nname=Fuse-Proxy\nversion=old\nversionCode=0\n")
+    # 脚本会同步这些二进制；空文件即可（只检查存在与 cp）
+    for rel in ("rule_server", "injector", "fuse_daemon",
+                "log_monitor", "log_ctl", "ftp_module.so"):
+        _write(os.path.join(build_dir, rel), "")
+    _write(os.path.join(rules_dir, "ftp", "ftp_module.rules"), "")
+    # 骨架脚本与配置文件（脚本 chmod 755 时用 glob，不存在不报错）
+    _write(os.path.join(module_dir, "customize.sh"), "#!/bin/sh\n")
+    _write(os.path.join(module_dir, "service.sh"), "#!/bin/sh\n")
+    _write(os.path.join(module_dir, "uninstall.sh"), "#!/bin/sh\n")
+    _write(os.path.join(module_dir, "sepolicy.rule"), "")
+
+    out_zip = os.path.join(base, "out.zip")
+    env = os.environ.copy()
+    env.pop("PYTHONPATH", None)
+    env.pop("BASH_ENV", None)
+    env["PATH"] = "/usr/local/bin:/usr/bin:/bin"
+    env.update({
+        "MODULE_DIR": module_dir, "BUILD_DIR": build_dir,
+        "RULES_DIR": rules_dir, "CONF_DIR_SRC": conf_dir,
+        "OUT_ZIP": out_zip, "SKIP_SYMBOLS": "1",
+        "LANG": "C.UTF-8",
+    })
+    # -v 999 在非发布模式应被忽略；若误采纳则 version=999 而非当前分支提交数
+    r = subprocess.run(["bash", pack, "-v", "999"], cwd=repo_root,
+                       capture_output=True, text=True, env=env, timeout=120)
+    check("pack 版本号：脚本成功", r.returncode == 0,
+          (r.stderr.strip().splitlines() or ["<无 stderr>"])[-1])
+    if r.returncode != 0:
+        return
+    prop = {}
+    with open(os.path.join(module_dir, "module.prop"), encoding="utf-8") as fh:
+        for line in fh:
+            if "=" in line:
+                k, v = line.rstrip("\n").split("=", 1)
+                prop[k] = v
+    check("pack 版本号：module.prop version 为十进制整数",
+          prop.get("version", "").isdigit(), prop.get("version", "<缺>"))
+    check("pack 版本号：version 等于当前分支提交数",
+          prop.get("version") == git_count,
+          "version=%s, git_count=%s" % (prop.get("version"), git_count))
+    check("pack 版本号：versionCode 与 version 同口径",
+          prop.get("versionCode") == git_count,
+          "versionCode=%s, git_count=%s" % (prop.get("versionCode"), git_count))
+    m = re.search(r"^== 版本号:\s*(\S+)", r.stdout, re.M)
+    check("pack 版本号：输出打印的也是当前分支提交数",
+          bool(m) and m.group(1) == git_count,
+          m.group(1) if m else "<未找到版本号行>")
+    check("pack 版本号：非发布 -v 被忽略",
+          prop.get("version") != "999", prop.get("version", "<缺>"))
+
+
 def check_script_exec_bits():
     """仓库 .sh 的模式必须是 100755。
 
@@ -142,6 +232,8 @@ def check_script_exec_bits():
 
 def main():
     check_script_exec_bits()
+    with tempfile.TemporaryDirectory(prefix="pack_version_") as tmp:
+        check_pack_version(tmp, SCRIPT_ROOT)
     if not os.path.isfile(SCRIPT):
         print("缺少脚本 %s" % SCRIPT, file=sys.stderr)
         return 1
