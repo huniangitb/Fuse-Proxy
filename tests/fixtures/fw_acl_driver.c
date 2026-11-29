@@ -115,6 +115,7 @@ void log_internal(LogLevel level, const char* format, ...) {
     int n = vsnprintf(g_log_buf + g_log_count, sizeof(g_log_buf) - g_log_count, format, ap);
     va_end(ap);
     if (n > 0 && g_log_count + (size_t)n < sizeof(g_log_buf)) g_log_count += (size_t)n;
+    else g_log_buf[g_log_count] = '\0';
 }
 
 #include "fw_acl.c"
@@ -263,15 +264,21 @@ static void case_repair_storage_toplevel(void) {
         return;
     }
     char user[512], sg_default[512], sg_user[512], plain[512], broken[512];
+    char vendor[512], def_2771[512], android[512];
     snprintf(user, sizeof(user), "%s/0", base);
     snprintf(sg_default, sizeof(sg_default), "%s/0/Download", base);
     snprintf(sg_user, sizeof(sg_user), "%s/0/ReKernelFlasher", base);
     snprintf(plain, sizeof(plain), "%s/0/Pictures", base);
     snprintf(broken, sizeof(broken), "%s/0/Movies", base);
+    snprintf(vendor, sizeof(vendor), "%s/0/HyperOS_Sandbox", base);
+    snprintf(def_2771, sizeof(def_2771), "%s/0/Ringtones", base);
+    snprintf(android, sizeof(android), "%s/0/Android", base);
     if (mkdir(user, 0700) || mkdir(sg_default, 0700) || mkdir(sg_user, 0700) ||
-        mkdir(plain, 0700) || mkdir(broken, 0700) ||
+        mkdir(plain, 0700) || mkdir(broken, 0700) || mkdir(vendor, 0700) ||
+        mkdir(def_2771, 0700) || mkdir(android, 0700) ||
         chmod(sg_default, 02770) || chmod(sg_user, 02770) || chmod(plain, 0770) ||
-        chmod(broken, 0700)) {
+        chmod(broken, 0700) || chmod(vendor, 02771) || chmod(def_2771, 02771) ||
+        chmod(android, 02771)) {
         g_fail++;
         printf("❌ 体检夹具建目录失败\n");
         goto cleanup;
@@ -299,6 +306,31 @@ static void case_repair_storage_toplevel(void) {
     } else {
         g_pass++;
     }
+    if (stat(vendor, &st) != 0 || (st.st_mode & 07777) != 02771) {
+        g_fail++;
+        printf("❌ 2771 厂商容器目录被改动: mode=%04o\n",
+               stat(vendor, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (strstr(g_log_buf, vendor)) {
+        const char* line = strstr(g_log_buf, "顶层目录权限");
+        g_fail++;
+        printf("❌ 2771 厂商容器目录触发权限告警: %s\n", line ? line : g_log_buf);
+    } else {
+        g_pass++;
+    }
+    if (stat(def_2771, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2771 默认目录未被修到 2770: mode=%04o\n",
+               stat(def_2771, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (stat(android, &st) != 0 || (st.st_mode & 07777) != 02771) {
+        g_fail++;
+        printf("❌ Android 骨架容器（2771）被改动: mode=%04o\n",
+               stat(android, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
     if (stat(plain, &st) != 0 || (st.st_mode & 07777) != 02770) {
         g_fail++;
         printf("❌ 0770 默认目录未被修到 2770: mode=%04o\n",
@@ -322,8 +354,14 @@ static void case_repair_storage_toplevel(void) {
 cleanup:
     chmod(broken, 0700);
     chmod(plain, 0700);
+    chmod(vendor, 0700);
+    chmod(def_2771, 0700);
+    chmod(android, 0700);
     rmdir(broken);
     rmdir(plain);
+    rmdir(vendor);
+    rmdir(def_2771);
+    rmdir(android);
     rmdir(sg_default);
     rmdir(sg_user);
     rmdir(user);
