@@ -42,7 +42,9 @@ jobs:
           echo "CXX=g++-14" >> "$GITHUB_ENV"
 
       - name: 构建
-        run: scripts/build.sh build_gnu
+        # 项目依赖自维护 libfuse fork 的 passthrough/backing_id 接口（系统
+        # libfuse 3.10 没有这些字段），必须强制用仓库内子模块而非系统库。
+        run: scripts/build.sh build_gnu -Dlibfuse_source=subproject
 
       - name: 上传产物
         uses: actions/upload-artifact@v4

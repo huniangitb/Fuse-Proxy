@@ -230,7 +230,31 @@ def check_script_exec_bits():
     check("仓库 .sh 模式均为 100755", not bad, "、".join(bad))
 
 
+def check_module_template():
+    """CI 自动预发布用的 module-template/ 必须含 pack 脚本所需的全部路径。
+
+    git 不跟踪空目录：conf/ 与 bin/modules/ftp_module/ 靠 .keep 占位。
+    少一个目录，CI 的 cp 就会 "No such file or directory" 而预发布永久失败。
+    """
+    tpl = os.path.join(ROOT, "module-template")
+    required_files = [
+        "module.prop", "customize.sh", "service.sh", "uninstall.sh",
+        "sepolicy.rule", "META-INF/com/google/android/update-binary",
+        "META-INF/com/google/android/updater-script", "bin/list.sh",
+    ]
+    missing = [p for p in required_files
+               if not os.path.isfile(os.path.join(tpl, p))]
+    check("module-template 静态文件齐全", not missing, "缺 " + "、".join(missing))
+    # zygisk/ 由 pack 脚本 mkdir -p 创建，不要求模板预置
+    required_dirs = ["conf", "bin", "bin/modules/ftp_module"]
+    missing_dirs = [p for p in required_dirs
+                    if not os.path.isdir(os.path.join(tpl, p))]
+    check("module-template 必需目录存在（含 .keep 占位）", not missing_dirs,
+          "缺 " + "、".join(missing_dirs))
+
+
 def main():
+    check_module_template()
     check_script_exec_bits()
     with tempfile.TemporaryDirectory(prefix="pack_version_") as tmp:
         check_pack_version(tmp, SCRIPT_ROOT)
