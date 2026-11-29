@@ -8,7 +8,8 @@ FUSE_CAP_DONT_MASK），daemon 不得再用父目录 mode 覆盖它——否则 
 另一头是共享存储：条目最终要能被树里的其他应用打开（MediaProvider 按调用方
 凭证做 DAC，0600 的条目除写入者谁也打不开），故落点在 <存储根>/<用户层> 且
 不在 Android/{data,obb,media} 三棵私有树里时，mode 再按固定形状补位：文件
-0660、目录 0770，只加位不减位。
+0660、目录权限位 0770，只加位不减位；AOSP 顶层默认目录带 setgid
+（2770），其下新建目录继承 setgid，完整 mode 为 02775/02770。
 
 私有树（根层 Android/{data,obb,media}）补得更窄：普通文件补组位（0600→0660），
 目录保持调用方 mode。能穿过包目录（2770 归 ext_data_rw）的本来就只有全盘访问
@@ -17,8 +18,8 @@ FUSE_CAP_DONT_MASK），daemon 不得再用父目录 mode 覆盖它——否则 
 
 判别性用例（父目录 mode 覆盖实现下 1/2/5 失败；私有树不补位的实现下 6/7 失败；
 私有树连目录一起补位的实现下 11 失败）：
-  1. umask 022 建目录 → 0755 | 0770 = 0775
-  2. umask 077 建目录 → 0700 | 0770 = 0770
+  1. umask 022 建目录 → 0755 | 0770 = 0775（父目录 2770 继承 setgid → 02775）
+  2. umask 077 建目录 → 0700 | 0770 = 0770（父目录 2770 继承 setgid → 02770）
   3. 父目录无 setgid 时，新建子目录不带 S_ISGID
   4. 父目录是 2700 时，新建子目录不是 2700
   5. umask 077 / 022 建文件 → 0660 / 0664
@@ -124,7 +125,7 @@ def setup():
                 f"Android/obb/{PRIV_PKG}", f"Android/media/{PRIV_PKG}",
                 f"Deep/Android/data/{PRIV_PKG}"):
         (STORAGE / "0" / rel).mkdir(parents=True)
-    os.chmod(STORAGE / "0" / "Download", 0o770)
+    os.chmod(STORAGE / "0" / "Download", 0o2770)
     os.chmod(STORAGE / "0" / "Plain", 0o755)
     os.chmod(STORAGE / "0" / "Poison", 0o2700)
     for rel in (f"Android/data/{PRIV_PKG}", f"Android/obb/{PRIV_PKG}",
@@ -179,11 +180,12 @@ def main():
         deep = u0 / "Deep" / "Android" / "data" / PRIV_PKG
 
         print("\n── A. 共享存储的目录：umask 决定其它位，组位由树补齐 ──")
+        expect_mode("启动期顶层默认目录保持 AOSP 2770", 0o2770, dl)
         with_umask(0o022, lambda: os.mkdir(dl / "d022"))
-        expect_mode("umask 022 mkdir（0755 | 0770）", 0o775, dl / "d022")
+        expect_mode("umask 022 mkdir（0755 | 0770，继承 setgid）", 0o2775, dl / "d022")
 
         with_umask(0o077, lambda: os.mkdir(dl / "d077"))
-        expect_mode("umask 077 mkdir（0700 | 0770）", 0o770, dl / "d077")
+        expect_mode("umask 077 mkdir（0700 | 0770，继承 setgid）", 0o2770, dl / "d077")
 
         print("\n── B. setgid 只在父目录带它时继承 ──")
         with_umask(0o022, lambda: os.mkdir(plain / "child"))
