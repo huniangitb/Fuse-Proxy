@@ -11,8 +11,11 @@
  */
 #define _GNU_SOURCE 1
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -101,11 +104,17 @@ bool fw_rules_cross_app_pkg_allowed_snapshot(const char* pkg) {
 
 bool fw_rules_cross_app_capability(void) { return g_stub_capability; }
 
-/* 拒绝日志走 LOG_DBG → log_internal：驱动里吞掉（判定逻辑与日志无关） */
+/* 日志桩：判定逻辑不依赖日志，但启动期体检用 WRN 告警，本用例需检查告警与否。 */
 #include "nsp_log.h"
+static char g_log_buf[8192];
+static unsigned g_log_count;
 void log_internal(LogLevel level, const char* format, ...) {
     (void)level;
-    (void)format;
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(g_log_buf + g_log_count, sizeof(g_log_buf) - g_log_count, format, ap);
+    va_end(ap);
+    if (n > 0 && g_log_count + (size_t)n < sizeof(g_log_buf)) g_log_count += (size_t)n;
 }
 
 #include "fw_acl.c"
@@ -243,6 +252,82 @@ static void expect_v(const char* what, NspAclVerdict got, NspAclVerdict want) {
     }
     g_fail++;
     printf("❌ %s: 期望 verdict=%d 实际=%d\n", what, (int)want, (int)got);
+}
+
+/* ---- N. 启动期权限体检：AOSP 规范是 2770，0770/0700 损坏才修 ---- */
+static void case_repair_storage_toplevel(void) {
+    char base[] = "/tmp/fwacl_repair_XXXXXX";
+    if (!mkdtemp(base)) {
+        g_fail++;
+        printf("❌ 体检夹具 mkdtemp 失败\n");
+        return;
+    }
+    char user[512], sg_default[512], sg_user[512], plain[512], broken[512];
+    snprintf(user, sizeof(user), "%s/0", base);
+    snprintf(sg_default, sizeof(sg_default), "%s/0/Download", base);
+    snprintf(sg_user, sizeof(sg_user), "%s/0/ReKernelFlasher", base);
+    snprintf(plain, sizeof(plain), "%s/0/Pictures", base);
+    snprintf(broken, sizeof(broken), "%s/0/Movies", base);
+    if (mkdir(user, 0700) || mkdir(sg_default, 0700) || mkdir(sg_user, 0700) ||
+        mkdir(plain, 0700) || mkdir(broken, 0700) ||
+        chmod(sg_default, 02770) || chmod(sg_user, 02770) || chmod(plain, 0770) ||
+        chmod(broken, 0700)) {
+        g_fail++;
+        printf("❌ 体检夹具建目录失败\n");
+        goto cleanup;
+    }
+    g_log_count = 0;
+    fw_acl_repair_storage_toplevel(base);
+    struct stat st;
+    if (stat(sg_default, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2770 默认目录被改动: mode=%04o\n",
+               stat(sg_default, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (stat(sg_user, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2770 非默认目录被改动: mode=%04o\n",
+               stat(sg_user, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (strstr(g_log_buf, sg_default) || strstr(g_log_buf, sg_user)) {
+        g_fail++;
+        printf("❌ 2770 目录触发权限告警: %s\n", g_log_buf);
+    } else {
+        g_pass++;
+    }
+    if (stat(plain, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 0770 默认目录未被修到 2770: mode=%04o\n",
+               stat(plain, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (!strstr(g_log_buf, "顶层目录权限异常")) {
+        g_fail++;
+        printf("❌ 0770 默认目录修正未记日志\n");
+    } else {
+        g_pass++;
+    }
+    if (stat(broken, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 0700 默认目录未被修到 2770: mode=%04o\n",
+               stat(broken, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (!strstr(g_log_buf, "顶层目录权限异常")) {
+        g_fail++;
+        printf("❌ 0700 默认目录修正未记日志\n");
+    } else {
+        g_pass++;
+    }
+cleanup:
+    chmod(broken, 0700);
+    chmod(plain, 0700);
+    rmdir(broken);
+    rmdir(plain);
+    rmdir(sg_default);
+    rmdir(sg_user);
+    rmdir(user);
+    rmdir(base);
 }
 
 int main(void) {
@@ -538,6 +623,8 @@ int main(void) {
     }
     g_stub_manage_external = g_stub_installer = false;
     fw_acl_set_test_uid(0);
+
+    case_repair_storage_toplevel();
 
     printf("fw_acl 驱动: %d 通过 / %d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

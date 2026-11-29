@@ -150,14 +150,14 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     return NSP_PATH_OWNED;
 }
 
-/* 用户根下一级默认目录（AOSP MediaProvider 建的那 12 个）的期望权限：
-   drwxrwx---。属组是 media_rw，同组进程（含 MediaProvider、下载器）靠组位写入；
-   组位一被收走，同组应用就 DAC 失败。 */
-#define NSP_ACL_TOPLEVEL_EXPECT_MODE 0770
+/* 用户根下一级目录的规范权限：drwxrws---（02770）。AOSP 的 /data/media/0
+   就是 2770：0770 的读写位之外还带 setgid，让同组进程新建内容自动继承 media_rw；
+   缺了 setgid 的 0770 不合规，0700 这类更是损坏。 */
+#define NSP_ACL_TOPLEVEL_EXPECT_MODE 02770
 
-/* 启动期体检：<base>/<uid> 下一级目录的权限是否符合期望。
-   - 名字在 k_default_toplevel 表内（Android 除外，见下）且 mode 不是 0770：
-     记 WRN 并改回 0770——这些目录的权限是被写坏的，不是用户设的；
+/* 启动期体检：<base>/<uid> 下一级目录的权限是否符合规范。
+   - 名字在 k_default_toplevel 表内（Android 除外，见下）且 mode 不是 02770：
+     记 WRN 并改回 02770——这些目录的权限是被写坏的，不是用户设的；
    - 其余名字：只记 WRN 不自动改。非默认名字是用户自己建的目录，权限是用户/应用
      的选择，daemon 没有依据替他改。
    Android 不在修正范围内：它是骨架根（/Android/data|obb|media 的容器），由 vold

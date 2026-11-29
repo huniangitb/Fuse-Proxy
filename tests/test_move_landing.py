@@ -102,8 +102,9 @@ def setup():
     shutil.rmtree(BASE, ignore_errors=True)
     share_gid = alt_gid()
     # 共享存储的落点都取**根层之下**的目录：根一级条目的 mode 由 daemon 启动时的
-    # 顶层修复统一改为 0770（test_entry_perms.py 的 E 组守的就是这条），拿它当落点
-    # 会把 setgid 一起抹掉，量到的是修复后的形态而不是搬移的收尾
+    # 顶层修复统一改为 AOSP 规范的 02770（test_entry_perms.py 的 E 组守的就是这条），
+    # 拿它当落点会把 setgid 继承与调用方 mode 混在一起，量到的是修复后的形态而不是
+    # 搬移的收尾
     (STORAGE / "0" / "Download" / "QQ").mkdir(parents=True)
     (STORAGE / "0" / "Shared" / "NoSG").mkdir(parents=True)
     (STORAGE / "0" / "Shared" / "Own").mkdir(parents=True)
