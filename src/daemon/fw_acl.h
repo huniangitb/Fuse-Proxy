@@ -105,7 +105,8 @@ NspAclVerdict fw_acl_decide(const NspAclQuery* q, const NspAclIdentity* id);
 NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size);
 
 /* 启动期体检：<base>/<uid> 下一级目录的权限修正（默认目录改回 AOSP 规范的 02770，
-   非默认目录只记日志）。base 由 common_storage_base 给出。挂载点不可读时静默返回。 */
+   非默认目录只记日志；厂商容器 02771 合法静默）。base 由 common_storage_base 给出。
+   挂载点不可读时静默返回。 */
 void fw_acl_repair_storage_toplevel(const char* base);
 
 /* 是否为存储结构条目（卷根、用户根、/Android/{data,obb,media} 本身、用户根下
