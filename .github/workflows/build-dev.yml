@@ -8,7 +8,7 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: read
+  contents: write  # 预发布要建 release/tag（gh release create）
 
 # 同一分支连续推送时取消旧任务，避免构建队列堆积。
 concurrency:
@@ -109,3 +109,26 @@ jobs:
             build_android/src/zygisk/armeabi-v7a.so
           if-no-files-found: error
           retention-days: 14
+
+      # 每次 dev 新提交生成一个预发布：tag 用当前分支提交数（v<count>），
+      # 安装包名与 module.prop 版本同源（非发布模式自动写提交数 + -Test）。
+      - name: 打包模块并发布预发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COUNT=$(git rev-list --count HEAD)
+          SKELETON=$(mktemp -d)
+          cp -a module-template/. "$SKELETON/"
+          ZIP="$RUNNER_TEMP/Namespace-Proxy-$COUNT.zip"
+          scripts/pack-module.sh -m "$SKELETON" -b build_android -o "$ZIP" --skip-symbols
+          TAG="v$COUNT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG 已存在，跳过创建（手工 rerun 场景）"
+          else
+            gh release create "$TAG" "$ZIP" \
+              --title "Namespace-Proxy $COUNT (dev 自动预发布)" \
+              --notes "dev 分支提交 $COUNT 自动构建。安装包为测试版（module.prop 名称带 -Test），仅供测试，非稳定发布。" \
+              --prerelease
+          fi
+          rm -rf "$SKELETON"
