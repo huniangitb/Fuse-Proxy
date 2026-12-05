@@ -347,15 +347,13 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
     bool skip_sandbox = (path_user_id < 0) || g_disable_sandbox;
     bool hide_others = (!skip_sandbox && current_pkg && current_pkg[0] &&
                         strcmp(current_pkg, "system") != 0 && strcmp(current_pkg, "unknown") != 0);
-    if (hide_others &&
-        (strcmp(sub_path, "/Android/data") == 0 || strcmp(sub_path, "/Android/data/") == 0 ||
-         strcmp(sub_path, "/Android/obb") == 0 || strcmp(sub_path, "/Android/obb/") == 0)) {
+    bool container_obb = false;
+    if (hide_others && fw_acl_is_android_container(sub_path, &container_obb)) {
         uid_t owner_uid = 0;
         bool same_app = (strcmp(name, current_pkg) == 0) ||
                         (fw_pkg_uid_for_package(name, &owner_uid) && owner_uid == uid);
-        bool is_obb = (strncmp(sub_path, "/Android/obb", 12) == 0);
         if (!same_app &&
-            fw_rules_cross_app_access_snapshot(current_pkg, uid, is_obb) == NSP_XAPP_NONE)
+            fw_rules_cross_app_access_snapshot(current_pkg, uid, container_obb) == NSP_XAPP_NONE)
             return NSP_VIS_SKIP;
     }
 

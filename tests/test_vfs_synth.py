@@ -118,9 +118,15 @@ def static_contract():
         errs.append("vfs_readdir_fill_android_children 未补 media 条目"
                     "（整树镜像口径下应用少看一个容器）")
     vis = func_body(src, "static NspVisibility vfs_entry_visibility", 9000)
-    for need in ('"/Android/data"', '"/Android/obb"'):
-        if vis and need not in vis:
-            errs.append("vfs_entry_visibility 缺少根层精确判定 " + need)
+    # 容器判定只有一份，住在 fw_acl_is_android_container（与路径分类共用同一个
+    # 折叠口径）。列举过滤自己再写一遍字面量，就等于给 ACL 留了第二套比较规则。
+    if vis and "fw_acl_is_android_container(" not in vis:
+        errs.append("vfs_entry_visibility 未走 fw_acl_is_android_container"
+                    "（容器过滤与 ACL 分类口径会分叉）")
+    if vis and '"/Android/' in vis:
+        errs.append("vfs_entry_visibility 又写了 /Android 字面量：口径应只在 fw_acl.c 一处")
+    if vis and "container_obb" not in vis:
+        errs.append("vfs_entry_visibility 丢了 is_obb 区分（只读 obb 能力档会被当完整访问）")
     errs.extend(container_listing_contract(src))
     return errs
 
