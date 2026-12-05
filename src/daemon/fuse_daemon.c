@@ -328,8 +328,8 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
        按普通条目可见、可 getattr/open——保留取证与手工回收能力，
        既不做列举过滤，也不在列举时就地删除。 */
     char norm_base[2048], norm_fuse_base[2048];
-    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：非规范 sub_path
-       （如 "/Android/data/"）会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
+    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：带尾部斜杠的
+       非规范 sub_path 会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
     readdir_base_normalize(norm_base, sizeof norm_base, sub_path);
     readdir_base_normalize(norm_fuse_base, sizeof norm_fuse_base, fuse_path);
     if (readdir_join_checked(item_sub_out, sub_sz, norm_base, name) != 0) return NSP_VIS_TOO_LONG;
