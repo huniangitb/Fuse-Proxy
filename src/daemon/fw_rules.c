@@ -38,6 +38,8 @@ static bool g_br_disable_sandbox = false;
    config_update 监听器被动接收下发的视图——dlclose 前无需 join 任何线程 */
 
 #define UID_CACHE_SIZE 2048
+/* 包名键宽度与 BrIdentity::pkg 一致（128 字节 = 16 个 8 字节字） */
+#define BR_UID_CACHE_PKG_WORDS 16
 /* uid → AppConfig 缓存槽。热路径（每次 resolve/probe 均查）用 seqlock 无锁读：
    - seq：_Atomic 序号，奇数=写者进行中（读者重试），偶数=稳定快照。
      读者零原子写，多线程并发读不产生缓存行颠簸（原 rwlock 读路径每次
@@ -55,6 +57,11 @@ typedef struct {
        读者看到偶数序号、读到新负载与旧负载的混合值。全部走 relaxed 原子访问，
        顺序由 seq 两侧的 fence 成对保证（写者 release / 读者 acquire）。 */
     _Atomic uid_t uid;
+    /* 包名快照：一个 uid 可能对应多个包（sharedUserId、同进程宿主、clone 应用），
+       只按 uid 命中会让同 uid 的不同包互用对方的应用段。按 8 字节字做原子比较，
+       填充与读取都局限在 seq 的奇偶区间内，故不引入普通数组的数据竞争。
+       未用满的尾部是字符串结尾之后的零字节（身份结构整体 memset 过），两侧同口径。 */
+    _Atomic uint64_t pkgw[BR_UID_CACHE_PKG_WORDS];
     _Atomic(AppConfig*) cfg;
     _Atomic(AppConfig*) cat; /* 命中的类别段（USER_APPS/SYSTEM_APPS，可 NULL；
                                      与 cfg 同代际、同样仅作废不保留） */
@@ -99,7 +106,7 @@ static void clear_uid_cache(void) {
         atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);
         atomic_thread_fence(memory_order_release);
         /* 作废 cfg/cat（重载后旧 AppConfig 已被 COW 发布释放，留着即悬垂）
-           + gen=0 标记过期。包名不在此缓存：它归 fw_pkg.c，自带跨重载缓存 */
+           + gen=0 标记过期。包名快照只在命中判定里当键用，重载后由 gen 一并作废 */
         atomic_store_explicit(&s->cfg, nullptr, memory_order_relaxed);
         atomic_store_explicit(&s->cat, nullptr,
                               memory_order_relaxed); /* 类别指针同代际，同样作废（防悬垂） */
@@ -186,8 +193,8 @@ static void br_identity_load(uid_t uid, pid_t tid, BrIdentity* id) {
 }
 
 /* uid → (应用段, 类别段)。包名来自 BrIdentity（取槽前解析，见上），本函数只做
-   段匹配 + 指针缓存：命中路径（含负面结果）缓存 uid→(cfg,cat)，避免每请求线性
-   扫 g_app_cfgs。 */
+   段匹配 + 指针缓存：命中路径（含负面结果）缓存 (uid, 包名)→(cfg,cat)，避免每
+   请求线性扫 g_app_cfgs。键里必须有包名：一个 uid 底下可能有多个包。 */
 static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* current_pkg_out,
                                        AppConfig** cat_out) {
     if (cat_out) *cat_out = nullptr;
@@ -229,6 +236,16 @@ static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* cu
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 写者进行中：重试 */
         uid_t suid = atomic_load_explicit(&s->uid, memory_order_relaxed);
+        /* 包名逐字比较：uid 相同不代表是同一个包（同 uid 多包会互用应用段） */
+        bool pkg_same = true;
+        for (size_t i = 0; i < BR_UID_CACHE_PKG_WORDS; i++) {
+            uint64_t want;
+            memcpy(&want, pkg + i * sizeof want, sizeof want);
+            if (atomic_load_explicit(&s->pkgw[i], memory_order_relaxed) != want) {
+                pkg_same = false;
+                break;
+            }
+        }
         AppConfig* scfg = atomic_load_explicit(&s->cfg, memory_order_relaxed);
         AppConfig* scat = atomic_load_explicit(&s->cat, memory_order_relaxed);
         uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
@@ -237,7 +254,7 @@ static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* cu
         atomic_thread_fence(memory_order_acquire);
         uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
         if (s1 != s2) continue; /* 快照不一致：重试 */
-        if (suid == uid && sgen == cur_gen) {
+        if (suid == uid && pkg_same && sgen == cur_gen) {
             if (cat_out) *cat_out = scat;
             return scfg;
         }
@@ -260,6 +277,11 @@ static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* cu
     atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);
     atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&s->uid, uid, memory_order_relaxed);
+    for (size_t i = 0; i < BR_UID_CACHE_PKG_WORDS; i++) {
+        uint64_t want;
+        memcpy(&want, pkg + i * sizeof want, sizeof want);
+        atomic_store_explicit(&s->pkgw[i], want, memory_order_relaxed);
+    }
     atomic_store_explicit(&s->cfg, matched, memory_order_relaxed);
     atomic_store_explicit(&s->cat, cat, memory_order_relaxed);
     atomic_store_explicit(&s->gen, cur_gen, memory_order_relaxed);
