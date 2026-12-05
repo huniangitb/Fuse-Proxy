@@ -416,11 +416,16 @@ static void fw_ring_wake(void) {
 
 /* ================== exists 缓存（lstat + ≤200ms TTL，写事件失效） ================== */
 
+/* 槽：seqlock 保护的一帧 (fuse 路径, backing 路径) → 存在性。
+   - ver：偶=有效帧，奇=写入中；0=空槽（失效后就是这个状态，不留永久奇数）。
+   - 负载全部是原子字节/整数：读者在 seq 区间内读它们，不能与写者构成数据竞争；
+     路径按需比到结尾，不读字符串末尾之后的内存（调用方给的串可能没有那么长）。 */
 typedef struct {
-    _Atomic unsigned ver; /* 偶=有效帧，奇=作废/写入中（seqlock） */
-    char path[FW_EVENTS_PATH_MAX];
-    int64_t ts;
-    unsigned char exists;
+    _Atomic unsigned ver;
+    _Atomic unsigned char path[FW_EVENTS_PATH_MAX];
+    _Atomic unsigned char rpath[FW_EVENTS_PATH_MAX];
+    _Atomic int64_t ts;
+    _Atomic unsigned char exists;
 } FwExistsSlot;
 
 static FwExistsSlot g_exists[FW_EXISTS_SLOTS];
@@ -434,39 +439,85 @@ static unsigned fw_hash_path(const char* s) {
     return h;
 }
 
-/* 写事件到达 → 失效对应槽（O(1)、无锁、不分配）。命中才置奇位，避免误伤同名
-   之外的槽（误伤只是让下次查询多做一次 lstat，不影响正确性）。 */
+/* 槽内路径是否就是这个串：逐字节比到结尾，遇到不等的字节立即返回。停在 NUL
+   而不是比满整幅缓存，是因为调用方给的是普通 C 串，末尾之后不可读。 */
+static bool fw_slot_path_eq(const _Atomic unsigned char* slot, const char* s) {
+    if (!s) return false;
+    for (size_t i = 0; i < FW_EVENTS_PATH_MAX; i++) {
+        unsigned char b = (unsigned char)s[i];
+        if (atomic_load_explicit(&slot[i], memory_order_relaxed) != b) return false;
+        if (b == 0) return true;
+    }
+    return false; /* 缓存宽度内没有结尾：不认 */
+}
+
+/* 写入槽内路径（含结尾 NUL），串放不进槽就不写并返回 false（该帧不缓存）。
+   real_path 来自规则解析，可能是长路径；以槽宽为界判断，避免把调用方的串读穿
+   或者写坏邻接的帧。 */
+static bool fw_slot_path_store(_Atomic unsigned char* slot, const char* s) {
+    size_t n = strnlen(s, FW_EVENTS_PATH_MAX);
+    if (n >= FW_EVENTS_PATH_MAX) return false;
+    for (size_t i = 0; i <= n; i++)
+        atomic_store_explicit(&slot[i], (unsigned char)s[i], memory_order_relaxed);
+    return true;
+}
+
+/* 写事件到达 → 失效对应槽（O(1)、无锁、不分配）。只清空命中同名的那一个槽
+   （误伤只是让下次查询多做一次 lstat，不影响正确性）；写者进行中（奇）时不插手，
+   由它自己发布，CAS 认领保证两边不会同时改同一帧。 */
 static void fw_exists_invalidate(const char* fuse_path) {
     if (!fuse_path || !fuse_path[0]) return;
     FwExistsSlot* s = &g_exists[fw_hash_path(fuse_path) & (FW_EXISTS_SLOTS - 1)];
-    unsigned v = atomic_load_explicit(&s->ver, memory_order_relaxed);
+    unsigned v = atomic_load_explicit(&s->ver, memory_order_acquire);
     if (v == 0 || (v & 1u)) return;
-    if (strcmp(s->path, fuse_path) != 0) return;
-    atomic_fetch_or(&s->ver, 1u);
+    if (!fw_slot_path_eq(s->path, fuse_path)) return;
+    atomic_compare_exchange_strong_explicit(&s->ver, &v, 0u, memory_order_acq_rel,
+                                           memory_order_relaxed);
 }
 
 /* exists 查询：命中且未过期直接返回；否则 lstat 落盘并回填。
-   real_path 由调用方（QUERY）按 fw_rules_resolve 的结果给出。 */
+   real_path 由调用方（QUERY）按 fw_rules_resolve 的结果给出，并且是命中判定的一
+   部分：同一条 fuse 路径在规则变更或重定向之后指向另一个 backing（甚至是 volumes
+   之外的目录），只比 fuse 路径会把上一个 backing 的答案借给新路径，串行查询也会
+   拿到别的应用那份结果。real_path 为空时按空串缓存，同样参与比较。 */
 static int fw_exists_lookup(const char* fuse_path, const char* real_path) {
     FwExistsSlot* s = &g_exists[fw_hash_path(fuse_path) & (FW_EXISTS_SLOTS - 1)];
     int64_t now = fw_now_ms();
     unsigned v1 = atomic_load_explicit(&s->ver, memory_order_acquire);
-    if (v1 && !(v1 & 1u) && s->path[0] && strcmp(s->path, fuse_path) == 0 &&
-        now - s->ts <= FW_EXISTS_TTL_MS) {
-        unsigned v2 = atomic_load_explicit(&s->ver, memory_order_acquire);
-        if (v1 == v2) return s->exists ? 1 : 0;
+    if (v1 && !(v1 & 1u) && fw_slot_path_eq(s->path, fuse_path) &&
+        fw_slot_path_eq(s->rpath, real_path ? real_path : "") &&
+        now - atomic_load_explicit(&s->ts, memory_order_relaxed) <= FW_EXISTS_TTL_MS) {
+        /* exists 先取到局部：第二次版本检查之后不能再从槽里读值——那一读落在
+           校验之外，写者可能已经把它换掉，回出去的答案就不属于任何一帧。 */
+        unsigned char hit = atomic_load_explicit(&s->exists, memory_order_relaxed);
+        atomic_thread_fence(memory_order_acquire);
+        unsigned v2 = atomic_load_explicit(&s->ver, memory_order_relaxed);
+        if (v1 == v2) return hit ? 1 : 0;
     }
     int ex = 0;
     if (real_path && real_path[0]) {
         struct stat st;
         ex = (lstat(real_path, &st) == 0) ? 1 : 0;
     }
+    /* 回填先认领（CAS 偶数→奇数）：被别的写者或失效抢先就放弃缓存、只回本次
+       结果。没有这一步两个读者会各写半帧，第三个读者能读到「新路径 + 旧 exists」
+       这种任何一次 lstat 都产生不了的组合。 */
+    /* 两条路径都得放进槽里才值得缓存（放不进的那类路径每次直接 lstat 就是了，
+       缓存里存半截路径反而会把两个不同路径当成同一条）。长度先查，免得认领之后
+       才发现写不下、留下一帧半成品。 */
+    if (strnlen(fuse_path, FW_EVENTS_PATH_MAX) >= FW_EVENTS_PATH_MAX ||
+        strnlen(real_path ? real_path : "", FW_EVENTS_PATH_MAX) >= FW_EVENTS_PATH_MAX)
+        return ex;
     unsigned v = atomic_load_explicit(&s->ver, memory_order_relaxed);
-    atomic_store_explicit(&s->ver, v | 1u, memory_order_relaxed);
-    snprintf(s->path, sizeof s->path, "%s", fuse_path);
-    s->ts = now;
-    s->exists = (unsigned char)ex;
-    atomic_store_explicit(&s->ver, (v | 1u) + 1u, memory_order_release);
+    if (!(v & 1u) &&
+        atomic_compare_exchange_strong_explicit(&s->ver, &v, v | 1u, memory_order_acq_rel,
+                                               memory_order_relaxed)) {
+        fw_slot_path_store(s->path, fuse_path);
+        fw_slot_path_store(s->rpath, real_path ? real_path : "");
+        atomic_store_explicit(&s->ts, now, memory_order_relaxed);
+        atomic_store_explicit(&s->exists, (unsigned char)ex, memory_order_relaxed);
+        atomic_store_explicit(&s->ver, (v | 1u) + 1u, memory_order_release);
+    }
     return ex;
 }
 
