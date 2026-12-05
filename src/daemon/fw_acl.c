@@ -240,6 +240,11 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     if (len3 == 0) return NSP_PATH_NORMAL;
 
     if (is_media) {
+        /* 只到包目录这一层：AOSP 的改名限制作用在 /Android/media/<pkg> 本身，
+           包目录里的条目归应用自己管（应用普遍先写 tmp 再 rename 落盘，覆盖整棵
+           子树等于把它自己的保存动作挡掉）。后代按普通路径裁决，也不写 owner_pkg
+           ——那一位只属于上面两种包目录分类。 */
+        if (*after3) return NSP_PATH_NORMAL;
         if (owner_pkg && size) {
             size_t n = len3 < size - 1 ? len3 : size - 1;
             memcpy(owner_pkg, seg3, n);
@@ -479,7 +484,7 @@ NspAclVerdict fw_acl_decide(const NspAclQuery* q, const NspAclIdentity* id) {
         return id->cross_app_isolated ? NSP_ACL_DENY_ENOENT : NSP_ACL_ALLOW;
 
     case NSP_PATH_ANDROID_MEDIA:
-        /* AOSP：Android/media 不是私有目录（读放行）；但该目录本身不可改名 */
+        /* AOSP：Android/media 不是私有目录（读放行）；但包目录本身不可改名 */
         if (acl_op_is_rename(q->op)) return NSP_ACL_DENY_EPERM;
         return NSP_ACL_ALLOW;
 
