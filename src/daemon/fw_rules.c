@@ -49,11 +49,16 @@ static bool g_br_disable_sandbox = false;
 typedef struct {
     pthread_mutex_t wlock; /* 写者互斥（填充/失效），读侧无锁 */
     _Atomic uint64_t seq;  /* seqlock 序号 */
-    uid_t uid;
-    AppConfig* cfg;
-    AppConfig* cat; /* 命中的类别段（USER_APPS/SYSTEM_APPS，可 NULL；
+    /* 负载字段必须原子：seq 只能告诉读者「现在读到的是不是同一份快照」，
+       读者与写者对这些字段的并发读写若是普通访问，按 C11 就是数据竞争（UB），
+       而且 aarch64 的 store-store 重排可以让写者的负载写在 seq 之前可见——
+       读者看到偶数序号、读到新负载与旧负载的混合值。全部走 relaxed 原子访问，
+       顺序由 seq 两侧的 fence 成对保证（写者 release / 读者 acquire）。 */
+    _Atomic uid_t uid;
+    _Atomic(AppConfig*) cfg;
+    _Atomic(AppConfig*) cat; /* 命中的类别段（USER_APPS/SYSTEM_APPS，可 NULL；
                                      与 cfg 同代际、同样仅作废不保留） */
-    uint64_t gen;   /* 填充时的配置代际（g_br_cfg_gen）：重载后即过期 */
+    _Atomic uint64_t gen;   /* 填充时的配置代际（g_br_cfg_gen）：重载后即过期 */
 } UidCacheSlot;
 static UidCacheSlot g_uid_cache[UID_CACHE_SIZE];
 
@@ -88,16 +93,19 @@ static void clear_uid_cache(void) {
     for (int i = 0; i < UID_CACHE_SIZE; i++) {
         UidCacheSlot* s = &g_uid_cache[i];
         pthread_mutex_lock(&s->wlock);
-        /* 写者进入：seq → 奇数（读者重试） */
-        atomic_store_explicit(&s->seq, atomic_load_explicit(&s->seq, memory_order_relaxed) + 1,
-                              memory_order_release);
+        /* 写者进入：seq → 奇数（读者重试）。fence 把它压在负载写之前可见，
+           与读侧的 acquire fence 配对（见 UidCacheSlot 的注释） */
+        uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
+        atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
         /* 作废 cfg/cat（重载后旧 AppConfig 已被 COW 发布释放，留着即悬垂）
            + gen=0 标记过期。包名不在此缓存：它归 fw_pkg.c，自带跨重载缓存 */
-        s->cfg = nullptr;
-        s->cat = nullptr; /* 类别指针同代际，同样作废（防悬垂） */
-        s->gen = 0;
-        atomic_store_explicit(&s->seq, atomic_load_explicit(&s->seq, memory_order_relaxed) + 1,
-                              memory_order_release);
+        atomic_store_explicit(&s->cfg, nullptr, memory_order_relaxed);
+        atomic_store_explicit(&s->cat, nullptr,
+                              memory_order_relaxed); /* 类别指针同代际，同样作废（防悬垂） */
+        atomic_store_explicit(&s->gen, 0, memory_order_relaxed);
+        atomic_thread_fence(memory_order_release);
+        atomic_store_explicit(&s->seq, seq + 2, memory_order_relaxed);
         pthread_mutex_unlock(&s->wlock);
     }
 }
@@ -121,10 +129,10 @@ int fw_rules_init(const char* rules_path, bool disable_sandbox) {
     for (int i = 0; i < UID_CACHE_SIZE; i++) {
         pthread_mutex_init(&g_uid_cache[i].wlock, nullptr);
         atomic_store_explicit(&g_uid_cache[i].seq, 0, memory_order_relaxed);
-        g_uid_cache[i].uid = 0;
-        g_uid_cache[i].cfg = nullptr;
-        g_uid_cache[i].cat = nullptr;
-        g_uid_cache[i].gen = 0;
+        atomic_store_explicit(&g_uid_cache[i].uid, 0, memory_order_relaxed);
+        atomic_store_explicit(&g_uid_cache[i].cfg, nullptr, memory_order_relaxed);
+        atomic_store_explicit(&g_uid_cache[i].cat, nullptr, memory_order_relaxed);
+        atomic_store_explicit(&g_uid_cache[i].gen, 0, memory_order_relaxed);
     }
     /* 配置不在此读取：fw_config 在 init 之后（同一次启动流程内）构建索引并
        触发发布，本引擎的派生缓存作废挂在发布临界区内（钩子）。
@@ -220,11 +228,14 @@ static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* cu
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 写者进行中：重试 */
-        uid_t suid = s->uid;
-        AppConfig* scfg = s->cfg;
-        AppConfig* scat = s->cat;
-        uint64_t sgen = s->gen;
-        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
+        uid_t suid = atomic_load_explicit(&s->uid, memory_order_relaxed);
+        AppConfig* scfg = atomic_load_explicit(&s->cfg, memory_order_relaxed);
+        AppConfig* scat = atomic_load_explicit(&s->cat, memory_order_relaxed);
+        uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
+        /* 负载读全部排在 s1 之后、s2 之前：acquire fence 阻止它们被重排到 s2
+           之后（否则可能读到新负载却配上旧序号，撕裂判不出来） */
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
         if (s1 != s2) continue; /* 快照不一致：重试 */
         if (suid == uid && sgen == cur_gen) {
             if (cat_out) *cat_out = scat;
@@ -245,14 +256,15 @@ static AppConfig* br_get_app_cfg_ident(const BrIdentity* id, uid_t uid, char* cu
     if (cat_out) *cat_out = cat;
 
     pthread_mutex_lock(&s->wlock);
-    atomic_store_explicit(&s->seq, atomic_load_explicit(&s->seq, memory_order_relaxed) + 1,
-                          memory_order_release);
-    s->uid = uid;
-    s->cfg = matched;
-    s->cat = cat;
-    s->gen = cur_gen;
-    atomic_store_explicit(&s->seq, atomic_load_explicit(&s->seq, memory_order_relaxed) + 1,
-                          memory_order_release);
+    uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
+    atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->uid, uid, memory_order_relaxed);
+    atomic_store_explicit(&s->cfg, matched, memory_order_relaxed);
+    atomic_store_explicit(&s->cat, cat, memory_order_relaxed);
+    atomic_store_explicit(&s->gen, cur_gen, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->seq, seq + 2, memory_order_relaxed);
     pthread_mutex_unlock(&s->wlock);
     return matched;
 }
