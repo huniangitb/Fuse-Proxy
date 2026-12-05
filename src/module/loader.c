@@ -656,6 +656,20 @@ static int module_unload_one(const char* name) {
         }
         usleep(1000);
     }
+    /* 排空之后仍有第二段窗口：refs 归零只说明没有在途调用，而 backend_open 若在
+       排空窗口内走完登记，refs 会在**这一拍之后**才回到 0 之上，其句柄背后的数据面
+       线程（FTP 下载/上传）由 release 收尾、不受 exit 管辖。故 dlclose 之前按同一
+       判定再确认一次，两次都过才是真的无引用。
+       判定在读锁内做：active_handles_fn 属于模块槽位，必须与槽位字段同锁读。 */
+    if (drained) {
+        pthread_rwlock_rdlock(&g_module_lock);
+        bool still = module_quiescent(m);
+        pthread_rwlock_unlock(&g_module_lock);
+        if (!still) {
+            drained = false;
+            LOG_WRN("模块 %s 排空后登记了新句柄，延迟卸载", name);
+        }
+    }
     if (!drained) {
         /* 仍有在途调用：回滚标记，保持模块加载，绝不 dlclose */
         pthread_rwlock_wrlock(&g_module_lock);
