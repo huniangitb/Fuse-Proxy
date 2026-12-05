@@ -12,6 +12,8 @@
 #endif
 #include <stdatomic.h>
 #include <poll.h>
+#include <dirent.h>
+#include <sys/syscall.h>
 #ifdef TARGET_ANDROID
 #include <sys/xattr.h>
 #endif
@@ -340,6 +342,50 @@ static mode_t new_entry_mode(const char* real_path, mode_t caller_mode,
     return mode;
 }
 
+/* 打开条目并把对象钉住：O_PATH 只取引用、不触发任何打开副作用（FIFO 不会被真正
+   打开、设备节点不会被初始化），O_NOFOLLOW 拒绝穿到最后一段是符号链接的目标上。
+   返回的 fd 就是「后面要改的那个对象」，fstat 出来的是它的权威属性——不再有
+   「先 lstat 判型、再按路径 chmod」这两次解析之间的窗口。失败返回 -1。 */
+static int entry_open_nofollow(const char* real_path, struct stat* st) {
+    int fd = open(real_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
+/* 按 fd 改属主：AT_EMPTY_PATH 让 fchownat 直接作用在这个 fd 上，不看路径。
+   不认 AT_EMPTY_PATH 的实现退回 lchown(路径)——lchown 本身不跟随链接，即使条目
+   中途被换成符号链接，改到的也只是链接，不会顺着链接改到目标文件。 */
+static void entry_set_owner_fd(int fd, const char* real_path, uid_t uid, gid_t gid) {
+    if (fchownat(fd, "", uid, gid, AT_EMPTY_PATH) == 0) return;
+    int fe = errno;
+    if (lchown(real_path, uid, gid) != 0)
+        LOG_WRN("条目改属主失败: path=%s uid=%u gid=%u errno=%d/%d", real_path, (unsigned)uid,
+                (unsigned)gid, fe, errno);
+}
+
+/* 按 fd 改 mode，三级降级：
+   1. fchmodat(AT_EMPTY_PATH)：内核 6.6 起才有 fchmodat2，glibc 2.39+ 会转过去；
+   2. 直接 __NR_fchmodat2（老 libc 自带实现，内核新）；
+   3. 经 /proc/self/fd/<fd> 改：procfs 的魔法链接按 fd 解析，仍不碰原路径。
+   三条都不可用时只返回失败、由调用方记日志：**不退回 chmod(路径)**，那条路径会把
+   TOCTOU 原样请回来（root daemon 被引着 chmod 到链接目标）。 */
+static bool entry_set_mode_fd(int fd, mode_t mode) {
+    if (fchmodat(fd, "", mode, AT_EMPTY_PATH) == 0) return true;
+#ifdef __NR_fchmodat2
+    if (syscall(__NR_fchmodat2, fd, "", mode, AT_EMPTY_PATH) == 0) return true;
+#endif
+    char proc[64];
+    int n = snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    if (n > 0 && (size_t)n < sizeof proc && chmod(proc, mode) == 0) return true;
+    return false;
+}
+
 /* 新建条目的属性收尾（唯一出口）：create / mkdir / mknod / symlink / 父目录补建 /
    沙盒落点全部经这里定最终 mode 与属主，各回调不得再自己 chmod。
 
@@ -382,15 +428,18 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
     struct stat pst;
     if (lstat(parent, &pst) != 0) return;
     struct stat est;
-    if (lstat(real_path, &est) != 0) return; /* 条目已不在（并发删）：无事可做 */
+    int fd = entry_open_nofollow(real_path, &est);
+    if (fd < 0) return; /* 条目已不在（并发删）：无事可做 */
     /* 属主跟随父目录：daemon 以 root 建出来的条目必须归回父目录属主，否则应用在
        自己的存储树里拿到 root 属主的条目，后续 open/chmod 全被 DAC 拒掉。 */
-    if (lchown(real_path, pst.st_uid, pst.st_gid) != 0) {
-        /* 失败不致命（例如后端目标不支持 chown）：mode 照旧收敛，errno 留给调用点 */
-    }
-    if (!S_ISLNK(est.st_mode)) {
-        chmod(real_path, new_entry_mode(real_path, caller_mode, &pst, est.st_mode));
-    }
+    entry_set_owner_fd(fd, real_path, pst.st_uid, pst.st_gid);
+    bool mode_ok = true;
+    if (!S_ISLNK(est.st_mode))
+        mode_ok = entry_set_mode_fd(fd, new_entry_mode(real_path, caller_mode, &pst, est.st_mode));
+    int mode_err = errno;
+    close(fd);
+    /* 失败不致命（例如后端目标不支持 chown/chmod）：mode 尽力收敛，errno 留给调用点 */
+    if (!mode_ok) LOG_WRN("条目改 mode 失败: path=%s errno=%d", real_path, mode_err);
 #ifdef TARGET_ANDROID
     char context[256];
     ssize_t ctx_len = lgetxattr(parent, "security.selinux", context, sizeof(context));
@@ -428,31 +477,41 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
 
    同属共享存储内部的改名也照同一口径收敛：宽度由树决定，不由上一次是谁写的决定。
 
+   条目被搬的是**目录**时，收尾走整棵子树：rename 只换顶层名字，子树里每个条目都还
+   带着来源树的属主与 mode，只重挂顶层等于让子文件继续「除写入者谁也读不了」。递归
+   只在落点已判为共享存储的分支里发生，私有树落点照旧一律不动。
+
    失败不致命：属性没挂上是可访问性问题，不该让 rename 本身失败（源可能已删，回滚
    只会连搬移一起丢掉），故只记日志。符号链接跳过：chmod 会穿透链接改到目标文件。 */
-void nsp_rehome_moved_entry(const char* real_path) {
-    if (!real_path || real_path[0] != '/') return;
-    if (!path_in_shared_storage(real_path)) return;
-    struct stat est;
-    if (lstat(real_path, &est) != 0) return; /* 已不在（并发删）：无事可做 */
-    if (S_ISLNK(est.st_mode)) return;
+static bool rehome_one_entry(const char* real_path) {
+    if (!real_path || real_path[0] != '/') return false;
+    if (!path_in_shared_storage(real_path)) return false;
     char parent[PATH_MAX];
     int wn = snprintf(parent, sizeof(parent), "%s", real_path);
-    if (wn <= 0 || (size_t)wn >= sizeof(parent)) return;
+    if (wn <= 0 || (size_t)wn >= sizeof(parent)) return false;
     char* slash = strrchr(parent, '/');
-    if (!slash || slash == parent) return;
+    if (!slash || slash == parent) return false;
     *slash = '\0';
     struct stat pst;
-    if (lstat(parent, &pst) != 0) return;
-    if ((est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) &&
-        lchown(real_path, pst.st_uid, pst.st_gid) != 0)
-        LOG_WRN("落位条目改属主失败: path=%s uid=%u gid=%u errno=%d", real_path,
-                (unsigned)pst.st_uid, (unsigned)pst.st_gid, errno);
+    if (lstat(parent, &pst) != 0) return false;
+    struct stat est;
+    int fd = entry_open_nofollow(real_path, &est);
+    if (fd < 0) return false; /* 已不在（并发删）：无事可做 */
+    if (S_ISLNK(est.st_mode)) {
+        close(fd);
+        return false;
+    }
+    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid)
+        entry_set_owner_fd(fd, real_path, pst.st_uid, pst.st_gid);
     mode_t want = est.st_mode & 07777;
     mode_t final_mode = shared_storage_mode(want, &pst, S_ISDIR(est.st_mode));
-    if (final_mode != want && chmod(real_path, final_mode) != 0)
+    bool mode_ok = true;
+    if (final_mode != want) mode_ok = entry_set_mode_fd(fd, final_mode);
+    int mode_err = errno;
+    close(fd);
+    if (!mode_ok)
         LOG_WRN("落位条目改 mode 失败: path=%s mode=%04o errno=%d", real_path,
-                (unsigned)final_mode, errno);
+                (unsigned)final_mode, mode_err);
 #ifdef TARGET_ANDROID
     char context[256];
     ssize_t ctx_len = lgetxattr(parent, "security.selinux", context, sizeof(context));
@@ -465,6 +524,45 @@ void nsp_rehome_moved_entry(const char* real_path) {
 #endif
     LOG("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", real_path,
         (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want, (unsigned)final_mode);
+    return S_ISDIR(est.st_mode);
+}
+
+/* 落位目录的子树递归。遍历一律 open(目录)+fdopendir 并逐条目判型：子树里的符号
+   链接既不跟随也不递归，否则会顺着链接把**树外**的目录当成自己的子树改属性。
+   深度上限只为兜住异常深的树，不是正常目录的边界。单条目失败只跳过，不中断整棵树
+   ——搬移已经完成，属性收尾能挂多少挂多少。 */
+#define REHOME_MAX_DEPTH 64
+
+static void rehome_subtree(const char* dir_path, int depth) {
+    if (depth >= REHOME_MAX_DEPTH) {
+        LOG_WRN("落位条目递归过深，跳过: path=%s depth=%d", dir_path, depth);
+        return;
+    }
+    int dfd = open(dir_path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (dfd < 0) return;
+    DIR* dp = fdopendir(dfd);
+    if (!dp) {
+        close(dfd);
+        return;
+    }
+    struct dirent* de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        char child[PATH_MAX];
+        int n = snprintf(child, sizeof child, "%s/%s", dir_path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof child) {
+            LOG_WRN("落位条目路径过长，跳过: dir=%s name=%s", dir_path, de->d_name);
+            continue;
+        }
+        if (rehome_one_entry(child)) rehome_subtree(child, depth + 1);
+    }
+    closedir(dp);
+}
+
+void nsp_rehome_moved_entry(const char* real_path) {
+    if (rehome_one_entry(real_path)) rehome_subtree(real_path, 0);
 }
 
 /* 父目录补建时的收尾：中间目录没有「调用方 mode」，用 mkdir 时给的 mode 作
