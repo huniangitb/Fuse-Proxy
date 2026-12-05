@@ -422,6 +422,16 @@ int main(void) {
     /* 非折叠的普通名字不受影响：emoji ZWJ 序列里的 U+200D 只是名字的一部分 */
     expect_cls("/0/DCIM/\U0001F468\u200D\U0001F469\u200D\U0001F467.jpg", NSP_PATH_NORMAL, "");
     expect_cls("/0/Pictures/\U0001F468\u200D\U0001F469\u200D\U0001F467", NSP_PATH_NORMAL, "");
+    /* user 层同样折叠："/<U+200B>0/..." 清理后就是 "/0/..."，首段不认出来
+       就会漏掉容器判定，直接落到真实目录 */
+    expect_cls("/\u200B0", NSP_PATH_USER_ROOT, "");
+    expect_cls("/\u200B0/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/0\u200B/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/obb", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/\u200B0/Download", NSP_PATH_TOPLEVEL, "");
+    expect_cls("/11\u2060/Android/data", NSP_PATH_SKELETON, "");
     /* 列举过滤判据与分类共用同一口径 */
     expect_container("/Android/data", true, false);
     expect_container("/Android/data/", true, false);
@@ -573,6 +583,22 @@ int main(void) {
              mkdecide_installer("/0/Android/data\u200B/com.other.app/x", NSP_ACL_OP_GENERIC_READ,
                                 "com.installer.app"),
              NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的 data 列举 → EACCES",
+             mkdecide("/\u200B0/Android/data", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true,
+                      0, true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的 obb 列举 → EACCES",
+             mkdecide("/\u200B0/Android/obb", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的他包子树 → ENOENT",
+             mkdecide("/\u200B0/Android/data/com.other.app/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的自己包 → ALLOW",
+             mkdecide("/\u200B0/Android/data/com.mine/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
     /* 内核不折叠 U+180F：这条路在真机上落不到 Android/data，按普通路径处理 */
     expect_v("data\u180F opendir → ALLOW（内核不折叠）",
              mkdecide("/0/Android/data\u180F", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,

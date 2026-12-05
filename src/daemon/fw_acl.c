@@ -148,6 +148,23 @@ static bool acl_is_default_toplevel(const char* name, size_t len) {
     return false;
 }
 
+/* 段是否为十进制 <user_id>：折叠后再看，默认可忽略码点不算数。不折叠会把
+   "/<U+200B>0/Android/data" 判成普通目录——那条路径清理后就是真实的
+   "0/Android/data"，即容器本身。 */
+static bool acl_seg_is_user_id(const char* seg, const char* end) {
+    bool any = false;
+    const char* c = seg;
+    while (c < end) {
+        uint32_t cp = ACL_CP_INVALID;
+        const char* next = acl_fold_next(c, end, &cp);
+        if (cp == ACL_CP_EOF) break;
+        if (cp == ACL_CP_INVALID || cp < '0' || cp > '9') return false;
+        any = true;
+        c = next;
+    }
+    return any;
+}
+
 /* 跳过路径开头的可选 "/<user_id>" 段（v1 挂载点 = /storage/emulated，
    应用看到的是 "/0/..."）。返回指向剩余部分的指针（可能指向结尾 '\0'）。 */
 static const char* acl_skip_user_layer(const char* p) {
@@ -156,9 +173,7 @@ static const char* acl_skip_user_layer(const char* p) {
     const char* e = p;
     while (*e && *e != '/') e++;
     if (e == seg) return p; /* 空段 */
-    for (const char* c = seg; c < e; c++) {
-        if (*c < '0' || *c > '9') return p; /* 非纯数字：不是 user 层 */
-    }
+    if (!acl_seg_is_user_id(seg, e)) return p; /* 非纯数字：不是 user 层 */
     /* 纯数字首段即 <user_id> 层（v1 挂载点 /storage/emulated 下应用只看到
        "/0/..."）；"\0" 或 "/" 结尾时它是卷根本身，剥完指向结尾 → 分类为 ROOT。 */
     const char* q = e;
@@ -189,10 +204,7 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     {
         const char* e = p;
         while (*e && *e != '/') e++;
-        bool digits = (e > p);
-        for (const char* c = p; c < e && digits; c++)
-            if (*c < '0' || *c > '9') digits = false;
-        if (digits) {
+        if (acl_seg_is_user_id(p, e)) {
             const char* q = e;
             while (*q == '/') q++;
             if (!*q) return NSP_PATH_USER_ROOT;
