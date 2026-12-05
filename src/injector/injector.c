@@ -2187,18 +2187,108 @@ static void on_inotify_event(void) {
     if (conf_events > 0) injector_request_reload(first_name, conf_events);
 }
 
+/* ================== IPC 连接记账与空闲回收 ==================
+
+   accept 之后对端一言不发时，epoll 只会在**有数据**时唤醒：这条连接就此挂在
+   fd 表与 epoll 注册表里，直到 injector 重启。injector 的 fd 配额同时供挂载、
+   inotify 与各类管道使用，泄漏几十条就足以让后续 accept 拿到 EMFILE——现场
+   表现为"注入突然不工作了"，而日志里只有客户端连不上。
+   这里按建立时刻记账：主循环每次唤醒先回收超期未使用的连接，并把 epoll_wait
+   的超时设到最近一条的到期点；没有在册连接时仍是无限等待，稳态不引入唤醒。
+   表有界，满时先回收超期的，仍无空位就拒掉新连接（链表都没建）。 */
+
+#define IPC_CLIENT_MAX 64
+#define IPC_CLIENT_IDLE_MS 5000
+
+typedef struct {
+    bool in_use; /* 占用位不能拿 fd 当哨兵：fd 0 是合法值，零初始化会把满表当空格 */
+    int fd;
+    int64_t since;
+} IpcClientSlot;
+
+static IpcClientSlot g_ipc_clients[IPC_CLIENT_MAX];
+static int g_ipc_client_count = 0; /* 在册条数（0 时不做任何到期计算） */
+
+static void ipc_client_forget(int fd) {
+    if (fd < 0) return;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use || g_ipc_clients[i].fd != fd) continue;
+        g_ipc_clients[i].in_use = false;
+        g_ipc_clients[i].fd = -1;
+        if (g_ipc_client_count > 0) g_ipc_client_count--;
+        return;
+    }
+}
+
+/* 回收超期连接（EPOLL_CTL_DEL + close），返回回收条数。只在事件循环线程上跑。 */
+static int ipc_client_reap(int64_t now) {
+    if (g_ipc_client_count == 0) return 0;
+    int n = 0;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use) continue;
+        int fd = g_ipc_clients[i].fd;
+        if (now - g_ipc_clients[i].since < IPC_CLIENT_IDLE_MS) continue;
+        g_ipc_clients[i].in_use = false;
+        g_ipc_clients[i].fd = -1;
+        g_ipc_client_count--;
+        epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+        close(fd);
+        n++;
+    }
+    if (n > 0) LOG_DBG("回收 %d 条空闲 IPC 连接（超 %dms 未发请求）", n, IPC_CLIENT_IDLE_MS);
+    return n;
+}
+
+/* 距最近一条到期的毫秒数；无在册连接返回 -1（无限等待）。上限就是空闲阈值，
+   故不需要再夹一次。 */
+static int ipc_client_wait_ms(int64_t now) {
+    if (g_ipc_client_count == 0) return -1;
+    int64_t min_left = IPC_CLIENT_IDLE_MS;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use) continue;
+        int64_t left = IPC_CLIENT_IDLE_MS - (now - g_ipc_clients[i].since);
+        if (left < min_left) min_left = left;
+    }
+    return min_left <= 0 ? 0 : (int)min_left;
+}
+
+static bool ipc_client_track(int fd, int64_t now) {
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (g_ipc_clients[i].in_use) continue;
+        g_ipc_clients[i].in_use = true;
+        g_ipc_clients[i].fd = fd;
+        g_ipc_clients[i].since = now;
+        g_ipc_client_count++;
+        return true;
+    }
+    return false;
+}
+
 static void on_ipc_accept(int ipc_sock) {
     int client_fd = accept(ipc_sock, nullptr, nullptr);
-    if (client_fd >= 0) {
-        int flags = fcntl(client_fd, F_GETFL, 0);
-        fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
-        fcntl(client_fd, F_SETFD, FD_CLOEXEC);
-        struct epoll_event ev_client = {.events = EPOLLIN | EPOLLONESHOT, .data.fd = client_fd};
-        epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, client_fd, &ev_client);
+    if (client_fd < 0) return;
+    int flags = fcntl(client_fd, F_GETFL, 0);
+    fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+    fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    int64_t now = nsp_retry_now_ms();
+    if (!ipc_client_track(client_fd, now)) {
+        ipc_client_reap(now); /* 表满先腾一次地方 */
+        if (!ipc_client_track(client_fd, now)) {
+            LOG_WRN("IPC 连接表已满（%d 条），拒绝新连接", IPC_CLIENT_MAX);
+            close(client_fd);
+            return;
+        }
+    }
+    struct epoll_event ev_client = {.events = EPOLLIN | EPOLLONESHOT, .data.fd = client_fd};
+    if (epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, client_fd, &ev_client) != 0) {
+        ipc_client_forget(client_fd);
+        close(client_fd);
     }
 }
 
 static void on_client_fd(int fd) {
+    /* 两条分支都在自己手里 DEL + close 消费掉这条 fd，故先撤记账。 */
+    ipc_client_forget(fd);
     /* 先在锁内摘表取出 ctx（消费即摘）：命中说明这是异步挂载的 status pipe，
        否则才是普通 IPC 客户端。事件处理放在锁外（可能耗时）。 */
     pthread_mutex_lock(&g_async_mount_mutex);
@@ -2316,7 +2406,15 @@ static void on_due_event(int due_fd) {
 static void injector_event_loop(const InjectorFds* fds) {
     struct epoll_event events[64];
     while (!g_should_exit) {
-        int nfds = epoll_wait(g_epoll_fd, events, 64, -1);
+        /* 有在册 IPC 连接才需要定时唤醒：先回收超期的，再把等待上限设到最近
+           一条的到期点。没有在册连接时保持无限等待。 */
+        int timeout_ms = -1;
+        if (g_ipc_client_count > 0) {
+            int64_t now = nsp_retry_now_ms();
+            ipc_client_reap(now);
+            timeout_ms = ipc_client_wait_ms(now);
+        }
+        int nfds = epoll_wait(g_epoll_fd, events, 64, timeout_ms);
         if (nfds < 0) {
             if (errno == EINTR) continue;
             PERROR("epoll_wait 失败");
