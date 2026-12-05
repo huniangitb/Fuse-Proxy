@@ -137,6 +137,10 @@ bool config_read_end(uint64_t gen) {
 
 bool config_read_in_slot(void) { return g_cfg_read_depth > 0; }
 
+uint64_t config_current_gen(void) {
+    return atomic_load_explicit(&g_cfg_gen, memory_order_acquire);
+}
+
 uint64_t config_publish_begin(void) {
     uint64_t g = atomic_load_explicit(&g_cfg_gen, memory_order_relaxed);
     atomic_store_explicit(&g_cfg_gen, g + 1, memory_order_release);
