@@ -1271,20 +1271,15 @@ static bool view_parse_section(char* p, char** name_out, int* uid_out, bool* ena
         *colon = '\0';
         const char* d = colon + 1;
         while (isspace((unsigned char)*d)) d++;
-        bool numeric = (*d != '\0');
-        for (const char* q = d; *q; q++)
-            if (!isdigit((unsigned char)*q)) {
-                numeric = false;
-                break;
-            }
-        if (numeric) {
-            long v = strtol(d, NULL, 10);
-            if (v < 0 || v > 99999)
-                numeric = false; /* 越界（含 atoi 溢出 UB）→ 无 uid 标记 */
-            else
-                uid = (int)v;
-        }
-        if (!numeric)
+        /* 手写的 isdigit 循环 + strtol + 99999 魔法数已收敛到公共解析器：
+           它按 hi 边累加边截断，溢出 UB 也判非法（旧写法靠 strtol 的
+           LONG_MAX 兜底，注释里那句「含 atoi 溢出 UB」其实说的是更早的版本）。
+           上界沿用 99999 而不是 /data/media 扫描用的 MAX_REASONABLE_UID：
+           这里是段头的 user_id，改成 1000 会把既有配置的 uid 标记判成非法。 */
+        int parsed = 0;
+        if (nsp_str_parse_uint_range(d, 0, 99999, &parsed))
+            uid = parsed;
+        else
             LOG_WRN("段头 [%s] 的 uid 标记 \"%s\" 非法，按无 uid（-1）处理", sec, colon + 1);
     }
     *name_out = sec;

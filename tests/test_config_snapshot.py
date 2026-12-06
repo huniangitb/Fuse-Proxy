@@ -141,6 +141,33 @@ def check_publisher_log_gate():
     return 1
 
 
+def check_section_uid_parser():
+    """段头 `[pkg:uid]` 的 uid 解析必须走公共解析器（不再手刻 isdigit + strtol）。
+
+    判别性：`CONFIG_PARSER_SRC=<旧源码副本>` 时本函数必须报红——旧实现里
+    `if (!isdigit((unsigned char)*q))` 与 `long v = strtol(d, NULL, 10);`
+    两句都在，且上界是裸写的 99999 字面量。
+    """
+    path = os.environ.get("CONFIG_PARSER_SRC") or os.path.join(
+        ROOT, "src", "config", "config_parser.c")
+    try:
+        with open(path, encoding="utf-8") as fh:
+            text = fh.read()
+    except OSError as exc:
+        print(f"无法读取 {path}: {exc}", file=sys.stderr)
+        return 1
+    fails = 0
+    for bad in ("if (!isdigit((unsigned char)*q))", "long v = strtol(d, NULL, 10);"):
+        if bad in text:
+            print(f"❌ 段头 uid 解析仍是手写实现: {bad}", file=sys.stderr)
+            fails += 1
+    if "nsp_str_parse_uint_range(d, 0, 99999, &parsed)" not in text:
+        print("❌ 段头 uid 解析没走 nsp_str_parse_uint_range(d, 0, 99999, ...)",
+              file=sys.stderr)
+        fails += 1
+    return fails
+
+
 def run_case(tmpdir):
     config_dir = os.path.join(tmpdir, "config")
     shutil.copytree(FIXTURE, config_dir)
@@ -170,6 +197,7 @@ def main():
         print(f"缺少 fixture 配置目录 {FIXTURE}", file=sys.stderr)
         return 1
     fails = check_publisher_log_gate()
+    fails += check_section_uid_parser()
     # TemporaryDirectory：无论成功/失败/异常都在 finally 清理，不泄漏临时目录
     with tempfile.TemporaryDirectory(prefix="cfg_snapshot_") as tmpdir:
         fails += run_case(tmpdir)
