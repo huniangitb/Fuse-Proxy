@@ -66,7 +66,8 @@ static void (*g_reload_hook)(void) = nullptr;
 
 /* IO 监控开关缓存：按 uid 存三层合并结果。热路径（每次 FUSE 请求）只做一次
    原子 load + 定长比较，避免每请求解析 uid→包名并线性扫 g_app_cfgs。
-   重载时 g_gen 递增即整体失效（不需遍历清理），与配置索引同代际。 */
+   槽的代际标签是配置发布代际（config_current_gen）：它随配置原子换代，槽无需
+   遍历清理即整体失效，也不会出现「标签已新、内容还是旧」的窗口。 */
 #define FW_MON_CACHE_SIZE 2048
 typedef struct {
     _Atomic uint64_t seq; /* 奇数 = 写者进行中 */
@@ -81,8 +82,10 @@ static pthread_mutex_t g_mon_fill_lock = PTHREAD_MUTEX_INITIALIZER;
 /* 三层合并：应用显式 > 类别显式 > 全局（模块侧 config_parser 的 print_active_rules
    用同一套优先级，改这里须同步核对）。
    包名不可解析时模块侧只认 GLOBAL，此处同口径：lookup_ok=false 时不做
-   应用段/类别段匹配（uid<10000 例外——system 伪包仍参与 SYSTEM_APPS）。 */
-static bool monitor_uncached(uid_t uid, pid_t tid) {
+   应用段/类别段匹配（uid<10000 例外——system 伪包仍参与 SYSTEM_APPS）。
+   *gen_out 收到「这次合并结果读自哪个代际」：只有 config_read_end 确认读期间
+   没有发布，这个代际才与读到的配置对应，才配当缓存槽的标签。 */
+static bool monitor_uncached(uid_t uid, pid_t tid, uint64_t* gen_out) {
     char pkg[128];
     bool lookup_ok = fw_pkg_resolve(uid, tid, pkg, sizeof pkg);
     int user_id = (int)(uid / NSP_PER_USER_UID_STRIDE);
@@ -106,13 +109,19 @@ static bool monitor_uncached(uid_t uid, pid_t tid) {
         bool on = (cfg && cfg->monitor_explicit) ? cfg->monitor
                   : (cat && cat->monitor_explicit) ? cat->monitor
                                                    : g_global_cfg.monitor;
-        if (config_read_end(gen)) return on; /* 读期间发生发布：整体重试 */
+        if (config_read_end(gen)) { /* 读期间发生发布：整体重试 */
+            if (gen_out) *gen_out = gen;
+            return on;
+        }
     }
 }
 
 bool fw_config_monitor_for(uid_t uid, pid_t tid) {
     FwMonSlot* s = &g_mon_slots[uid % FW_MON_CACHE_SIZE];
-    uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
+    /* 命中判定用「已发布配置的代际」，不是 g_gen：g_gen 在换入新索引之前就递增
+       （见 reload_once 的先后顺序），拿它当标签会把「按旧配置算出的结果」记成新
+       代际，此后每次重载都继续命中，结果永久不生效。 */
+    uint64_t cur_gen = config_current_gen();
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 填充进行中：重试 */
@@ -121,16 +130,17 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
         bool smon = s->monitor;
         uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 != s2) continue; /* 快照撕裂：重试 */
-        if (suid == uid && sgen == gen) return smon;
+        if (suid == uid && sgen == cur_gen) return smon;
         break;
     }
 
-    bool on = monitor_uncached(uid, tid);
+    uint64_t read_gen = 0;
+    bool on = monitor_uncached(uid, tid, &read_gen);
     pthread_mutex_lock(&g_mon_fill_lock);
     uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 1, memory_order_release);
     s->uid = uid;
-    s->gen = gen;
+    s->gen = read_gen;
     s->monitor = on;
     atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
     pthread_mutex_unlock(&g_mon_fill_lock);
