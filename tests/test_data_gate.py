@@ -262,6 +262,20 @@ def section_b():
     # 于是 injector 自身上下文被 SELinux 拒绝读 /data/media/<uid>（EACCES）时这道门
     # 永久关死：不挂载任何应用、现场只有一行 DEBUG。ENOENT/ENOTDIR 才是「还没建」，
     # 其它 errno 与属性读取同一口径按未知处理（未知不判未就绪，见 data_gate.h）。
+    # B17/B18：defer 的两处唤醒细节。defer 是个"推迟到某时刻再跑"的闸，谁设它谁
+    # 负责臂定时器——但本轮可能是被入队 eventfd / reload 窗口提前唤醒的，一次性
+    # 定时器已烧掉，早退不重臂就没人按 defer 再叫醒一次（首轮快档重试要等到下一个
+    # 1s tick）。反过来，队列空时设 defer 没有意义：arm_due_timer 空队列本来就把
+    # 定时器解除，而留下的过期 defer 会把门开后入队的第一轮重试再拖 100ms。
+    defer_block = brace_block(retry, retry.find("if (g_retry_defer_ms > 0)") + len("if (g_retry_defer_ms > 0)")) \
+        if "if (g_retry_defer_ms > 0)" in retry else ""
+    fails += check("B17_defer_early_return_rearms",
+                   "arm_due_timer()" in defer_block,
+                   "defer 未到期早退必须重臂定时器（旧写法直接 return，快档被拖到 1s tick）")
+    fails += check("B18_gate_defer_needs_pending",
+                   "nsp_retry_next_due_ms(" in gate_block,
+                   "门外设 defer 前必须确认队列非空（否则留下过期 defer 拖慢门开后的首轮重试）")
+
     root_probe = gate_c[gate_c.find("static int storage_root_state"):]
     root_probe = root_probe[:root_probe.find("\n}")] if root_probe else ""
     fails += check("B16_root_probe_errno_split",

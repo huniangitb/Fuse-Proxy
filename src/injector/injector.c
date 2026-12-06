@@ -1903,13 +1903,23 @@ static void retry_pending_mounts(void) {
     if (!data_gate_check()) {
         /* 门关着：条目一个都不取（不消耗尝试次数），但定时器必须推远——门关期间
            队首条目恒为"已到期"，不设 defer 就每 1ms 唤醒一次主循环空转。
-           100ms 的轮询足够跟上 vold / 解锁的节奏，也不至于让门开后多等。 */
-        g_retry_defer_ms = nsp_retry_now_ms() + NSP_DATA_GATE_RETRY_MS;
-        arm_due_timer();
+           100ms 的轮询足够跟上 vold / 解锁的节奏，也不至于让门开后多等。
+           队列空时不必设：arm_due_timer 空队列本来就把定时器解除，而留下的过期
+           defer 会把门开后入队的第一轮重试再拖 100ms。 */
+        if (nsp_retry_next_due_ms(nsp_retry_now_ms()) >= 0) {
+            g_retry_defer_ms = nsp_retry_now_ms() + NSP_DATA_GATE_RETRY_MS;
+            arm_due_timer();
+        }
         return;
     }
     if (g_retry_defer_ms > 0) {
-        if (nsp_retry_now_ms() < g_retry_defer_ms) return;
+        if (nsp_retry_now_ms() < g_retry_defer_ms) {
+            /* 早退也要重臂：本轮可能是被入队 eventfd 或 reload 窗口提前唤醒的，
+               一次性定时器已经烧掉，不重臂就没人按 defer 再叫醒一次，首轮快档
+               重试（20ms 档）要等到下一个 1s tick。 */
+            arm_due_timer();
+            return;
+        }
         g_retry_defer_ms = 0;
     }
     const char* mnt_src_retry = get_active_mnt_src();
