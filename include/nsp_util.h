@@ -99,6 +99,14 @@ void nsp_app_rule_path(const char* config_dir, int uid, const char* pkg, char* o
  * 各目录扫描点（log_ctl/rule_server/config_publisher）共用，避免字面量漂移 */
 bool nsp_is_app_rules_dirname(const char* name);
 
+/* 目录名 → uid：App-rules = 0、App-rules-<十进制> = 该 uid。
+ * 非法名（空后缀 "App-rules-"、非纯数字、溢出、超出 MAX_REASONABLE_UID）
+ * 一律返回 false，调用方据此跳过——收敛前三处口径不一致：config 侧用
+ * nsp_str_parse_uint_range，rule_server 的列表接口一处用 atoi（"App-rules-abc"
+ * 静默变 uid 0，垃圾目录混进用户 0 的应用表）、一处用 strtol（空后缀也判成
+ * uid 0，与裸 App-rules 重复），且上界各写一份（100000 vs 1000）。 */
+bool nsp_app_rules_dir_uid(const char* name, int* uid);
+
 /* ---- 通用动态扩充（低内存快道 + 堆溢出）----
  *
  * 动机：散落的固定栈缓冲 + fgets/snprintf 截断是本仓最多的静默丢数据来源

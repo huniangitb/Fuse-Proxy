@@ -228,6 +228,18 @@ bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out) {
     return true;
 }
 
+bool nsp_app_rules_dir_uid(const char* name, int* uid) {
+    if (!name) return false;
+    if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
+        if (uid) *uid = 0;
+        return true;
+    }
+    /* "-" 后缀形态长度 = "App-rules-" 字面量长度（sizeof-1 = 10） */
+    const size_t plen = sizeof(NSP_APP_RULES_DIRNAME "-") - 1;
+    if (strncmp(name, NSP_APP_RULES_DIRNAME "-", plen) != 0) return false;
+    return nsp_str_parse_uint_range(name + plen, 0, MAX_REASONABLE_UID - 1, uid);
+}
+
 bool nsp_is_app_rules_dirname(const char* name) {
     /* "-" 后缀形态长度 = "App-rules-" 字面量长度（sizeof-1 = 10） */
     return name &&

@@ -140,6 +140,19 @@ def main():
     with open(os.path.join(user10_dir, "com.user10.disabled.conf.disabled"), "w", encoding="utf-8") as f:
         f.write("HIDE /sdcard/u10_hidden\n")
 
+    # 判别性：垃圾用户目录名不得被解析成任何用户。收敛前 rule_server 的应用列表
+    # 用 atoi（App-rules-abc / App-rules- / App-rules-10x 分别静默变 uid 0、0、10，
+    # 这些目录里的 .conf 就混进用户 0/10 的应用表），用户列表用 strtol + 上界
+    # 100000（App-rules-5000 变成一个空用户，与 config 侧 1000 的口径漂移）。
+    for junk, pkg in (("App-rules-abc", "com.junk.alpha"),
+                      ("App-rules-", "com.junk.empty"),
+                      ("App-rules-10x", "com.junk.junk10"),
+                      ("App-rules-5000", "com.junk.big")):
+        junk_dir = os.path.join(conf_dir, junk)
+        os.makedirs(junk_dir, exist_ok=True)
+        with open(os.path.join(junk_dir, pkg + ".conf"), "w", encoding="utf-8") as f:
+            f.write("RO /sdcard/junk\n")
+
     proc = subprocess.Popen(
         [RULE_SERVER, "--foreground", "--config-dir", conf_dir, "--socket", sock_name],
         stdout=subprocess.DEVNULL,
@@ -677,6 +690,11 @@ def check(proc, sock_name, conf_dir):
     expect("USERS 含 uid 0 与 10", uids == [0, 10], users)
     u10 = next((u for u in users if u["uid"] == 10), None)
     expect("USERS uid10 app_count=2（含 .disabled）", u10 is not None and u10["app_count"] == 2, u10)
+    # 垃圾目录名（App-rules-abc / App-rules- / App-rules-10x / App-rules-5000）既不
+    # 能造出用户，也不能把其中的 .conf 混进用户 0/10 的应用表
+    r = send_cmd(proc, sock_name, {"cmd": "LIST"})
+    junk_pkgs = sorted(a["pkg"] for a in r["data"]["apps"] if a["pkg"].startswith("com.junk."))
+    expect("LIST 不含垃圾用户目录里的应用", junk_pkgs == [], junk_pkgs)
 
     # 2. GET uid 过滤：仅返回该用户的应用（不含 uid 0 的 com.example.app）
     r = send_cmd(proc, sock_name, {"cmd": "GET", "uid": 10})

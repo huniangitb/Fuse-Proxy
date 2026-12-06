@@ -6,6 +6,9 @@
  * -DUTIL_PROC_LEGACY：不链接 nsp_util.c，改用收敛前的旧口径（fast_pid 看首字符 +
  * atoi；status 行 strncmp 后直接 atoi），用来证明本套件对旧实现是判别性的。
  *
+ * 同时覆盖 nsp_app_rules_dir_uid（App-rules 目录名 → uid）：垃圾名判否、上界
+ * 取 MAX_REASONABLE_UID-1、前导零按十进制。
+ *
  * 输出：每个用例一行 `case <名> ok=<0|1> got=<n> want=<n>`；退出码 = 失败用例数。
  */
 #include <stdbool.h>
@@ -13,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
+
+#include "nsp_constants.h"
 
 #ifdef UTIL_PROC_LEGACY
 /* 旧口径：只认首字符，之后交给 atoi（12abc 会变成 12，超长数字串是 UB）。 */
@@ -28,6 +33,20 @@ static bool nsp_proc_status_int(const char* line, const char* key, int* out) {
     const size_t klen = strlen(key);
     if (klen == 0 || strncmp(line, key, klen) != 0) return false;
     if (out) *out = atoi(line + klen);
+    return true;
+}
+
+/* 旧口径（rule_server 的应用列表）：App-rules 判 0，其余后缀一律 atoi——
+   App-rules-abc / App-rules- 变 uid 0、App-rules-10x 变 uid 10，且没有上界。
+   （用户列表那条旧路是 strtol + 上界 100000，本驱动只复刻更坏的一条。） */
+static bool nsp_app_rules_dir_uid(const char* name, int* uid) {
+    if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
+        if (uid) *uid = 0;
+        return true;
+    }
+    const size_t plen = sizeof(NSP_APP_RULES_DIRNAME "-") - 1;
+    if (strncmp(name, NSP_APP_RULES_DIRNAME "-", plen) != 0) return false;
+    if (uid) *uid = atoi(name + plen);
     return true;
 }
 #else
@@ -52,6 +71,12 @@ static void check_name(const char* name, const char* input, bool want_ok, int wa
 static void check_status(const char* name, const char* line, const char* key, bool want_ok, int want) {
     int got = -12345;
     const bool got_ok = nsp_proc_status_int(line, key, &got);
+    report(name, got_ok, got_ok ? got : 0, want_ok, want);
+}
+
+static void check_rules_dir(const char* name, const char* input, bool want_ok, int want) {
+    int got = -12345;
+    const bool got_ok = nsp_app_rules_dir_uid(input, &got);
     report(name, got_ok, got_ok ? got : 0, want_ok, want);
 }
 
@@ -89,6 +114,18 @@ int main(void) {
         }
         report("C13_self_tgid", found, found ? tgid : 0, true, (int)getpid());
     }
+
+    /* App-rules 目录名 → uid：垃圾名必须判否（旧 atoi 口径全当 uid 0/10）。 */
+    check_rules_dir("C14_rules_zero", "App-rules", true, 0);
+    check_rules_dir("C15_rules_uid10", "App-rules-10", true, 10);
+    check_rules_dir("C16_rules_empty_suffix", "App-rules-", false, 0);
+    check_rules_dir("C17_rules_alpha", "App-rules-abc", false, 0);
+    check_rules_dir("C18_rules_trailing_junk", "App-rules-10x", false, 0);
+    check_rules_dir("C19_rules_over_bound", "App-rules-5000", false, 0);
+    check_rules_dir("C20_rules_bound_edge", "App-rules-999", true, 999);
+    check_rules_dir("C21_rules_leading_zero", "App-rules-007", true, 7);
+    check_rules_dir("C22_rules_lowercase", "app-rules-10", false, 0);
+    check_rules_dir("C23_rules_not_family", "App-rulesx", false, 0);
 
     printf("total_fails=%d\n", g_fails);
     return g_fails;

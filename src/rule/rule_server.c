@@ -1169,15 +1169,10 @@ static json_object* build_apps_json_filtered(int uid_filter) {
     struct dirent* de;
     while ((de = readdir(d)) != NULL) {
         const char* name = de->d_name;
+        /* 目录名解析走公共出口：旧实现用 atoi，App-rules-abc / App-rules-10x
+           静默变 uid 0，把垃圾目录里的 .conf 混进用户 0 的应用表 */
         int uid = 0;
-        if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
-            uid = 0;
-        } else if (strncmp(name, NSP_APP_RULES_DIRNAME "-",
-                           sizeof(NSP_APP_RULES_DIRNAME "-") - 1) == 0) {
-            uid = atoi(name + sizeof(NSP_APP_RULES_DIRNAME "-") - 1);
-        } else {
-            continue;
-        }
+        if (!nsp_app_rules_dir_uid(name, &uid)) continue;
         if (uid_filter >= 0 && uid != uid_filter) continue;
         char dir[PATH_MAX];
         nsp_app_rule_dir(g_config_dir, uid, dir, sizeof(dir));
@@ -1226,16 +1221,11 @@ static json_object* build_users_json(void) {
     struct dirent* de;
     while ((de = readdir(d)) != NULL) {
         const char* name = de->d_name;
-        int uid = -1;
-        if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
-            uid = 0;
-        } else if (strncmp(name, NSP_APP_RULES_DIRNAME "-",
-                           sizeof(NSP_APP_RULES_DIRNAME "-") - 1) == 0) {
-            char* end = NULL;
-            long v = strtol(name + sizeof(NSP_APP_RULES_DIRNAME "-") - 1, &end, 10);
-            if (end && *end == '\0' && v >= 0 && v <= 100000) uid = (int)v;
-        }
-        if (uid < 0) continue;
+        /* 旧实现用 strtol + 自定上界 100000：空后缀 "App-rules-" 会判成 uid 0
+           （与裸 App-rules 重复列出），上界也与 config 侧 MAX_REASONABLE_UID
+           漂移。现在与 config 扫描共用同一条解析与同一条上界。 */
+        int uid = 0;
+        if (!nsp_app_rules_dir_uid(name, &uid)) continue;
         char dir[PATH_MAX];
         nsp_app_rule_dir(g_config_dir, uid, dir, sizeof(dir));
         int app_cnt = 0;

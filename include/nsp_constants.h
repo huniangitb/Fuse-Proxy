@@ -22,6 +22,12 @@
 #define NSP_SYSTEM_APP_UID_MIN  10000
 #define NSP_PER_USER_UID_STRIDE 100000
 
+/* App-rules-<uid> 目录名与活跃用户扫描接受的 uid 上界（不含）：Android 单机
+ * 用户数远小于此，超出的目录名按垃圾处理。framework 的 config 扫描与不链接
+ * common.c 的 rule_server 用户/应用列表共用这一条（唯一出处；rule_server 曾
+ * 私刻 100000，与 config 侧的 1000 漂移）。 */
+#define MAX_REASONABLE_UID 1000
+
 /* ================= Android 存储路径 =================
  * 应用可见的外部存储根（/sdcard 的规范路径）。与真实物理存储根
  * NSP_STORAGE_BASE（/data/media）是两回事：前者是规则路径与挂载点的公共
