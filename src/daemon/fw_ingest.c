@@ -17,6 +17,8 @@
 #include "module_guard.h"
 #include "module_loader.h"
 #include "nsp_log.h"
+#include "nsp_util.h"
+#include <stdatomic.h>
 
 /* 回读块大小：一次 64KiB 进栈，后端 read 的粒度由模块自己决定 */
 #define FW_INGEST_CHUNK (64 * 1024)
@@ -27,6 +29,19 @@
 /* 半成品后缀：与落点同目录（跨设备 rename 不能原子），扩展名不是媒体，
    扫描侧不会把写到一半的文件入库。 */
 #define FW_INGEST_TMP_SUFFIX ".nsp-ingest"
+
+/* 落点物化的日志预算：这条路径每写一个后端文件就跑一次（批量上传 = N 条），
+   成功侧按"首个 + 每 1024 次"，失败侧按 5 分钟一条（同因折叠并计数）。 */
+enum { INGEST_FAIL_WRITE = 0, INGEST_FAIL_RENAME = 1, INGEST_FAIL_N };
+static NspLogGate g_ingest_fail_gate[INGEST_FAIL_N];
+static const char* const g_ingest_fail_what[INGEST_FAIL_N] = {"回读写入", "落点改名"};
+
+static bool ingest_ok_due(unsigned long* out_n) {
+    static atomic_ulong seq;
+    unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
+    if (out_n) *out_n = n;
+    return n == 1 || (n & 1023u) == 0;
+}
 
 static int ingest_write_all(int fd, const char* buf, size_t len) {
     size_t done = 0;
@@ -123,7 +138,11 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     }
     if (rc != 0) {
         unlink(tmp);
-        LOG_WRN("后端落点物化失败：%s（%s rc=%d），本地不留副本", real, op, rc);
+        unsigned folded = 0;
+        if (nsp_log_gate(&g_ingest_fail_gate[INGEST_FAIL_WRITE], nullptr, 300, &folded))
+            LOG_WRN("后端落点物化失败：%s（%s rc=%d），本地不留副本（%s侧 5 分钟内同因已"
+                    "折叠 %u 次）",
+                    real, op, rc, g_ingest_fail_what[INGEST_FAIL_WRITE], folded);
         return rc;
     }
     /* 属性收尾走唯一出口（属主跟随父目录、共享存储组位、SELinux 上下文）：
@@ -132,9 +151,14 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     if (rename(tmp, real) != 0) {
         int err = errno;
         unlink(tmp);
-        LOG_WRN("后端落点物化改名失败：%s（errno=%d）", real, err);
+        unsigned folded = 0;
+        if (nsp_log_gate(&g_ingest_fail_gate[INGEST_FAIL_RENAME], nullptr, 300, &folded))
+            LOG_WRN("后端落点物化改名失败：%s（errno=%d，%s侧 5 分钟内同因已折叠 %u 次）", real,
+                    err, g_ingest_fail_what[INGEST_FAIL_RENAME], folded);
         return -err;
     }
-    LOG_DBG("后端落点已物化：%s bytes=%lld", real, (long long)off);
+    unsigned long ok_n = 0;
+    if (ingest_ok_due(&ok_n))
+        LOG_DBG("后端落点已物化：%s bytes=%lld（累计 %lu 个）", real, (long long)off, ok_n);
     return 0;
 }

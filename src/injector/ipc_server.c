@@ -16,6 +16,7 @@
 #include <sys/un.h>
 #include <errno.h>
 #include <stddef.h>
+#include <stdatomic.h>
 #include <fcntl.h>
 #include <pthread.h>
 #include <poll.h>
@@ -320,7 +321,9 @@ static void* ipc_restore_thread(void* raw) {
         LOG_DBG("IPC还原无需动作: %s(PID:%d) %ldms内视图始终非项目 FUSE (尝试%d次)", arg->pkg,
                 arg->pid, total_ms, attempts);
     } else {
-        LOG_ERR("IPC还原失败: %s(PID:%d) ret=%d (尝试%d次, %ldms)", arg->pkg, arg->pid, ret,
+        /* 失败已由 perform_app_restore 带包名报过（唯一 loud 出口）；这里只补
+           重试次数与耗时，供诊断，不再重复一条 ERROR。 */
+        LOG_DBG("IPC还原失败: %s(PID:%d) ret=%d (尝试%d次, %ldms)", arg->pkg, arg->pid, ret,
                 attempts, total_ms);
     }
     /* 先通知主流程：还原已完成（主流程多半早已 ACK 放行——v2 不依赖这次阻塞）。
@@ -344,8 +347,12 @@ static void* ipc_mount_thread(void* raw) {
         struct sched_param param;
         param.sched_priority = sched_get_priority_max(SCHED_FIFO);
         if (pthread_setschedparam(pthread_self(), SCHED_FIFO, &param) != 0) {
-            /* 降级：SCHED_FIFO 需要 CAP_SYS_NICE，失败时退化为最低 nice */
-            LOG_DBG("IPC线程: SCHED_FIFO 设置失败(%s), 降级为 nice -20", strerror(errno));
+            /* 降级：SCHED_FIFO 需要 CAP_SYS_NICE，失败时退化为最低 nice。每个应用
+               冷启动都会走到这里，且内容恒定（同一 errno）⇒ 每进程只报首次。 */
+            static atomic_bool sched_degraded_logged;
+            if (!atomic_exchange_explicit(&sched_degraded_logged, true, memory_order_relaxed))
+                LOG_DBG("IPC线程: SCHED_FIFO 设置失败(%s), 降级为 nice -20（此后同因不再重复）",
+                        strerror(errno));
             setpriority(PRIO_PROCESS, 0, -20);
         }
     }
@@ -424,7 +431,9 @@ static void* ipc_mount_thread(void* raw) {
         LOG_DBG("IPC挂载延迟: %s(PID:%d) 视图未就绪，已 fail-open 交后台重试，耗时: %ldus",
                 arg->pkg, arg->pid, elapsed_us);
     } else {
-        LOG_ERR("IPC挂载失败: %s(PID:%d) 耗时: %ldus", arg->pkg, arg->pid, elapsed_us);
+        /* 不在这里再报一条 ERROR：真失败已由 mount_manager.c 带 errno/strerror 报出
+           （同步挂载失败 / 状态读取失败 / 源不可用），而「目标进程已退出」这类
+           -1 根本不是失败——同一事实两行会让 error.log（无轮转）双倍增长。 */
         remove_tracked(arg->pid);
         schedule_retry_mount(arg->pkg, arg->pid);
     }
@@ -616,6 +625,11 @@ static bool ipc_pkg_matches_cmdline(const char* cmdline, const char* pkg) {
     return strcmp(cmd_base, pkg_base) == 0;
 }
 
+/* 非法请求（pid/uid 越界）的报错闸门：内容由对端决定，且 REQ 通道对端就是
+   任意应用——逐条 WRN 等于把日志大小交给对端。60s 一条 + 折叠计数。单线程
+   （主循环）访问，无需加锁。 */
+static NspLogGate bad_request_gate;
+
 /* 非 root 对端（应用自身）的身份绑定。只读 /proc，不改任何状态；失败即拒绝。 */
 static bool ipc_verify_app_identity(pid_t peer_pid, uid_t peer_uid, const char* pkg, int pid,
                                     int uid) {
@@ -701,13 +715,18 @@ void handle_ipc_client_readable(int client_fd) {
     if (is_report || is_req || is_post) {
         /* 输入校验：拒绝越界 pid/uid，避免后续 /proc/<pid> 路径被构造用于越权访问 */
         if (pid <= 0 || pid >= 1048576 /* PID_BITMAP_MAX, Android PID 上限 */) {
-            LOG_WRN("IPC: 拒绝非法 pid=%d", pid);
+            /* 内容由对端决定、对端可控 ⇒ 60s 内同因只报一条（其余折叠并计数） */
+            unsigned folded = 0;
+            if (nsp_log_gate(&bad_request_gate, nullptr, 60, &folded))
+                LOG_WRN("IPC: 拒绝非法 pid=%d（60s 内同因已折叠 %u 次）", pid, folded);
             send(client_fd, "ERR", 3, MSG_NOSIGNAL);
             close(client_fd);
             return;
         }
         if (uid < 0) {
-            LOG_WRN("IPC: 拒绝非法 uid=%d", uid);
+            unsigned folded = 0;
+            if (nsp_log_gate(&bad_request_gate, nullptr, 60, &folded))
+                LOG_WRN("IPC: 拒绝非法 uid=%d（60s 内同因已折叠 %u 次）", uid, folded);
             send(client_fd, "ERR", 3, MSG_NOSIGNAL);
             close(client_fd);
             return;

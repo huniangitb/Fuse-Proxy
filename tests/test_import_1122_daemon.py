@@ -47,6 +47,9 @@ def main():
     source = "\n".join([
         extract(rules, "static bool br_path_android_passthrough("),
         extract(rules, "static void br_ensure_sandbox_dir("),
+        # 属性丢弃的折叠计数助手（chmod_acl_drop_note / vfs_chmod / vfs_chown 共用）；
+        # optional 以便 FUSE_DAEMON_SRC 指向旧源码（那时计数逻辑内联在各自函数里）。
+        extract(daemon, "static bool setattr_drop_due(", optional=True),
         extract(daemon, "static void chmod_acl_drop_note(", optional=True),
         "#define mknod import_mknod\n#define lgetxattr import_lgetxattr",
         extract(daemon, "static int vfs_mknod("),

@@ -237,9 +237,14 @@ static void log_open_unlink_direct(const char* path) {
     LOG_DBG("open-unlink 本地直删（累计 %lu 次，此后只报目录）: %s/", n, dir);
 }
 
+/* 这些 errno 是内核/框架对**合法调用**给出的普通答案，不是故障：应用（尤其文件
+   管理器遍历目录）每秒钟能触发上千次。ENOENT/EEXIST/EROFS 之外补 ENOTEMPTY——
+   vfs_rmdir 对非空目录故意回 -ENOTEMPTY（POSIX 语义，见该函数注释），逐条记
+   ERROR 等于把"探测空目录"变成刷 fuse_crash.log 的开关。EACCES/EPERM 不在此列：
+   那是真的权限拒绝，值得看见。 */
 static void log_fuse_err(const char* op, const char* path, int err_code) {
     int err = err_code < 0 ? -err_code : err_code;
-    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS) {
+    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS && err != ENOTEMPTY) {
         char current_pkg[128] = "unknown";
         struct fuse_context* ctx = fuse_get_context();
         if (ctx) {
@@ -2803,11 +2808,20 @@ static int vfs_fsyncdir(const char* path, int datasync, struct fuse_file_info* f
     VFS_RETURN(0);
 }
 
-/* ACL chmod 的丢弃结果不变，观测沿用框架首个/每 1024 次的有界计数。 */
-static void chmod_acl_drop_note(const char* path, mode_t mode) {
+/* 属性丢弃（chmod/chown 对结构条目、chmod 对带 ACL 条目）的结果恒定：操作
+   静默成功、mode/属主不变。逐事件记一条等于给应用一个刷日志的开关——文件管理器
+   遍历目录会连打成百上千次，故统一走"首个 + 每 1024 次"的有界计数。
+   返回 true 表示这次该打，*out_n 给累计值供日志引用（首条 n=1）。 */
+static bool setattr_drop_due(unsigned long* out_n) {
     static atomic_ulong seq;
     unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
-    if (n == 1 || (n & 1023u) == 0)
+    if (out_n) *out_n = n;
+    return n == 1 || (n & 1023u) == 0;
+}
+
+static void chmod_acl_drop_note(const char* path, mode_t mode) {
+    unsigned long n = 0;
+    if (setattr_drop_due(&n))
         LOG_WRN("丢弃带 ACL 条目的 chmod: path=%s mode=%04o（累计 %lu 次）",
                 path, (unsigned)(mode & 07777), n);
 }
@@ -2823,7 +2837,10 @@ static int vfs_chmod(const char* path, mode_t mode, struct fuse_file_info* fi) {
        没有任何调用栈可看）。 */
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o", path, (unsigned)(mode & 07777));
+        unsigned long n = 0;
+        if (setattr_drop_due(&n))
+            LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o（累计 %lu 次）", path,
+                    (unsigned)(mode & 07777), n);
         VFS_RETURN(0);
     }
     /* 带 POSIX ACL 的条目同样丢弃：chmod(2) 会就地改写 ACL 的 mask 条目，把
@@ -2847,8 +2864,10 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     /* 结构条目同 chmod：属主由存储层决定，丢弃变更并静默成功（AOSP 口径）。 */
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u", path, (unsigned)uid,
-                (unsigned)gid);
+        unsigned long n = 0;
+        if (setattr_drop_due(&n))
+            LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u（累计 %lu 次）", path,
+                    (unsigned)uid, (unsigned)gid, n);
         VFS_RETURN(0);
     }
     int ret = lchown(p, uid, gid);

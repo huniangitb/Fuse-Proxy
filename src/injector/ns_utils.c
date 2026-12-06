@@ -716,11 +716,15 @@ bool ns_path_is_fuse_mount(const char* path) {
 /* 合并挂载失败/校验失败后的唯一回滚出口：用应用 ns 内始终存活的族根（
    /mnt/{user,androidwritable,installer}/<uid>/emulated）重新 bind 出原生视图。
    回滚失败即 loud 报错——此时应用存储确实不可用，只能交重试队列按退避接管。 */
-static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_t app_uid) {
+static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_t app_uid,
+                                       bool quiet) {
     char fam_src[PATH_MAX];
     if (ns_find_family_root(getpid(), app_uid, fam_src, sizeof fam_src) == 0 &&
         mount(fam_src, target, nullptr, MS_BIND | MS_REC, nullptr) == 0) {
-        log_internal(LOG_WARN, "[ns_error] [%s] 合并挂载失败已回滚：%s 还原为族根视图 %s（uid=%u）", pkg,
+        /* 回滚成功=失败已被收拾干净：后台通道上这同样是每轮重试都会发生的事，
+           只记 DEBUG；回滚失败（下面那条）任何时候都 loud——那是应用存储真的不可用。 */
+        log_internal(quiet ? LOG_DEBUG : LOG_WARN,
+                     "[ns_error] [%s] 合并挂载失败已回滚：%s 还原为族根视图 %s（uid=%u）", pkg,
                      target, fam_src, (unsigned)app_uid);
     } else {
         log_ns_error(
@@ -736,6 +740,20 @@ static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_
 /* NsMountEntry 类型、NS_MOUNTINFO_MAX、mountinfo 枚举与族根工具
    （ns_read_mountinfo_pid/ns_is_family_root/ns_parse_family_root 等）已拆至
    src/injector/ns_global_replace.c/.h（见头部 include） */
+/* 「缺失属常态」的两条通道：后台重试（readiness<0）与就地快试
+   （0 < readiness ≤ NSP_READINESS_INLINE_MAX_MS，POST 的 20ms）。真机 vold 装配
+   /storage/emulated 要 135–150ms，这两条通道上「目标还没出现 / 源还没传播到位 /
+   挂上了但目标还没变成 FUSE 视图」都是**预期瞬时态**，每次冷启动都会出现，且后台
+   通道还会按 20ms×10 → 100ms×5 → 1/2/4/8s 重试到 20 次。按权威尝试 loud 落
+   error.log 的后果实测过：旧实现 250ms 预算下 error.log 堆了 31 条「缺失(250ms
+   内未出现)」，改成 20ms 后这类噪声只会更多。故这些通道上的失败结论只记 DEBUG，
+   真正的 loud 交给重试耗尽那一次（injector.c 的「挂载重试耗尽」）。
+   就绪门控与失败出口共用这一处判定，避免两处口径漂移。 */
+static bool combined_mount_is_quiet(const struct CombinedMountArgs* args) {
+    return args->readiness_ms < 0 ||
+           (args->readiness_ms > 0 && args->readiness_ms <= NSP_READINESS_INLINE_MAX_MS);
+}
+
 /* 就绪门控（仅进程生命周期首次注入，先于任何 umount2）：ColorOS 等 ROM 的应用
    命名空间可能尚未建立 /storage/emulated 条目且 /storage tmpfs 只读——旧实现此处
    mkdir_recursive 触发 EROFS 降级。现改为等待 vold 完成装配：5ms 步进（旧实现
@@ -768,8 +786,7 @@ static int ns_wait_ready(const struct CombinedMountArgs* args) {
           未就绪，调用方 fail-open 交后台重试。若按权威尝试 loud 落 error.log，
           真机每次冷启动都会留一条"缺失(20ms 内未出现)"：旧实现 250ms 预算下
           error.log 已有 31 条这种噪声，改成 20ms 后会变成 202/322 次挂载各一条。 */
-    if (args->readiness_ms < 0 || (args->readiness_ms > 0 &&
-                                   args->readiness_ms <= NSP_READINESS_INLINE_MAX_MS)) {
+    if (combined_mount_is_quiet(args)) {
         LOG_DBG("[%s] %s 未就绪（%s，稍后补挂载）", pkg, target,
                 args->readiness_ms < 0 ? "后台通道" : "就地快试");
         return ENOENT;
@@ -826,13 +843,19 @@ static int do_combined_mount(void* raw_args) {
     bool src_is_fuse = ns_path_is_fuse_mount(source);
     SEG_MARK(NSP_SEG_PRE);
     if (!src_is_fuse) {
-        log_ns_error(
-            "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载，保持原生视图\n", pkg,
-            source);
-        log_internal(LOG_WARN,
-                     "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载（未就绪或传播"
-                     "未到位），保持原生视图",
-                     pkg, source);
+        if (combined_mount_is_quiet(args)) {
+            /* 后台/就地快试通道：源的传播本来就要等 vold，重试队列会自己再来 */
+            LOG_DBG("[%s] 合并挂载暂缓: 源 %s 在本命名空间还不是 FUSE 挂载，保持原生视图", pkg,
+                    source);
+        } else {
+            log_ns_error(
+                "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载，保持原生视图\n",
+                pkg, source);
+            log_internal(LOG_WARN,
+                         "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载（未就绪或"
+                         "传播未到位），保持原生视图",
+                         pkg, source);
+        }
         return ENODEV;
     }
     /* 传播隔离：把目标子树置私有，使随后的 umount/mount 事件只在本命名空间生效。
@@ -916,17 +939,22 @@ static int do_combined_mount(void* raw_args) {
     if (mount(source, target, nullptr, MS_BIND | MS_REC, nullptr) != 0) {
         int err = errno;
         SEG_MARK(NSP_SEG_BIND);
-        log_ns_error(
-            "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)\n",
-            pkg, source, target, err, strerror(err));
-        log_internal(
-            LOG_ERROR,
-            "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)",
-            pkg, source, target, err, strerror(err));
+        if (combined_mount_is_quiet(args)) {
+            LOG_DBG("[%s] 合并挂载暂缓: mount(src=%s, tgt=%s) errno=%d (%s)", pkg, source, target,
+                    err, strerror(err));
+        } else {
+            log_ns_error(
+                "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)\n",
+                pkg, source, target, err, strerror(err));
+            log_internal(
+                LOG_ERROR,
+                "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)",
+                pkg, source, target, err, strerror(err));
+        }
         /* 回滚：本函数前面已经卸载了 backup 与 target 下的子挂载以及 target 本身，
            挂载再失败就把应用留在"裸"状态（连 /storage/emulated 都没有，直到进程
            重启或重试成功）。用应用 ns 内始终存活的族根重新 bind 出原生视图。 */
-        ns_rollback_to_family_root(pkg, target, args->app_uid);
+        ns_rollback_to_family_root(pkg, target, args->app_uid, combined_mount_is_quiet(args));
         return err;
     }
     SEG_MARK(NSP_SEG_BIND);
@@ -936,14 +964,19 @@ static int do_combined_mount(void* raw_args) {
     bool target_is_fuse = ns_path_is_fuse_mount(target);
     SEG_MARK(NSP_SEG_VERIFY);
     if (!target_is_fuse) {
-        log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
-                     pkg, target, source);
-        log_internal(LOG_ERROR,
-                     "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
-                     "挂载），回滚原生视图",
-                     pkg, target, source);
+        if (combined_mount_is_quiet(args)) {
+            LOG_DBG("[%s] 合并挂载暂缓: %s 未变成 FUSE 视图（源 %s），已回滚原生视图", pkg, target,
+                    source);
+        } else {
+            log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
+                         pkg, target, source);
+            log_internal(LOG_ERROR,
+                         "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
+                         "挂载），回滚原生视图",
+                         pkg, target, source);
+        }
         ns_umount_detach(target);
-        ns_rollback_to_family_root(pkg, target, args->app_uid);
+        ns_rollback_to_family_root(pkg, target, args->app_uid, combined_mount_is_quiet(args));
         return EIO;
     }
     if (preserve_count > 0) {

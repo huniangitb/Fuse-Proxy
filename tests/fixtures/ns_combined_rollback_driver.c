@@ -346,6 +346,20 @@ int main(void) {
     check("A4 日志报告已回滚（非裸状态）", log_has("已回滚") && !log_has("回滚未成功"),
           log_has("已回滚") ? "" : "缺少回滚成功日志");
 
+    /* A5/A6. 同一次 bind 失败在后台通道（NSP_READINESS_QUIET）上只记 DEBUG：
+           重试队列会自己再来一轮，按权威尝试 loud 会让挂不上的应用刷满 error.log
+           （无轮转）。回滚成功同样降级，回滚**失败**仍恒 loud（见 B3）。 */
+    reset_case("/mnt/nsp_global", "/mnt/user/0/emulated");
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("A5 后台通道 bind 失败仍返回原始 errno(ENOENT)", rc == ENOENT,
+          rc == ENOENT ? "" : "返回码与预期不符");
+    check("A6 后台通道 bind 失败 + 回滚成功不写 WARN/ERROR",
+          g_warn_lines == 0 && g_err_lines == 0,
+          "后台通道的瞬时失败被记成了 WARN/ERROR");
+    check("A7 后台通道用「暂缓」措辞且不宣称失败", log_has("暂缓") && !log_has("Combined mount"),
+          "措辞与权威尝试未区分");
+
     /* B. 源 bind 失败 + 族根不可用 → 不回滚、loud 报错 */
     reset_case("/mnt/nsp_global", nullptr);
     errno = 0;
@@ -435,6 +449,20 @@ int main(void) {
     check("G3 源非 FUSE → 零卸载调用", g_umount_calls == 0, "先拆了原生视图");
     check("G4 明确报告保持原生视图", log_has("保持原生视图"), "");
 
+    /* G5~G7. 同一条源预检在后台通道上只记 DEBUG：源在本 ns 还没传播成 FUSE 是
+           重试队列每轮都会看到的瞬时态（20ms×10→100ms×5→1/2/4/8s，上限 20 次），
+           按权威尝试 loud 等于给每个挂不上的应用写 20 组 WARN + error.log。 */
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_source_not_fuse = true;
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("G5 后台通道源非 FUSE → 仍 ENODEV", rc == ENODEV,
+          rc == ENODEV ? "" : "未拒绝不可用的源");
+    check("G6 后台通道源非 FUSE 不写 WARN/ERROR", g_warn_lines == 0 && g_err_lines == 0,
+          "后台通道的瞬时未就绪被记成了失败");
+    check("G7 后台通道不宣称「放弃」", !log_has("放弃") && log_has("暂缓"),
+          "仍用权威尝试的失败措辞");
+
     /* H. 挂载后校验：目标没有变成 FUSE 视图（源其实是普通目录/其它 fs）→
           卸载本次挂载 + 族根回滚 + EIO。绝不把"挂上了却什么都没有"留给应用。 */
     reset_case(nullptr, "/mnt/user/0/emulated");
@@ -445,6 +473,18 @@ int main(void) {
     check("H2 校验失败后发起了族根回滚", g_mount_calls >= 2,
           g_mount_calls >= 2 ? "" : "未回滚到原生视图");
     check("H3 loud 报告校验失败", log_has("校验失败"), "");
+
+    /* H4/H5. 校验失败同样按通道分档：后台通道上「挂上了却不是 FUSE 视图」多半是
+           源刚被摘掉、下一轮重试就会成功，回滚已把应用放回原生视图 ⇒ 只记 DEBUG；
+           权威尝试（readiness_ms=0）仍 loud（H3）。 */
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_target_not_fuse = true;
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("H4 后台通道校验失败 → 仍 EIO（已回滚原生视图）", rc == EIO,
+          rc == EIO ? "" : "未按校验失败返回 EIO");
+    check("H5 后台通道校验失败不写 WARN/ERROR", g_warn_lines == 0 && g_err_lines == 0,
+          "后台通道的瞬时校验失败被记成了 WARN/ERROR");
 
     /* I. 传播隔离：MS_PRIVATE 必须**先于任何卸载**发出——共享挂载组上的卸载
           事件会传播到 zygote/其它应用的命名空间（真机表现为"整机存储都空了"）。 */

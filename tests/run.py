@@ -103,6 +103,18 @@ SUITE_MAP = [
      ("nsp_mountinfo_scan", "nsp_mountinfo_scan_file"),
      "mountinfo 扫描(nsp_util) / 字段解析 + 消费点静态契约"),
 
+    # ── 日志预算（热路径必须限速/折叠，启动期不得刷屏）──
+    # 审计结论：src/core/common.c 的过滤是「level < g_min_log_level 且非 DEBUG」⇒
+    # 默认 INFO 级下 DEBUG 照样落 sys.log，"降级"止不住刷屏，只能删/合并/走闸门。
+    # 收敛点横跨 injector（合并挂载三出口、IPC 重复报错、对账失败）、daemon
+    # （内核普通 errno、属性丢弃、后端落点物化）与 config（启动期 pm 探测）。
+    (("test_log_noise.py",),
+     ("src/injector/ns_utils.c", "src/injector/ipc_server.c", "src/injector/injector.c",
+      "src/injector/ns_global_replace.c", "src/injector/mount_manager.c",
+      "src/daemon/fuse_daemon.c", "src/daemon/fw_ingest.c", "src/config/config_parser.c"),
+     ("nsp_log_gate", "combined_mount_is_quiet", "setattr_drop_due", "ingest_ok_due"),
+     "日志预算静态契约 / 通道分档 + 折叠闸门 + 启动期去噪"),
+
     # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
     # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
     # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
@@ -748,6 +760,7 @@ LAYERS = {
             "test_uid_predicates.py",
             "test_util_time.py",
             "test_util_mountinfo.py",
+            "test_log_noise.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -1007,6 +1020,7 @@ PARALLEL_SAFE = frozenset({
     "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
     "test_util_time.py",          # 同上（时钟原语），cc 直编 + 只读源码契约
     "test_util_mountinfo.py",     # 同上（mountinfo 扫描），cc 直编 + 只读源码契约
+    "test_log_noise.py",          # 纯静态读源码（日志预算契约），无子进程/无挂载
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

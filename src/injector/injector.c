@@ -1225,7 +1225,8 @@ static void check_and_recover_fuse() {
          * 全局替换模式下无需媒体专属 FUSE（全局 FUSE 已提供代理视图）。
          */
         if (is_media_module_injected_target()) {
-            LOG("惰性启动媒体 FUSE 实例 (com.android.providers.media.module 专属)");
+            /* 不在这里再报一条"启动媒体 FUSE"：真正的拉起在维护 worker 里
+               （media_fuse_worker 的"拉起专属媒体 FUSE 实例"），同一事实只留一处 */
             request_fuse_jobs(NSP_FUSE_JOB_MEDIA);
         }
     } else if (g_media_fuse.fuse_pid > 0 && !is_media_module_injected_target()) {
@@ -1969,7 +1970,10 @@ static void retry_pending_mounts(void) {
             before.start != after.start || before.parent_start != after.parent_start ||
             before.dev != after.dev || before.parent_dev != after.parent_dev ||
             before.ino != after.ino || before.parent_ino != after.parent_ino) continue;
-        LOG_DBG("重试挂载 %s(PID:%d, UID:%d) 第 %d 次", e.pkg, e.pid, uid, e.attempts);
+        /* 每次尝试都打一条 = 挂不上的应用 20 行；只在第 1 次与换档（1/2/4/8/16）
+           报，中间同因重试不重复。 */
+        if ((e.attempts & (e.attempts - 1)) == 0)
+            LOG_DBG("重试挂载 %s(PID:%d, UID:%d) 第 %d 次", e.pkg, e.pid, uid, e.attempts);
         /* 结果由 handle_async_mount_event 收尾：成功清账、失败重新入队等下一轮退避。
            这里**不**按返回值摘条目——异步派发成功不等于挂载成功（旧实现正是在此
            把条目摘掉，于是每个 tick 都从头再试）。 */
@@ -2312,7 +2316,19 @@ static void maybe_reconcile_global_replace(void) {
     int delay = g_grepl_backoff;
     g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
     g_grepl_next_sec = delay;
-    LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试", delay);
+    /* 对账失败在稳态按退避无限重试（1→2→…→30s 封顶 ≈ 2 条/分、2880 条/天），
+       逐轮 ERROR 的信息增量是零：首条 loud，其后 10 分钟内只累计，闸门放开时把
+       折叠条数带进同一行。理由变化只在 WAIT 分支报一次（g_grepl_why_logged），
+       这里是同一范式。 */
+    static NspLogGate grepl_fail_gate;
+    unsigned folded = 0;
+    if (nsp_log_gate(&grepl_fail_gate, nullptr, 600, &folded)) {
+        if (folded)
+            LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试（另有 %u 次同因已折叠）",
+                    delay, folded);
+        else
+            LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试", delay);
+    }
 }
 
 /* 挂载表变了：稳态立刻复查；退避中把倒计时压到最小档——开机阶段挂载事件密集，
