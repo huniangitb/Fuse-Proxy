@@ -10,6 +10,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdarg.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -136,5 +137,24 @@ int nsp_getline_capped(FILE* fp, char** buf, size_t* cap, size_t max, size_t* ou
  * 模块侧 parse_switch_rule 与框架侧 fw_config_monitor_for 的三层合并共用，
  * 防止 "ON"/"1" 字面量在各处漂移（漏写 "1" 会让 `MONITOR 1` 静默失效）。 */
 bool nsp_switch_on(const char* val);
+
+/* 严格解析「全十进制数字」字符串并检查值域：s 非空、每个字符都是 ASCII 数字、
+ * 数值落在 [lo, hi]。成功返回 true 并写 *out（out 可 NULL），否则返回 false
+ * 且不写 *out。
+ *
+ * 动机：目录名/段号/uid 这类"看起来是数字"的外部输入，各处都在写
+ * `for(isdigit) + atoi` 或 `strtol`：前者对超长数字是 UB（实测
+ * /4294967296/x 被别名成 /0/x，把别人的存储当成本用户，见
+ * common_parse_user_layer 的注释），后者放过 "12abc"。本函数是这类判定的
+ * 唯一出处，逐位累加并在越过 hi 时立即判非法，永不溢出。 */
+bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out);
+
+/* 单调时钟（CLOCK_MONOTONIC）。时钟不可用时返回 0——调用方一律按「不冷却/不延后」
+   处理，宁可多试一次也不能卡死。
+   收敛前全仓有 8 份形状几乎一致的 static 副本，且已经漂移：有的返回 uint64_t、
+   有的 int64_t，有的漏判 clock_gettime 返回值，还有两处把测试注入钩子写进了
+   时钟本身（钩子留在调用方，见 fw_events/vfs_synth）。 */
+uint64_t nsp_mono_ms(void);
+int64_t nsp_mono_us(void);
 
 #endif

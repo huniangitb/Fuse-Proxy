@@ -24,6 +24,7 @@
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include "common.h"
+#include "nsp_util.h"
 #include "ns_utils.h"
 #include "ns_global_replace.h"
 #include "fast_search.h"
@@ -630,12 +631,6 @@ struct NsMountSeg {
 #define NSP_SEG_SAMPLE 1024
 #define NSP_SEG_MAX_PER_SEC 20
 
-static int64_t ns_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
-
 /* 限速状态（多 IPC 挂载线程并发调用 → 用原子计数，不加锁） */
 static unsigned long g_seg_samples;
 static int64_t g_seg_window_ms;
@@ -648,7 +643,7 @@ static void ns_seg_log(const char* pkg, const struct NsMountSeg* seg, int64_t ou
     unsigned long n = __atomic_add_fetch(&g_seg_samples, 1, __ATOMIC_RELAXED);
     bool want = (total_us / 1000 >= NSP_SEG_LOG_MIN_MS) || (n % NSP_SEG_SAMPLE == 0);
     if (!want) return;
-    int64_t now_ms = ns_now_us() / 1000;
+    int64_t now_ms = nsp_mono_us() / 1000;
     if (now_ms - g_seg_window_ms >= 1000) {
         g_seg_window_ms = now_ms;
         g_seg_window_lines = 0;
@@ -802,7 +797,7 @@ static void ns_umount_detach(const char* path) {
 #define SEG_MARK(idx)                             \
     do {                                          \
         if (seg) {                                \
-            int64_t t_now = ns_now_us();          \
+            int64_t t_now = nsp_mono_us();          \
             seg->us[idx] += t_now - t_prev;       \
             t_prev = t_now;                       \
         }                                         \
@@ -817,7 +812,7 @@ static int do_combined_mount(void* raw_args) {
     char (*preserve_paths)[256] = args->preserve_paths;
     int preserve_count = args->preserve_count;
     struct NsMountSeg* seg = args->seg; /* 同步路径才有；NULL = 不计时（零成本） */
-    int64_t t_prev = seg ? ns_now_us() : 0;
+    int64_t t_prev = seg ? nsp_mono_us() : 0;
     /* 就绪门控（先于任何 umount2，见 ns_wait_ready）：预算由调用方给定——
          0（IPC pre-specialize 快速尝试）：只查一次，缺失立即 ENOENT；
          >0（POST / 异步首次注入）：5ms 步进等待 vold 装配完成；
@@ -1071,7 +1066,7 @@ int ns_combined_mount(int pid, const char* pkg, const char* source, const char* 
     if (seg == MAP_FAILED) seg = nullptr;
     if (seg) memset(seg, 0, sizeof *seg);
     args.seg = seg;
-    int64_t t_begin = seg ? ns_now_us() : 0;
+    int64_t t_begin = seg ? nsp_mono_us() : 0;
     int child_err = 0;
     /* 子进程预算 = 就绪等待 + 800ms 余量：等待发生在子进程内，超时会被 SIGKILL，
        预算必须留够。健康路径只有一次 access，不消耗预算。注意这段预算**不是**
@@ -1083,7 +1078,7 @@ int ns_combined_mount(int pid, const char* pkg, const char* source, const char* 
        调用方手里 errno 是脏值——上层无法据此判"可 fail-open 交重试"。 */
     if (child_err != 0) errno = child_err;
     if (seg) {
-        ns_seg_log(pkg, seg, ns_now_us() - t_begin);
+        ns_seg_log(pkg, seg, nsp_mono_us() - t_begin);
         munmap(seg, sizeof *seg);
     }
     return ret;

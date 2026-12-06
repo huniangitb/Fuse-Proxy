@@ -20,6 +20,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 char* nsp_str_trim(char* s) {
@@ -210,6 +211,21 @@ void nsp_app_rule_path(const char* config_dir, int uid, const char* pkg, char* o
 }
 
 bool nsp_switch_on(const char* val) { return val && (strcmp(val, "ON") == 0 || strcmp(val, "1") == 0); }
+
+bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out) {
+    if (!s || !*s) return false;
+    long v = 0;
+    for (const char* p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (*p - '0');
+        /* 先按 hi 截断再继续累加：溢出 UB 会把 /4294967296 变成 0（见
+           common_parse_user_layer 的事故记录），这里一律判非法 */
+        if (v > hi) return false;
+    }
+    if (v < lo) return false;
+    if (out) *out = (int)v;
+    return true;
+}
 
 bool nsp_is_app_rules_dirname(const char* name) {
     /* "-" 后缀形态长度 = "App-rules-" 字面量长度（sizeof-1 = 10） */
@@ -454,5 +470,17 @@ int nsp_getline_capped(FILE* fp, char** buf, size_t* cap, size_t max, size_t* ou
         *buf = nb;
         *cap = ncap;
     }
+}
+
+uint64_t nsp_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int64_t nsp_mono_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
 }
 

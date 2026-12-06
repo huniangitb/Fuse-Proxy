@@ -141,7 +141,7 @@ static int unit_case(const char* path,const char* mode) {
         const char row[]="2023-11-14 22:13:20|INFO|retained-tail\n";
         size_t len=sizeof(row)-1; memcpy(g_persist_io.stage,row,len); g_persist_io.staged=len;
         short_write=!strcmp(mode,"partial"); zero_write=!strcmp(mode,"zero");
-        uint64_t flushed_at=persist_now_ms();
+        uint64_t flushed_at=nsp_mono_ms();
         persist_flush(&g_persist_io);
         size_t written=short_write?8:0;
         assert(g_persist_io.staged==len-written);
@@ -198,11 +198,11 @@ static int unit_case(const char* path,const char* mode) {
             persist_stage(&g_persist_io,"NEW_IO",LOG_INFO,1700000000);
         } else if (!strcmp(mode,"lazy")) {
             persist_stage(&g_persist_io,"LAZY",LOG_INFO,1700000000);
-            uint64_t start=persist_now_ms(); struct stat st;
+            uint64_t start=nsp_mono_ms(); struct stat st;
             while (stat(g_persist_io.path,&st)<0 || !st.st_size) {
-                assert(persist_now_ms()-start<2200); struct pollfd empty={.fd=-1};poll(&empty,0,20);
+                assert(nsp_mono_ms()-start<2200); struct pollfd empty={.fd=-1};poll(&empty,0,20);
             }
-            assert(persist_now_ms()-start>=800); /* owner has its own 1s lazy deadline */
+            assert(nsp_mono_ms()-start>=800); /* owner has its own 1s lazy deadline */
         } else if (!strcmp(mode,"format")) {
             char long_msg[MAX_MSG_LEN*2]; memset(long_msg,'x',sizeof(long_msg)-1);long_msg[sizeof(long_msg)-1]=0;
             persist_stage(&g_persist_io,"named",LOG_ERROR,1700000000);
@@ -252,7 +252,7 @@ int main(int argc, char** argv) {
     assert(persist_worker_start());
 #endif
     pthread_t producer; assert(pthread_create(&producer,NULL,dispatcher,NULL)==0);
-    char c; assert(read(ready[0],&c,1)==1); uint64_t began=persist_now_ms();
+    char c; assert(read(ready[0],&c,1)==1); uint64_t began=nsp_mono_ms();
     bool passed=command("COUNT","COUNT|0|0|0\n",180);
     if (!passed) fprintf(stderr,"FAIL COUNT blocked behind real persist write while gate held\n");
     pthread_t stopper; bool have_stopper=false;
@@ -290,6 +290,6 @@ int main(int argc, char** argv) {
     close(sink[0]); for(int i=0;i<2;i++){close(ready[i]);close(clients[i]);}
     int after=fd_count(); assert(before==after); alarm(0);
     printf("%s persist isolation: elapsed=%llu ms drop=%llu fd_before=%d fd_after=%d children=0 threads_joined=%d filled=%zu drained=%zu\n",
-        passed?"PASS":"FAIL",(unsigned long long)(persist_now_ms()-began),(unsigned long long)g_persist_io.dropped,before,after,have_stopper?3:1,filled,drained);
+        passed?"PASS":"FAIL",(unsigned long long)(nsp_mono_ms()-began),(unsigned long long)g_persist_io.dropped,before,after,have_stopper?3:1,filled,drained);
     return passed?0:1;
 }

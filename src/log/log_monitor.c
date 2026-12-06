@@ -421,18 +421,12 @@ static void async_slot_release(AsyncCtx* ctx, int idx) {
     ctx->entries[idx].big = NULL;
 }
 
-static uint64_t persist_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static void persist_init_writer(PersistWriter* w, const char* name) {
     snprintf(w->path, sizeof(w->path), "%s/%s.log", LOG_DIR, name);
     snprintf(w->rot, sizeof(w->rot), "%s/%s.log.1", LOG_DIR, name);
     w->stage = malloc(PERSIST_STAGE_CAP);
     w->staged = 0;
-    w->last_flush_ms = persist_now_ms();
+    w->last_flush_ms = nsp_mono_ms();
     w->fail_until_ms = 0;
     w->generation = 0;
     atomic_store_explicit(&w->dropped, 0, memory_order_relaxed);
@@ -445,7 +439,7 @@ static void persist_init_writer(PersistWriter* w, const char* name) {
    persist_stage 收口——它在 flush 后仍放不下时按行拒收并计数（dropped）。 */
 static void persist_flush(PersistWriter* w) {
     if (!w->stage || w->staged == 0) return;
-    uint64_t now = persist_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (now < w->fail_until_ms) return;
     int fd = open(w->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) {
@@ -566,7 +560,7 @@ static void* persist_worker(void* unused) {
     nsp_set_thread_name("nsp_logdisk");
     PersistWriter* writers[2] = {&g_persist_io, &g_persist_sys};
     for (;;) {
-        uint64_t now = persist_now_ms(), deadline = 0;
+        uint64_t now = nsp_mono_ms(), deadline = 0;
         for (unsigned ch = 0; ch < 2; ch++) {
             PersistWriter* w = writers[ch];
             if (!w->stage || !w->staged) continue;
@@ -607,7 +601,7 @@ static void* persist_worker(void* unused) {
                再接纳新代际；不会由旧排队行复活已清理文件。 */
             w->staged = 0;
             w->fail_until_ms = 0;
-            w->last_flush_ms = persist_now_ms();
+            w->last_flush_ms = nsp_mono_ms();
             unlink(w->path);
             unlink(w->rot);
             w->generation = generation[ch];
@@ -615,7 +609,7 @@ static void* persist_worker(void* unused) {
         if (have_cmd && cmd.generation == writers[cmd.channel]->generation)
             persist_append(writers[cmd.channel], &cmd);
         if (stopping && !have_cmd) break;
-        now = persist_now_ms();
+        now = nsp_mono_ms();
         for (unsigned ch = 0; ch < 2; ch++) {
             PersistWriter* w = writers[ch];
             if (w->staged && now - w->last_flush_ms >= PERSIST_LAZY_MS)
@@ -955,7 +949,7 @@ static void report_drops_once(void) {
     uint64_t batch_drop = atomic_load_explicit(&g_drop_batch, memory_order_relaxed);
     uint64_t drops = ring_drop + batch_drop + g_persist_io.dropped + g_persist_sys.dropped;
     if (drops == g_drop_reported) return;
-    uint64_t now = persist_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (g_drop_report_ms != 0 && now - g_drop_report_ms < DROP_REPORT_INTERVAL_MS) return;
     g_drop_reported = drops;
     g_drop_report_ms = now;

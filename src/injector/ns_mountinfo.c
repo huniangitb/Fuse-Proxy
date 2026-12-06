@@ -33,6 +33,7 @@
 #include "ns_global_replace.h"
 
 #include "common.h"      /* LOG_WRN */
+#include "nsp_util.h"     /* nsp_mono_us */
 #include "fast_search.h" /* fast_strstr */
 
 #include <errno.h>
@@ -44,12 +45,6 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-
-static int64_t mi_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
 
 /* 本进程累计 CPU 时间（user+sys）与非自愿上下文切换：与墙钟一对照就能判定
    "慢在自己干活"还是"慢在被别人抢 CPU"——后者不是优化扫描能解决的。 */
@@ -106,7 +101,7 @@ static int mi_scan(int pid, const char* const* prefixes, int nprefixes, NsMounti
        用堆缓冲而非 static：v2 的后台还原线程与主循环可能并发扫描（static 会串内容）。 */
     char* iobuf = malloc(1u << 18);
     if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
-    int64_t t_begin = mi_now_us();
+    int64_t t_begin = nsp_mono_us();
     int64_t cpu_begin = 0;
     long csw_begin = 0;
     mi_rusage(&cpu_begin, &csw_begin);
@@ -147,7 +142,7 @@ static int mi_scan(int pid, const char* const* prefixes, int nprefixes, NsMounti
     }
     fclose(fp);
     free(iobuf);
-    st.scan_us = mi_now_us() - t_begin;
+    st.scan_us = nsp_mono_us() - t_begin;
     int64_t cpu_end = 0;
     long csw_end = 0;
     mi_rusage(&cpu_end, &csw_end);

@@ -135,11 +135,10 @@ void fw_events_set_test_now_ms(int64_t ms) {
     g_test_now_ms = ms;
 }
 
+/* 测试注入钩子留在调用方，时钟本体收敛到 nsp_mono_ms()。 */
 static int64_t fw_now_ms(void) {
     if (g_test_now_ms >= 0) return g_test_now_ms;
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (int64_t)ts.tv_sec * 1000 + (int64_t)(ts.tv_nsec / 1000000);
+    return (int64_t)nsp_mono_ms();
 }
 
 static int64_t fw_wall_ms(void) {

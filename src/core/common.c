@@ -1217,12 +1217,6 @@ int common_parse_user_layer(const char* path, int* user_id, const char** sub_pat
 #define COMMON_CMD_DEFAULT_BUDGET_MS 1000 /* 调用方给了非正预算时的兜底 */
 #define COMMON_CMD_LINE_MAX 512
 
-static uint64_t common_cmd_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* 只在「尚未 wait 到退出」时才允许 kill（已回收的 pid 可能被内核复用） */
 static bool common_cmd_reaped(pid_t pid) {
     pid_t w = waitpid(pid, NULL, WNOHANG);
@@ -1231,10 +1225,10 @@ static bool common_cmd_reaped(pid_t pid) {
 
 /* 有界回收：WNOHANG + 1ms 轮询，最多 COMMON_CMD_REAP_MS；仍不退出就交出去 */
 static bool common_cmd_reap_bounded(pid_t pid) {
-    uint64_t start = common_cmd_now_ms();
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (common_cmd_reaped(pid)) return true;
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (start == 0 || now == 0 || now - start >= COMMON_CMD_REAP_MS) return false;
         struct pollfd none = {.fd = -1, .events = 0, .revents = 0};
         (void)poll(&none, 1, 1);
@@ -1277,13 +1271,13 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     size_t used = 0;
     bool timed = false;
     bool failed = false;
-    uint64_t start = common_cmd_now_ms();
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (start == 0) { /* 单调钟不可用：不能把「量不了时间」当成「命令很快完成」 */
             failed = true;
             break;
         }
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (now == 0 || (int)(now - start) >= budget_ms) {
             timed = true;
             break;

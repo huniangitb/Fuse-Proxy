@@ -236,7 +236,8 @@ def direct_compile_group():
     ns_src = os.environ.get("NS_UTILS_SRC") or os.path.join(
         ROOT, "src", "injector", "ns_utils.c")
     log(f"直编组 R9：被测 ns_utils 源 = {ns_src}")
-    exe, build = build_fixture(tmp, "async_reaped", "async_reaped.c", [ns_src])
+    exe, build = build_fixture(tmp, "async_reaped", "async_reaped.c",
+                               [ns_src, os.path.join(ROOT, "src", "core", "nsp_util.c")])
     if build.returncode != 0:
         fail("R9 直编夹具编译", (build.stderr or build.stdout).strip()[:800])
     else:

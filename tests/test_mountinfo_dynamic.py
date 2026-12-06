@@ -58,6 +58,7 @@ def run_driver():
             "-I", str(ROOT / "src" / "core"),
             "-I", str(ROOT / "src" / "injector"),
             str(DRIVER),
+            str(ROOT / "src" / "core" / "nsp_util.c"),  # nsp_mono_us
             "-Wl,--wrap=fopen",
             "-o", str(exe),
         ]
