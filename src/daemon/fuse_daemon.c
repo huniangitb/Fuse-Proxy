@@ -3288,10 +3288,16 @@ static bool is_fuse_bpf_supported(void) {
    条数与最近一条路径样本。
    注意：LOG_DBG 在 log_internal 里**不受级别过滤**（前身 LOG_MON 要求监控日志
    恒可见，见该函数注释），所以限频是这里唯一的抑制手段，别指望 --log-level。 */
-enum { BACKING_DECLINE_RULE = 0, BACKING_DECLINE_GLOBAL_DAC, BACKING_DECLINE_N };
+enum {
+    BACKING_DECLINE_RULE = 0,
+    BACKING_DECLINE_GLOBAL_DAC,
+    BACKING_DECLINE_OPEN,
+    BACKING_DECLINE_N
+};
 static const char* const g_backing_decline_what[BACKING_DECLINE_N] = {
     "规则需仲裁，放弃挂接",
     "全局实例按调用方凭证 DAC，不挂接（见 vfs_backing_setup 注释）",
+    "open backing 目录失败，回落仲裁",
 };
 /* nsp_log_gate 非线程安全：FUSE 多 worker 并发进 vfs_backing_setup，故加锁。
    该分支本就回退全量 mediation（内核不再走 backing），一把短锁的代价可忽略。 */
@@ -3367,8 +3373,18 @@ static int vfs_backing_setup(const char* path, struct fuse_entry_param* e) {
 
     int bfd = open(real, O_CLOEXEC | O_DIRECTORY | O_RDONLY);
     if (bfd < 0) {
-        LOG_DBG("FUSE backing: open(%s) = %s", real, strerror(errno));
-        return -errno;
+        /* 与上面两个 decline 同一类洪水：内核不缓存「这个 dentry 挂不上 backing」
+           的结论，热点子树每查一次就再问一次，同一个 EACCES/ENOENT 能刷满 sys.log
+           （线上 /0/MM1TT 就是这么被刷爆的）。errno 先存下来（限频闸里会动 errno），
+           再把路径与 errno 并进样本按原因限频。 */
+        const int open_errno = errno;
+        char why[NSP_LOG_GATE_SAMPLE_MAX + 64];
+        /* 路径显式截到样本一半宽：real 是 PATH_MAX，直接 %s 会被
+           -Wformat-truncation 判成可能截断（这条日志只要前缀就够定位） */
+        snprintf(why, sizeof why, "%.*s (errno=%d %s)", (int)(sizeof(why) / 2), real,
+                 open_errno, strerror(open_errno));
+        backing_decline_log(BACKING_DECLINE_OPEN, why);
+        return -open_errno;
     }
 
     /* 线程所有权建立失败则保持 mediation；尚未发布的 fd 可以直接关，不能

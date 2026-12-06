@@ -27,7 +27,8 @@ daemon——backing 直通之后的下层 I/O 由内核按**调用方凭证**做
 仅 `MONITOR ON`（无改路径规则）时子树仍被挂 backing，监控静默失效。
 
 本用例临时编译实际源码（fw_rules.c 等，不经 Meson）并断言 12 组全局门配置 +
-22 组按路径门配置，另加 2 条源码静态契约（全局实例不得挂 backing）。
+22 组按路径门配置，另加 3 条源码静态契约（全局实例不得挂 backing、backing open
+失败日志必须经限频闸——它是每 dentry 查找都会重来的稳定事实，裸 LOG_DBG 会刷满日志）。
 前置：本机 cc、json-c；缺失则以 SKIP_RC 退出（环境不具备 = gap，不计通过）。
 """
 import os
@@ -182,7 +183,8 @@ def static_contract():
     返回 -ENOENT，`e->backing_fd =` 只能出现在它之后（= 只有 media 实例能走到
     挂接）。不编译 daemon（重量级，且 bpf_setup 依赖内核支持），只锁源码形状。
     """
-    path = os.path.join(ROOT, "src", "daemon", "fuse_daemon.c")
+    # FUSE_DAEMON_SRC 可换旧副本复验静态契约（判别性）
+    path = os.environ.get("FUSE_DAEMON_SRC") or os.path.join(ROOT, "src", "daemon", "fuse_daemon.c")
     with open(path, encoding="utf-8") as fh:
         text = fh.read()
     fn = text.find("static int vfs_backing_setup(")
@@ -210,6 +212,21 @@ def static_contract():
     else:
         fail("静态契约：只有 media 实例能走到 backing 挂接",
              f"backing_fd 赋值早于全局实例分支（idx={fd} vs {gi}）")
+
+    # open 失败也是「每次 dentry 查找都会重来的稳定事实」（内核不缓存挂接失败的
+    # 结论），裸 LOG_DBG 在热点子树能刷满 sys.log；必须并进限频闸。
+    of = body.find("int bfd = open(")
+    ofblk = _brace_block(body, of) if of >= 0 else None
+    if ofblk is None:
+        fail("静态契约：backing open 失败分支可解析", "未找到 int bfd = open( 块")
+        return
+    gated = "backing_decline_log(BACKING_DECLINE_OPEN" in ofblk
+    plain = re.search(r'LOG_DBG\(\s*"FUSE backing: open', ofblk) is not None
+    if gated and not plain:
+        ok("静态契约：backing open 失败日志经限频闸")
+    else:
+        fail("静态契约：backing open 失败日志经限频闸",
+             f"gated={gated} plain_dbg={plain}")
 
 
 def pkg_config(flag):
