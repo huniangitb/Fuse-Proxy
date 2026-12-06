@@ -150,6 +150,9 @@ static _Atomic int g_pending_remount = 0;
 /* 挂载锁竞争时的重试派发延后时刻（毫秒，0=未延后）：只在事件循环线程读写 */
 static int64_t g_retry_defer_ms;
 #define NSP_RETRY_DEFER_MS 20
+/* 存储就绪门未开时的重试轮询间隔：门关着不取条目（不消耗尝试次数），但定时器
+   不能跟着队首的"已到期"走成 1ms（那是 1kHz 空转）。 */
+#define NSP_DATA_GATE_RETRY_MS 100
 /* 维护 worker 不可用时回退到事件循环的任务位与延后时刻（0=没有待办） */
 static unsigned g_fuse_jobs_pending;
 static int64_t g_fuse_jobs_defer_ms;
@@ -302,14 +305,18 @@ static void arm_due_timer(void) {
     int64_t now = nsp_retry_now_ms();
     int64_t wait = -1;
     int64_t retry_wait = nsp_retry_next_due_ms(now);
-    if (retry_wait >= 0) wait = retry_wait;
-    /* 挂载锁被 worker 占着时派发被延后：定时器也要按延后时刻重臂，否则这条重试
-       可能一直等不到下一次 tick（tick 由 nsp_retry_next_due_ms 决定）。 */
-    if (g_retry_defer_ms > 0) {
+    /* 重试被显式延后（挂载锁被 worker 占着 / 存储就绪门还没开）时，本轮重试一律
+       不许跑：重试唤醒必须**推迟到 defer 到期**。旧实现把 defer 当成"另一个更早
+       的 deadline"取 min——队首条目在 defer 期间恒为已到期（nsp_retry_next_due_ms
+       给 0），min 永远是 0，定时器被臂成 1ms，主循环 1kHz 空转（每次唤醒还带 3 次
+       __system_property_get + 一次 opendir），锁屏 direct-boot 期间门不开就是无限
+       空转。 */
+    if (retry_wait >= 0 && g_retry_defer_ms > 0) {
         int64_t dw = g_retry_defer_ms - now;
         if (dw < 0) dw = 0;
-        if (wait < 0 || dw < wait) wait = dw;
+        if (dw > retry_wait) retry_wait = dw;
     }
+    if (retry_wait >= 0) wait = retry_wait;
     if (g_fuse_jobs_defer_ms > 0) {
         int64_t fw = g_fuse_jobs_defer_ms - now;
         if (fw < 0) fw = 0;
@@ -532,6 +539,7 @@ static void recover_clear_deadline(void);
 static void maybe_retry_recover(void);
 static void maybe_reconcile_global_replace(void);
 static void grepl_reconcile_reset(void);
+static void grepl_set_ns_pid(int pid);
 
 void handle_fuse_ready_event(void* ptr) {
     FuseReadyCtx* ctx = (FuseReadyCtx*)ptr;
@@ -1892,7 +1900,14 @@ static void retry_pending_mounts(void) {
     /* 存储未就绪时连条目都不取：nsp_retry_next 会给取出的条目累加尝试次数，
        门关着的这段时间空转会把 NSP_RETRY_MAX_ATTEMPTS 次预算耗光，等门放开时
        应用已经处在「重试耗尽、保持原生视图」的收尾状态，再也不会被挂上。 */
-    if (!data_gate_check()) return;
+    if (!data_gate_check()) {
+        /* 门关着：条目一个都不取（不消耗尝试次数），但定时器必须推远——门关期间
+           队首条目恒为"已到期"，不设 defer 就每 1ms 唤醒一次主循环空转。
+           100ms 的轮询足够跟上 vold / 解锁的节奏，也不至于让门开后多等。 */
+        g_retry_defer_ms = nsp_retry_now_ms() + NSP_DATA_GATE_RETRY_MS;
+        arm_due_timer();
+        return;
+    }
     if (g_retry_defer_ms > 0) {
         if (nsp_retry_now_ms() < g_retry_defer_ms) return;
         g_retry_defer_ms = 0;
@@ -2033,7 +2048,9 @@ static void grepl_reconcile_reset(void) {
     g_grepl_last_replace_ms = 0;
     g_grepl_churn_n = 0;
     g_grepl_churn_pos = 0;
-    g_grepl_ns_pid = g_global_fuse.pid;
+    /* 走唯一入口：直接改 g_grepl_ns_pid 会把旧目标的事件源 fd 留在 epoll 里，
+       对账目标换了、事件还从旧命名空间来（grepl_set_ns_pid 负责关掉它）。 */
+    grepl_set_ns_pid(g_global_fuse.pid);
     g_grepl_heal_ms = 0;
     g_grepl_why_logged = -1;
 }
@@ -2143,8 +2160,13 @@ static void maybe_reconcile_global_replace(void) {
         return;
     }
     if (g_grepl_next_sec < 0) return; /* 稳态：等挂载表变化事件 */
+    /* 「已替换」只由 dev 指纹判定：守护进程死后族根的 dev 与挂载记录都不变，光看
+       status 会一直回稳态，下面的自愈分支永远到不了（应用侧就是 ENOTCONN 的存储，
+       只能整组重启救回来）。活性是这条早退的第二个条件：不活就往下走观测，
+       由判定表给出 REBUILD_FUSE。 */
+    const bool fuse_alive = g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, 0) == 0;
     int st = ns_global_status(g_grepl_ns_pid, g_global_fuse.mnt_path);
-    if (st == NSP_GLOBAL_STATUS_REPLACED) {
+    if (st == NSP_GLOBAL_STATUS_REPLACED && fuse_alive) {
         g_grepl_next_sec = (g_grepl_watch_fd >= 0) ? GREPL_STEADY_EVENT : GREPL_STEADY_SEC;
         if (g_grepl_watch_fd < 0 && !g_grepl_fallback_logged) {
             /* 事件源不可用：此后没有任何东西会主动唤醒对账，族根变化只能等一个

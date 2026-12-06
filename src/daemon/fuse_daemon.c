@@ -359,12 +359,10 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
 
     /* 子项轻量探测：只判 hidden/redirect_target，不构建真实路径、不触发
        sandbox 目录创建（无规则时直通不过滤） */
-    bool uid_dir = false;
-    if (item_sub_out[0] == '/' && isdigit((unsigned char)item_sub_out[1])) {
-        const char* dg = item_sub_out + 1;
-        while (isdigit((unsigned char)*dg)) dg++;
-        uid_dir = (*dg == '\0' || *dg == '/');
-    }
+    /* 用户层判定走唯一出口：手写 isdigit 循环把 /999999999999 也当 uid 目录，
+       而 common_parse_user_layer 对超出 int 的数字串 fail-closed（atoi 溢出是 UB，
+       实测 /4294967296/x 会被别名成 /0/x——把别人的存储当成本用户）。 */
+    const bool uid_dir = (common_parse_user_layer(item_sub_out, NULL, NULL) == 1);
     struct fuse_context* c = fuse_get_context();
     NspQueryCtx q = {
         .uid = uid, .pid = c ? c->pid : 0, .gid = c ? c->gid : 0, .path = item_fuse_out};

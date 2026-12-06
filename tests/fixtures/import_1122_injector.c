@@ -110,6 +110,8 @@ bool ns_mnt_wait_capture(int pid, dev_t* dev, ino_t* ino) {
    这里按「总能拿到锁」的边界替身，专注重试记账本身。 */
 static int64_t g_retry_defer_ms;
 #define NSP_RETRY_DEFER_MS 20
+/* 存储就绪门关着时的复查节奏（生产侧 injector.c 的文件内常量，见那里的注释）。 */
+#define NSP_DATA_GATE_RETRY_MS 100
 static bool mount_ops_try_begin(void) { return true; }
 static void mount_ops_end(void) {}
 
