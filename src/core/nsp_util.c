@@ -505,6 +505,16 @@ int64_t nsp_mono_us(void) {
     return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
 }
 
+int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec* to) {
+    if (!from || !to) return 0;
+    return (int64_t)(to->tv_sec - from->tv_sec) * 1000000 +
+           (int64_t)(to->tv_nsec - from->tv_nsec) / 1000;
+}
+
+int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to) {
+    return nsp_timespec_delta_us(from, to) / 1000;
+}
+
 bool nsp_uid_is_isolated(uid_t uid) {
     const uid_t app_id = uid % NSP_PER_USER_UID_STRIDE;
     return app_id >= NSP_ISOLATED_APP_ID_MIN && app_id <= NSP_ISOLATED_APP_ID_MAX;

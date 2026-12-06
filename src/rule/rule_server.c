@@ -1326,7 +1326,7 @@ static void handle_uptime(int fd, json_object* req) {
     (void)req;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    long long secs = (long long)(now.tv_sec - g_start_mono.tv_sec);
+    long long secs = (long long)(nsp_timespec_delta_ms(&g_start_mono, &now) / 1000);
     if (secs < 0) secs = 0; /* 时钟异常兜底 */
     json_object* data = json_object_new_object();
     json_object_object_add(data, "uptime_seconds", json_object_new_int64(secs));
@@ -2279,7 +2279,7 @@ static void handle_export_logs(int fd, json_object* req) {
         }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long ms = (long)(now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+        long ms = (long)nsp_timespec_delta_ms(&t0, &now);
         if (ms >= LOG_EXPORT_TIMEOUT_MS || g_should_exit) {
             timed_out = true;
             kill(pid, SIGKILL);
@@ -3617,8 +3617,7 @@ static void handle_client(int client_fd) {
     while (total < MAX_REQ_LEN) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long long used = (long long)(now.tv_sec - t0.tv_sec) * 1000 +
-                         (now.tv_nsec - t0.tv_nsec) / 1000000;
+        long long used = (long long)nsp_timespec_delta_ms(&t0, &now);
         long long left = REQ_TOTAL_BUDGET_MS - used;
         if (left <= 0) {
             timed_out = true;

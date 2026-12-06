@@ -772,9 +772,7 @@ void nsp_log_report(nsp_ch_t ch, uint64_t n, void* ctx) {
     /* 限频 5s：LOG 自身拥塞时报告回注会加剧拥塞、下轮再报，限频后每轮
        最多一条；精确计数以 nsp_comm_dropped() 为准 */
     static uint64_t last_ms = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    uint64_t now = nsp_mono_ms();
     if (now - last_ms < 5000) return;
     last_ms = now;
     static const char* names[NSP_CH__N] = {"LOG", "IPC", "BCAST"};

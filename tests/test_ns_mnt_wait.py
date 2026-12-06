@@ -327,8 +327,10 @@ def build_driver(tmpdir):
     exe = Path(tmpdir) / "ns_mnt_wait_driver"
     cmd = cc + [
         "-std=c23", "-O1", "-g", "-D_GNU_SOURCE",
-        "-I", str(ROOT / "src" / "injector"),
+        "-I", str(ROOT / "src" / "injector"), "-I", str(ROOT / "include"),
         str(DRIVER), str(WAIT_C),
+        # ns_mnt_wait.c 的时间差走 nsp_timespec_delta_us（公共实现）
+        str(ROOT / "src" / "core" / "nsp_util.c"),
         "-o", str(exe), "-pthread",
     ]
     build = subprocess.run(cmd, capture_output=True, text=True)

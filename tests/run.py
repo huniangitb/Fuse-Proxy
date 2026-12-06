@@ -82,6 +82,18 @@ SUITE_MAP = [
      ("nsp_path_under_or_eq",),
      "路径前缀判定(nsp_util) / 口径 + 旧口径判别性对照"),
 
+    # ── 单调时钟原语（nsp_mono_* / nsp_timespec_delta_*）──
+    # 收敛前「两个 timespec 相减」12 份手写副本（纳秒借位算成负数、long 与
+    # int64_t 混用），取当前时刻的副本里还有两份不看 clock_gettime 返回值。
+    # 改动点横跨 injector/daemon/core/log/rule。
+    (("test_util_time.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/injector.c",
+      "src/injector/ipc_server.c", "src/injector/ns_mnt_wait.c",
+      "src/injector/ns_utils.c", "src/log/log_monitor.c", "src/rule/rule_server.c",
+      "src/daemon/fw_pkg.c", "src/core/common.c"),
+     ("nsp_timespec_delta_ms", "nsp_timespec_delta_us"),
+     "单调时钟原语(nsp_util) / 差值口径 + 手写副本静态契约"),
+
     # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
     # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
     # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
@@ -725,6 +737,7 @@ LAYERS = {
             "test_util_proc.py",
             "test_util_path.py",
             "test_uid_predicates.py",
+            "test_util_time.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -982,6 +995,7 @@ PARALLEL_SAFE = frozenset({
     "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
     "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
     "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
+    "test_util_time.py",          # 同上（时钟原语），cc 直编 + 只读源码契约
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

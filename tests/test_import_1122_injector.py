@@ -78,7 +78,7 @@ def main():
         funcs += [function(inj_text, n, optional=True) for n in
                   ("retry_proc_identity", "retry_mount_ns_ready")]
         funcs += [function(inj_text, "retry_pending_mounts"), arg.group(),
-                  function(ipc_text, "ipc_elapsed_ms"), function(ipc_text, "ipc_post_mount_thread")]
+                  function(ipc_text, "ipc_post_mount_thread")]
         (tmp / "production.inc").write_text("\n\n".join(funcs))
         (tmp / "startup.inc").write_text(startup_block(inj_text))
         cc = shlex.split(os.environ.get("CC", "cc"))

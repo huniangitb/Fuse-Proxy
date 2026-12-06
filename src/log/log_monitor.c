@@ -1779,8 +1779,7 @@ static void handle_client_timeout_tick(int timer_fd) {
     while (curr_chk) {
         ClientCtx* next_chk = curr_chk->next;
         if (!curr_chk->is_streaming) {
-            long elapsed_ms = (now.tv_sec - curr_chk->start_time.tv_sec) * 1000 +
-                              (now.tv_nsec - curr_chk->start_time.tv_nsec) / 1000000;
+            long elapsed_ms = (long)nsp_timespec_delta_ms(&curr_chk->start_time, &now);
             if (elapsed_ms >= 500) {
                 epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, curr_chk->fd, nullptr);
                 close(curr_chk->fd);

@@ -185,6 +185,13 @@ bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out);
 uint64_t nsp_mono_ms(void);
 int64_t nsp_mono_us(void);
 
+/* 两个单调采样点之间的差值（to - from），毫秒 / 微秒。
+   收敛前这件事有 12 份手写副本（long 与 int64_t 混用、有的漏乘 1000L 靠隐式提升、
+   毫秒与微秒各写一遍）。调用方必须传同一时钟的两个采样点；本仓一律
+   CLOCK_MONOTONIC。差值按微秒算再除，避免秒/纳秒分开相减后丢掉亚毫秒部分。 */
+int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec* to);
+int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to);
+
 /* /proc 下的纯数字目录名 → pid：整段必须是十进制数字且落在 [1, INT_MAX]。
    /proc 里只有 pid 目录是纯数字，self/thread-self 之类的名字直接判否。
    收敛前 6 处各写一份「看首字符 + atoi」：atoi 对超长名字是 UB，且

@@ -1145,8 +1145,7 @@ static bool remount_all_tracked() {
     fast_pid_cache_clear();
     fast_pid_each(remount_cb, (void*)mnt_src);
     clock_gettime(CLOCK_MONOTONIC, &ts_end);
-    long elapsed_ms = (ts_end.tv_sec - ts_start.tv_sec) * 1000L +
-                      (ts_end.tv_nsec - ts_start.tv_nsec) / 1000000L;
+    long elapsed_ms = (long)nsp_timespec_delta_ms(&ts_start, &ts_end);
     LOG("FUSE 崩溃恢复重挂完成: 重挂 %d 个（用时 %ldms）", g_remount_done, elapsed_ms);
     return true;
 }
@@ -1285,8 +1284,7 @@ int scan_zygote_children() {
     find_zygotes();
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-        long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                       (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
         LOG("初次扫描 - zygote查询完成, 耗时: %ldms", elapsed);
     }
 #define MAX_CANDIDATES 8192
@@ -1305,8 +1303,7 @@ int scan_zygote_children() {
     if (proc_fd < 0) {
         if (first_scan) {
             clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-            long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                           (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+            long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
             LOG("初次扫描 - open /proc失败, 耗时: %ldms", elapsed);
             first_scan = false;
         }
@@ -1371,8 +1368,7 @@ int scan_zygote_children() {
     close(proc_fd);
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-        long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                       (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
         LOG("初次扫描 - 扫描 /proc 完成, 收集 %d 个候选进程, 耗时: %ldms", entry_count, elapsed);
     }
 
@@ -1435,8 +1431,7 @@ int scan_zygote_children() {
             if (first_scan) {
                 struct timespec ts_mnt_end;
                 clock_gettime(CLOCK_MONOTONIC, &ts_mnt_end);
-                long el = (ts_mnt_end.tv_sec - ts_mnt.tv_sec) * 1000 +
-                          (ts_mnt_end.tv_nsec - ts_mnt.tv_nsec) / 1000000;
+                long el = (long)nsp_timespec_delta_ms(&ts_mnt, &ts_mnt_end);
                 LOG_DBG("初次扫描 - %s %s(PID:%d) 完成, 耗时: %ldms",
                         inject_is_global_replace() ? "还原" : "挂载", m_tasks[i].cmdline,
                         m_tasks[i].pid, el);
@@ -1445,8 +1440,7 @@ int scan_zygote_children() {
     }
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_match_end);
-        long elapsed = (ts_match_end.tv_sec - ts_match_start.tv_sec) * 1000 +
-                       (ts_match_end.tv_nsec - ts_match_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_match_start, &ts_match_end);
         LOG("初次扫描 - 配置匹配完成, %d 候选/%d 配置, 耗时: %ldms", m_count, g_app_cfg_count,
             elapsed);
         first_scan = false;

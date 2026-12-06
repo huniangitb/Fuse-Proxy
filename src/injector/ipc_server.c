@@ -296,7 +296,7 @@ static void* ipc_restore_thread(void* raw) {
         ret = perform_app_restore(arg->pkg, arg->pid, arg->uid);
         if (ret != 1) break; /* 0=成功 或 -1=失败：结束重试 */
         clock_gettime(CLOCK_MONOTONIC, &tn);
-        long elapsed_ms = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
+        long elapsed_ms = (long)nsp_timespec_delta_ms(&t0, &tn);
         if (elapsed_ms >= budget_ms) break; /* 预算耗尽（见 wait_ms） */
         usleep(10000);                     /* 10ms 间隔采样 */
     }
@@ -309,7 +309,7 @@ static void* ipc_restore_thread(void* raw) {
     }
     /* 单条汇总日志：一次还原周期仅输出一条（派发→重试→完成合并） */
     clock_gettime(CLOCK_MONOTONIC, &tn);
-    long total_ms = (tn.tv_sec - t0.tv_sec) * 1000 + (tn.tv_nsec - t0.tv_nsec) / 1000000;
+    long total_ms = (long)nsp_timespec_delta_ms(&t0, &tn);
     if (ret == 0) {
         LOG("IPC还原: %s(PID:%d) 成功 (尝试%d次, %ldms)", arg->pkg, arg->pid, attempts, total_ms);
     } else if (ret == 1) {
@@ -403,8 +403,7 @@ static void* ipc_mount_thread(void* raw) {
     ret = perform_app_mount_sync(arg->pkg, arg->pid, arg->uid, NULL, arg->readiness_ms);
 
     clock_gettime(CLOCK_MONOTONIC, &ts_end);
-    long elapsed_us =
-        (ts_end.tv_sec - ts_start.tv_sec) * 1000000L + (ts_end.tv_nsec - ts_start.tv_nsec) / 1000L;
+    long elapsed_us = (long)nsp_timespec_delta_us(&ts_start, &ts_end);
 
     if (ret == 0) {
         /* 同步版不做异步版的簿记（mark_injected/规则转储），在此补齐 */
@@ -450,10 +449,6 @@ typedef struct {
     ino_t ns_ino;
     int readiness_ms;
 } IpcPostArg;
-
-static long ipc_elapsed_ms(const struct timespec* from, const struct timespec* to) {
-    return (to->tv_sec - from->tv_sec) * 1000L + (to->tv_nsec - from->tv_nsec) / 1000000L;
-}
 
 static void* ipc_post_mount_thread(void* raw) {
     IpcPostArg* arg = (IpcPostArg*)raw;
@@ -501,7 +496,7 @@ static void* ipc_post_mount_thread(void* raw) {
     clock_gettime(CLOCK_MONOTONIC, &t0);
     int ret = perform_app_mount_sync(arg->pkg, arg->pid, arg->uid, NULL, arg->readiness_ms);
     clock_gettime(CLOCK_MONOTONIC, &tn);
-    long mount_ms = ipc_elapsed_ms(&t0, &tn);
+    long mount_ms = (long)nsp_timespec_delta_ms(&t0, &tn);
     if (ret == 0) {
         /* 同步版不做异步版的簿记，在此补齐（与 POST 通道一致） */
         mark_injected(arg->pid);

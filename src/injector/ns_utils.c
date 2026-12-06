@@ -159,7 +159,7 @@ int run_in_mnt_ns_timeout(int target_pid, int (*func)(void*), void* args, int* c
         int poll_ret = poll(pfd, 2, timeout_ms);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        elapsed = (now.tv_sec - t_start.tv_sec) * 1000 + (now.tv_nsec - t_start.tv_nsec) / 1000000;
+        elapsed = (long)nsp_timespec_delta_ms(&t_start, &now);
         if (poll_ret < 0) {
             ret_val = -1;
             break;

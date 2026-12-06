@@ -74,6 +74,8 @@ def build(cc, exe, extra):
         "-I", str(ROOT / "src" / "injector"),
         "-ffunction-sections", "-fdata-sections",
         str(DRIVER),
+        # ns_utils.c 的时间差走 nsp_timespec_delta_ms（公共实现）
+        str(ROOT / "src" / "core" / "nsp_util.c"),
         "-Wl,--gc-sections",
         "-Wl,--wrap=kill", "-Wl,--wrap=_exit",
         "-pthread",
