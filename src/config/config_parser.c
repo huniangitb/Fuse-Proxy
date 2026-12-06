@@ -1053,34 +1053,24 @@ static AppConfig* get_or_create_app_cfg(const char* pkg, int user_id) {
     g_app_cfgs_stage[g_app_cfg_count_stage]->trie_root = trie_create_node(NULL);
     return g_app_cfgs_stage[g_app_cfg_count_stage++];
 }
-/* 由磁盘上已存在的 App-rules-<uid> 目录补齐活跃用户列表。
+/* 把 dir_path 下的「数字目录名」并入活跃用户表：可选前缀之后必须整段是十进制
+   数字、且落在 [0, MAX_REASONABLE_UID)。非数字名（0_foo 这类数字前缀文件名）、
+   超长溢出串一律跳过；已存在的 uid 去重，受 MAX_USERS 上限约束。返回新增个数。
 
-   跳过 pm 探测的只读加载方（fuse_daemon 内建引擎、log_ctl）若某用户的
-   /data/media/<uid> 不可读，该用户不会出现在 pm / /data/media 两轮扫描里，
-   load_config_rules 后续的 App-rules-<uid>/<pkg>.conf 扫描就整段跳过——injector
-   仍把这些应用当注入目标，而真正执行 HIDE/RO/REDIRECT 的进程却没有对应规则，
-   静默失效且无任何报错。以磁盘上真实存在的规则目录为准可消除这一分叉，
-   且纯只读、不 mkdir、不依赖 pm/binder。injector 侧同样执行以保持两端一致
-   （目录既已存在，mkdir 分支不会触发） */
-static void merge_users_from_app_rules_dirs(void) {
-    DIR* dir = opendir(CONFIG_DIR);
-    if (!dir) return;
+   两处调用点（/data/media 与 App-rules-<uid>）原先各写一份 isdigit 循环 + atoi：
+   atoi 对超长数字是 UB（/4294967296 会被当成 0），且判定散成两份必然漂移。 */
+static int collect_user_dirs(const char* dir_path, const char* prefix) {
+    const size_t plen = prefix ? strlen(prefix) : 0;
+    DIR* dir = opendir(dir_path);
+    if (!dir) return 0;
+    int added = 0;
     struct dirent* de;
     while ((de = readdir(dir)) != nullptr) {
         if (de->d_type != DT_DIR && de->d_type != DT_LNK) continue;
-        if (strncmp(de->d_name, "App-rules-", 10) != 0) continue;
-        const char* s = de->d_name + 10;
-        if (!*s) continue;
-        bool is_num = true;
-        for (int i = 0; s[i]; i++) {
-            if (!isdigit((unsigned char)s[i])) {
-                is_num = false;
-                break;
-            }
-        }
-        if (!is_num) continue;
-        int uid = atoi(s);
-        if (uid < 0 || uid >= MAX_REASONABLE_UID) continue;
+        const char* name = de->d_name;
+        if (plen && strncmp(name, prefix, plen) != 0) continue;
+        int uid;
+        if (!nsp_str_parse_uint_range(name + plen, 0, MAX_REASONABLE_UID - 1, &uid)) continue;
         bool seen = false;
         for (int i = 0; i < g_active_user_count; i++) {
             if (g_active_users[i] == uid) {
@@ -1091,9 +1081,23 @@ static void merge_users_from_app_rules_dirs(void) {
         if (seen) continue;
         if (g_active_user_count >= MAX_USERS) break;
         g_active_users[g_active_user_count++] = uid;
-        LOG_DBG("scan_active_users: 由规则目录补入用户 uid=%d", uid);
+        added++;
     }
     closedir(dir);
+    return added;
+}
+
+/* 由磁盘上已存在的 App-rules-<uid> 目录补齐活跃用户列表。
+
+   跳过 pm 探测的只读加载方（fuse_daemon 内建引擎、log_ctl）若某用户的
+   /data/media/<uid> 不可读，该用户不会出现在 pm / /data/media 两轮扫描里，
+   load_config_rules 后续的 App-rules-<uid>/<pkg>.conf 扫描就整段跳过——injector
+   仍把这些应用当注入目标，而真正执行 HIDE/RO/REDIRECT 的进程却没有对应规则，
+   静默失效且无任何报错。以磁盘上真实存在的规则目录为准可消除这一分叉，
+   且纯只读、不 mkdir、不依赖 pm/binder。injector 侧同样执行以保持两端一致
+   （目录既已存在，mkdir 分支不会触发） */
+static void merge_users_from_app_rules_dirs(void) {
+    collect_user_dirs(CONFIG_DIR, "App-rules-");
 }
 
 /* pm list users 的预算：命令走 binder 到 system_server，实测几十毫秒，
@@ -1107,6 +1111,35 @@ static void cfg_user_line(const char* line, void* ctx) {
     if (sscanf(line, " UserInfo{%d:", &uid) == 1) {
         if (uid >= 0 && g_active_user_count < MAX_USERS) g_active_users[g_active_user_count++] = uid;
     }
+}
+
+/* 活跃用户集合的日志签名：集合没变就一行都不打。
+   config_read_view 每次读取都会先调 scan_active_users（injector 去抖重载约 0.5 次/s、
+   fuse_daemon 每批 inotify 一次），旧实现每轮刷 1 行「发现 N 个」+ N 行「活跃用户[i]」
+   ——多用户设备上约 10 行/秒，而内容恒定、对排查零价值。改成集合变化时才打一行
+   （含完整 uid 列表），既保住"用户集合何时变过"这条线索，又把常态噪声降到 0。 */
+static unsigned g_active_users_sig = 0;
+static bool g_active_users_sig_set = false;
+
+static void log_active_users_if_changed(void) {
+    /* FNV-1a：只用于判等，不参与任何决策 */
+    unsigned sig = 2166136261u;
+    for (int i = 0; i < g_active_user_count; i++) {
+        sig = (sig ^ (unsigned)g_active_users[i]) * 16777619u;
+    }
+    sig = (sig ^ (unsigned)g_active_user_count) * 16777619u;
+    if (g_active_users_sig_set && sig == g_active_users_sig) return;
+    g_active_users_sig = sig;
+    g_active_users_sig_set = true;
+    char list[160];
+    size_t off = 0;
+    list[0] = '\0';
+    for (int i = 0; i < g_active_user_count; i++) {
+        int w = snprintf(list + off, sizeof list - off, i ? ",%d" : "%d", g_active_users[i]);
+        if (w <= 0 || (size_t)w >= sizeof list - off) break;
+        off += (size_t)w;
+    }
+    LOG_DBG("scan_active_users: %d 个活跃用户 [%s]", g_active_user_count, list);
 }
 
 void scan_active_users() {
@@ -1125,33 +1158,10 @@ void scan_active_users() {
             g_active_user_count = 0; /* 半截用户表会挡掉下面的磁盘推导，先清空 */
             LOG_WRN("scan_active_users: pm 探测超预算 %dms，回退磁盘推导", CFG_PM_USERS_BUDGET_MS);
         }
-    } else {
-        LOG_DBG("scan_active_users: 只读模式跳过 pm 探测，仅扫描 /data/media");
     }
+    /* 只读模式（跳过 pm）不必单独记一行：用户集合本身由下面的签名行给出 */
 
-    if (g_active_user_count == 0) {
-        DIR* dir = opendir("/data/media");
-        if (dir) {
-            struct dirent* de;
-            while ((de = readdir(dir)) != nullptr) {
-                if (de->d_type == DT_DIR || de->d_type == DT_LNK) {
-                    bool is_num = true;
-                    for (int i = 0; de->d_name[i]; i++) {
-                        if (!isdigit(de->d_name[i])) {
-                            is_num = false;
-                            break;
-                        }
-                    }
-                    if (is_num && g_active_user_count < MAX_USERS) {
-                        int uid = atoi(de->d_name);
-                        if (uid >= 0 && uid < MAX_REASONABLE_UID)
-                            g_active_users[g_active_user_count++] = uid;
-                    }
-                }
-            }
-            closedir(dir);
-        }
-    }
+    if (g_active_user_count == 0) collect_user_dirs("/data/media", NULL);
 
     /* 无论 pm 是否成功都补扫规则目录：磁盘上有 App-rules-<uid> 就说明该用户
        有规则要加载，不能因 /data/media/<uid> 不可读而整段漏掉 */
@@ -1162,9 +1172,7 @@ void scan_active_users() {
         g_active_user_count = 1;
     }
 
-    LOG_DBG("scan_active_users: 发现 %d 个活跃用户", g_active_user_count);
-    for (int i = 0; i < g_active_user_count; i++)
-        LOG_DBG("  活跃用户[%d]: uid=%d", i, g_active_users[i]);
+    log_active_users_if_changed();
 }
 
 /* 应用规则目录创建权限开关：仅 injector 应开启（true）——App-rules 目录的
@@ -1187,7 +1195,6 @@ void config_set_allow_app_rules_mkdir(bool allow) {
    injector 保持默认 false（主控进程有 pm 环境，需要完整用户列表） */
 void config_set_scan_users_skip_pm(bool skip) {
     g_scan_users_skip_pm = skip;
-    LOG_DBG("活跃用户 pm 探测: %s", skip ? "跳过(仅/data/media)" : "启用(pm list users)");
 }
 
 /* ================= 配置扁平视图：读取阶段 ================= */
@@ -1865,12 +1872,6 @@ void print_active_rules(const char* pkg, int pid, uid_t linux_uid, const char* t
         LOG("应用 %s (PID: %d, 用户: %d) 注入完毕 [%s] | 规则细节 -> MONITOR:%s SANDBOX:%s 重定向(通配):%d条 隐藏(通配):%d条 只读(通配):%d条",
             pkg, pid, user_id, trigger_source, monitor_desc, final_sandbox ? "ON" : "OFF",
             final_redir_count, final_hide_count, final_ro_count);
-        for (int i = 0; i < cfg->redir_count; i++) {
-        }
-        for (int i = 0; i < cfg->hide_count; i++) {
-        }
-        for (int i = 0; i < cfg->ro_count; i++) {
-        }
     } else {
         /* 没有应用/类别规则时，全局配置照旧生效（全局 FUSE 已给出代理视图），
            此时写「无匹配规则」与下一行「已由全局 FUSE 提供代理视图」自相矛盾，
