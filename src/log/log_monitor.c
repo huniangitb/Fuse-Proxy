@@ -579,8 +579,10 @@ static void* persist_worker(void* unused) {
         bool stopping = g_persist_queue.stopping;
         if (!have_cmd && !clear_pending && !stopping && (!deadline || deadline > now)) {
             if (deadline) {
-                struct timespec ts = {.tv_sec = (time_t)(deadline / 1000u),
-                                      .tv_nsec = (long)(deadline % 1000u) * 1000000L};
+                /* 绝对单调毫秒 → timespec：该条件变量在 persist_worker_start 里
+                   显式设了 CLOCK_MONOTONIC，deadline 与它同源，别换成 REALTIME。 */
+                struct timespec ts = {0};
+                nsp_timespec_add_ms(&ts, (int64_t)deadline);
                 pthread_cond_timedwait(&g_persist_queue.ready, &g_persist_queue.lock, &ts);
             } else {
                 pthread_cond_wait(&g_persist_queue.ready, &g_persist_queue.lock);

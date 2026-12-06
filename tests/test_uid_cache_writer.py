@@ -79,6 +79,7 @@ def run(work):
     command = ["cc", "-std=gnu2x", "-O1", "-Wall", "-Wextra", "-Werror", "-pthread",
                "-I", str(ROOT / "include"), "-o", str(exe), str(DRIVER),
                str(ROOT / WRITER), str(ROOT / "src/core/uid_map.c"),
+               str(ROOT / "src/core/nsp_util.c"),  # nsp_deadline_after_ms
                "-Wl,--wrap=fsync", "-Wl,--wrap=fopen", "-Wl,--wrap=rename",
                "-Wl,--wrap=unlink"]
     build = subprocess.run(command, capture_output=True, text=True)

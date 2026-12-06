@@ -32,6 +32,13 @@ static void expect_i64(const char* name, int64_t got, int64_t want) {
     if (got != want) g_fails += 1;
 }
 
+static void expect_pair(const char* name, const struct timespec* ts, long sec, long nsec) {
+    const bool ok = ts->tv_sec == (time_t)sec && ts->tv_nsec == nsec;
+    printf("case %s ok=%d got=%lld.%09ld want=%ld.%09ld\n", name, ok ? 1 : 0,
+           (long long)ts->tv_sec, ts->tv_nsec, sec, nsec);
+    if (!ok) g_fails += 1;
+}
+
 static struct timespec mk(long sec, long nsec) {
     struct timespec ts;
     ts.tv_sec = sec;
@@ -88,6 +95,37 @@ int main(void) {
     clock_gettime(CLOCK_MONOTONIC, &t1);
     const int64_t slept = nsp_timespec_delta_ms(&t0, &t1);
     expect_i64("T13_real_sleep_40ms", slept >= 30 && slept <= 400 ? 1 : 0, 1);
+
+    /* ---- nsp_timespec_add_ms：跨秒进位、多次进位、负数借位 ---- */
+    struct timespec add = mk(5, 900000000);
+    nsp_timespec_add_ms(&add, 1500);
+    expect_pair("A14_add_ms_carry", &add, 7, 400000000);
+    add = mk(1, 0);
+    nsp_timespec_add_ms(&add, 1000);
+    expect_pair("A15_add_ms_exact_second", &add, 2, 0);
+    add = mk(0, 0);
+    nsp_timespec_add_ms(&add, 2500);
+    expect_pair("A16_add_ms_multi_wrap", &add, 2, 500000000);
+    add = mk(1, 100000000);
+    nsp_timespec_add_ms(&add, -200);
+    expect_pair("A17_add_ms_negative_borrow", &add, 0, 900000000);
+    add = mk(1, 0);
+    nsp_timespec_add_ms(&add, 0);
+    expect_pair("A18_add_ms_zero", &add, 1, 0);
+
+    /* ---- nsp_deadline_after_ms ---- */
+    struct timespec dl;
+    expect_i64("A19_deadline_ok", nsp_deadline_after_ms(CLOCK_REALTIME, 50, &dl) ? 1 : 0, 1);
+    expect_i64("A20_deadline_nsec_in_range",
+               (dl.tv_nsec >= 0 && dl.tv_nsec < 1000000000L) ? 1 : 0, 1);
+    struct timespec reals;
+    clock_gettime(CLOCK_REALTIME, &reals);
+    const int64_t ahead = nsp_timespec_delta_ms(&reals, &dl);
+    expect_i64("A21_deadline_ahead_50ms", (ahead >= -1 && ahead <= 400) ? 1 : 0, 1);
+    expect_i64("A22_deadline_bad_clockid",
+               nsp_deadline_after_ms(-1, 10, &dl) ? 1 : 0, 0);
+    expect_i64("A23_deadline_null_out",
+               nsp_deadline_after_ms(CLOCK_REALTIME, 10, NULL) ? 1 : 0, 0);
 
     printf("fails=%d\n", g_fails);
     return g_fails;

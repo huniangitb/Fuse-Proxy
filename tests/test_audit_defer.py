@@ -109,7 +109,9 @@ def build(work, tag, sanitize):
     ]
     if sanitize:
         cmd += ["-fsanitize=address,undefined", "-fno-omit-frame-pointer"]
-    cmd += [DRIVER, MODULE, MOUNT_OPS, "-o", exe, "-pthread"]
+    # audit_worker.c 的空闲 deadline 走 nsp_deadline_after_ms
+    cmd += [DRIVER, MODULE, MOUNT_OPS, os.path.join(ROOT, "src", "core", "nsp_util.c"),
+            "-o", exe, "-pthread"]
     print("$", shlex.join(cmd), flush=True)
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
     if result.stdout + result.stderr:
@@ -125,7 +127,8 @@ def build_spawn(work):
     cmd = [
         "cc", "-std=gnu2x", "-DTARGET_GNU=1", "-D_GNU_SOURCE", "-O1",
         "-Wall", "-Wextra", "-Werror", "-I", os.path.join(ROOT, "include"),
-        SPAWN_DRIVER, MODULE, MOUNT_OPS, "-Wl,--wrap=pthread_create", "-o", exe, "-pthread",
+        SPAWN_DRIVER, MODULE, MOUNT_OPS, os.path.join(ROOT, "src", "core", "nsp_util.c"),
+        "-Wl,--wrap=pthread_create", "-o", exe, "-pthread",
     ]
     print("$", shlex.join(cmd), flush=True)
     result = subprocess.run(cmd, capture_output=True, text=True, timeout=120)

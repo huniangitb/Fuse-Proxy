@@ -46,6 +46,18 @@ DELTA_PATTERNS = (
     re.compile(r"tv_sec\s*-\s*[^;\n]*?tv_sec[^;\n]*?\*\s*1000\b"),
 )
 
+# 手写「毫秒加到 timespec 上」：tv_nsec += … * 1000000 后再手工进位/借位。
+# 收敛前 6 份副本，且都只做一次归一化（常量从 200ms 调到 1500ms 就会留下
+# 越界 tv_nsec → pthread_cond_timedwait 返回 EINVAL，等空闲的 worker 把
+# EINVAL 当「没超时」满速空转）。
+ADD_MS_PATTERNS = (
+    re.compile(r"tv_nsec\s*\+=\s*[^;\n]*?1000000"),
+    re.compile(r"tv_nsec\s*-=\s*1000000000"),
+    # 「时长毫秒 → timespec」（timerfd_settime 的 it_value）：tv_sec 与 tv_nsec
+    # 各算一遍，和 add_ms 是同一种换算。
+    re.compile(r"tv_nsec\s*=\s*\(long\)\([^;\n]*%\s*1000u?\s*\)\s*\*\s*1000000"),
+)
+
 # 独立编译、链接不到 nsp_util.c 的 TU（zygisk 模块注入 zygote，禁 STL/RTTI，
 # 只编自己的源文件）。retry_queue.c 也刻意保持「可单独直编」，但它的时钟函数
 # 是 nsp_retry_now_ms（毫秒取值），不是差值，故不在本契约范围。
@@ -71,8 +83,8 @@ def section_a(tmp):
     sys.stdout.write(run.stdout)
     cases = parse_cases(run.stdout)
     fails = 0
-    if len(cases) < 13:
-        print(f"❌ A0 只看到 {len(cases)} 个用例（期望 13）")
+    if len(cases) < 23:
+        print(f"❌ A0 只看到 {len(cases)} 个用例（期望 23）")
         fails += 1
     for name, ok in cases.items():
         if not ok:
@@ -99,6 +111,12 @@ def scan_handwritten(root):
             for m in pattern.finditer(text):
                 line = text.count("\n", 0, m.start()) + 1
                 violations.append(f"{rel}:{line} 手写 timespec 差值，改用 nsp_timespec_delta_ms/us")
+        for pattern in ADD_MS_PATTERNS:
+            for m in pattern.finditer(text):
+                line = text.count("\n", 0, m.start()) + 1
+                violations.append(
+                    f"{rel}:{line} 手写「毫秒加到 timespec」，改用 nsp_timespec_add_ms/"
+                    "nsp_deadline_after_ms")
     return violations
 
 
@@ -110,12 +128,14 @@ def section_b():
         fails += 1
 
     header = UTIL_H.read_text(encoding="utf-8")
-    for fn in ("nsp_timespec_delta_us", "nsp_timespec_delta_ms"):
+    for fn in ("nsp_timespec_delta_us", "nsp_timespec_delta_ms", "nsp_timespec_add_ms",
+               "nsp_deadline_after_ms"):
         if fn not in header:
             print(f"❌ B2 include/nsp_util.h 未声明 {fn}")
             fails += 1
     util_c = UTIL_SRC.read_text(encoding="utf-8")
-    for fn in ("int64_t nsp_timespec_delta_us(", "int64_t nsp_timespec_delta_ms("):
+    for fn in ("int64_t nsp_timespec_delta_us(", "int64_t nsp_timespec_delta_ms(",
+               "void nsp_timespec_add_ms(", "bool nsp_deadline_after_ms("):
         if fn not in util_c:
             print(f"❌ B3 src/core/nsp_util.c 缺实现 {fn.strip()}")
             fails += 1

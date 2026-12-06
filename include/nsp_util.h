@@ -192,6 +192,19 @@ int64_t nsp_mono_us(void);
 int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec* to);
 int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to);
 
+/* 在 timespec 上加减毫秒并把 tv_nsec 归一化到 [0, 1e9)。ms 可为负（borrow）。
+   收敛前这件事有 6 份手写副本，且都只做**一次**进位/借位修正：把
+   `tv_nsec += ms * 1000000` 后只判一次 `>= 1e9`，一旦调用方把常量从 200ms
+   调到 1500ms 就会留下越界的 tv_nsec——`pthread_cond_timedwait` 对越界
+   timespec 返回 EINVAL 而不是 ETIMEDOUT，等空闲的 worker 会把 EINVAL 当成
+   「没超时」继续循环，变成满速空转。这里循环归一化，越界不可能出现。 */
+void nsp_timespec_add_ms(struct timespec* ts, int64_t ms);
+
+/* 取 clockid 当前时刻 + ms 作为 deadline（pthread_cond_timedwait 的第三个参数）。
+   条件变量默认 CLOCK_REALTIME；显式设置过 CLOCK_MONOTONIC 的必须传同一 clockid，
+   否则等待永远立刻超时。时钟读取失败返回 false 且不写 *out。 */
+bool nsp_deadline_after_ms(int clockid, int64_t ms, struct timespec* out);
+
 /* /proc 下的纯数字目录名 → pid：整段必须是十进制数字且落在 [1, INT_MAX]。
    /proc 里只有 pid 目录是纯数字，self/thread-self 之类的名字直接判否。
    收敛前 6 处各写一份「看首字符 + atoi」：atoi 对超长名字是 UB，且

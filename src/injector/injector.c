@@ -331,8 +331,7 @@ static void arm_due_timer(void) {
     memset(&its, 0, sizeof its);
     if (wait >= 0) {
         if (wait == 0) wait = 1; /* 0 表示"解除"，立即到期用 1ms 表达 */
-        its.it_value.tv_sec = (time_t)(wait / 1000);
-        its.it_value.tv_nsec = (long)((wait % 1000) * 1000000L);
+        nsp_timespec_add_ms(&its.it_value, wait);
     }
     timerfd_settime(g_due_fd, 0, &its, nullptr);
 }

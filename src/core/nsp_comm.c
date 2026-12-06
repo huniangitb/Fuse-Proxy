@@ -201,8 +201,7 @@ static void arm_timer(uint64_t at_ms) {
     }
     uint64_t now = nsp_mono_ms();
     uint64_t delta = (at_ms > now) ? (at_ms - now) : 1;
-    ts.it_value.tv_sec = (time_t)(delta / 1000u);
-    ts.it_value.tv_nsec = (long)((delta % 1000u) * 1000000u);
+    nsp_timespec_add_ms(&ts.it_value, (int64_t)delta);
     timerfd_settime(g_timerfd, 0, &ts, NULL);
 }
 

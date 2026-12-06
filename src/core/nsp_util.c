@@ -511,6 +511,30 @@ int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec
            (int64_t)(to->tv_nsec - from->tv_nsec) / 1000;
 }
 
+void nsp_timespec_add_ms(struct timespec* ts, int64_t ms) {
+    if (!ts) return;
+    /* C 的 % 对负数向零截断，故余数落在 (-1000, 1000)：下面的循环归一化能覆盖。 */
+    ts->tv_sec += (time_t)(ms / 1000);
+    ts->tv_nsec += (long)((ms % 1000) * 1000000L);
+    while (ts->tv_nsec >= 1000000000L) {
+        ts->tv_nsec -= 1000000000L;
+        ts->tv_sec += 1;
+    }
+    while (ts->tv_nsec < 0) {
+        ts->tv_nsec += 1000000000L;
+        ts->tv_sec -= 1;
+    }
+}
+
+bool nsp_deadline_after_ms(int clockid, int64_t ms, struct timespec* out) {
+    if (!out) return false;
+    struct timespec now;
+    if (clock_gettime((clockid_t)clockid, &now) != 0) return false;
+    nsp_timespec_add_ms(&now, ms);
+    *out = now;
+    return true;
+}
+
 int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to) {
     return nsp_timespec_delta_us(from, to) / 1000;
 }

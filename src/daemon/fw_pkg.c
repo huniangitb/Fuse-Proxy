@@ -389,13 +389,11 @@ static void* appops_reaper(void* arg) {
         if (!pending) {
             pthread_cond_wait(&g_appops_child_cv, &g_appops_child_lock);
         } else {
+            /* 该条件变量没改过 clock attr（默认 CLOCK_REALTIME），但这里的等待
+               语义是「20ms 后复查一次」，用单调钟做基准同样成立且不受改系统时间
+               影响——沿用原 clockid，别顺手换成 REALTIME。 */
             struct timespec until;
-            if (clock_gettime(CLOCK_MONOTONIC, &until) != 0) break;
-            until.tv_nsec += 20000000;
-            if (until.tv_nsec >= 1000000000) {
-                until.tv_sec++;
-                until.tv_nsec -= 1000000000;
-            }
+            if (!nsp_deadline_after_ms(CLOCK_MONOTONIC, 20, &until)) break;
             pthread_cond_timedwait(&g_appops_child_cv, &g_appops_child_lock, &until);
         }
     }
