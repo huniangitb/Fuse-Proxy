@@ -120,6 +120,13 @@ void log_internal(LogLevel level, const char* format, ...) {
 
 #include "fw_acl.c"
 
+/* 折叠上限的兜底：老版本 fw_acl.c 没有这条折叠（也就没有这个宏）。给了兜底，
+   判别性才落在**行为**上（老源编译得过、用例红），而不是「宏不存在 → 编译失败」
+   这种没法区分实现优劣的红。 */
+#ifndef FW_ACL_TOPLEVEL_WRN_DETAIL_MAX
+#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 3
+#endif
+
 /* ---- 断言设施 ---- */
 static int g_fail;
 static int g_pass;
@@ -362,6 +369,49 @@ static void case_repair_storage_toplevel(void) {
         printf("❌ 0700 默认目录修正未记日志\n");
     } else {
         g_pass++;
+    }
+    /* ---- 非默认目录权限告警的折叠：前 3 条带路径，其余并成一条汇总 ----
+       真机上这类目录按设备从 3 个到 27 个不等，除路径外内容完全一样。折叠只动
+       输出，判决（不自动修正）必须原样保留——所以同一次体检里再断言「一个都没被改」。 */
+    char offenders[5][512];
+    bool offenders_ok = true;
+    for (int i = 0; i < 5; i++) {
+        snprintf(offenders[i], sizeof(offenders[i]), "%s/0/VendorDir%d", base, i);
+        if (mkdir(offenders[i], 0700) != 0) offenders_ok = false;
+    }
+    if (!offenders_ok) {
+        g_fail++;
+        printf("❌ 折叠夹具建目录失败\n");
+    } else {
+        g_log_buf[0] = '\0';
+        g_log_count = 0;
+        fw_acl_repair_storage_toplevel(base);
+        unsigned detail = 0;
+        for (const char* p = g_log_buf;
+             (p = strstr(p, "顶层目录权限非期望值（非默认目录")) != NULL; p++)
+            detail++;
+        if (detail != FW_ACL_TOPLEVEL_WRN_DETAIL_MAX) {
+            g_fail++;
+            printf("❌ 非默认目录告警未按上限折叠: 逐条 %u 条，期望 %d 条\n", detail,
+                   FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
+        } else if (!strstr(g_log_buf, "另有 2 个非默认顶层目录权限非期望值")) {
+            g_fail++;
+            printf("❌ 折叠后缺汇总计数行: %s\n", g_log_buf);
+        } else {
+            g_pass += 2;
+        }
+        bool untouched = true;
+        for (int i = 0; i < 5; i++) {
+            struct stat ost;
+            if (stat(offenders[i], &ost) != 0 || (ost.st_mode & 07777) != 0700) untouched = false;
+        }
+        if (untouched) {
+            g_pass++;
+        } else {
+            g_fail++;
+            printf("❌ 折叠后非默认目录被改动（应只告警不修正）\n");
+        }
+        for (int i = 0; i < 5; i++) rmdir(offenders[i]);
     }
 cleanup:
     chmod(broken, 0700);

@@ -32,6 +32,7 @@ FILES = {
     "ns_global_replace": "src/injector/ns_global_replace.c",
     "mount_manager": "src/injector/mount_manager.c",
     "config_parser": "src/config/config_parser.c",
+    "fw_acl": "src/daemon/fw_acl.c",
 }
 
 fails = 0
@@ -222,6 +223,22 @@ def main():
     check("H1 活跃用户 pm 探测不再逐条 DEBUG（默认 INFO 下 DEBUG 照样落盘）",
           "活跃用户 pm 探测: %s" not in src["config_parser"],
           "启动期每条跳过都写一行 sys.log")
+
+    print("── I. 启动期体检的逐目录告警（fw_acl.c）──")
+    fa = src["fw_acl"]
+    check("I1 非默认目录权限告警有折叠上限常量",
+          "#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX " in fa,
+          "没有上限：真机 27 个非默认目录就是 27 条 WRN")
+    acl_body = func_body(fa, "void fw_acl_repair_storage_toplevel(")
+    check("I2 逐条 WRN 真的受上限约束（计数器在判据里自增）",
+          "++nondefault_offenders <= FW_ACL_TOPLEVEL_WRN_DETAIL_MAX" in acl_body,
+          "常量定了却没拿来限流，折叠形同虚设")
+    check("I3 超出上限有一条汇总计数行（异常个数仍可得知）",
+          "另有 %u 个非默认顶层目录权限非期望值" in acl_body,
+          "折叠后没有任何汇总，谁也说不清还有几个不合规")
+    check("I4 折叠只动输出：非默认目录仍只告警、不 chmod",
+          acl_body.count("chmod(cpath") == 1,
+          "把「不自动修正」改成修正了（用户自建目录的权限不归 daemon 管）")
 
     if fails:
         print(f"\n结果: {fails} 项失败", file=sys.stderr)
