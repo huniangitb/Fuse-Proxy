@@ -16,7 +16,6 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <strings.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,12 +36,133 @@ static const char* const k_default_toplevel[] = {
     "Pictures",  "Podcasts",    "Recordings", "Ringtones",
 };
 
-static bool acl_is_default_toplevel(const char* name, size_t len) {
-    for (size_t i = 0; i < sizeof(k_default_toplevel) / sizeof(k_default_toplevel[0]); i++) {
-        const char* d = k_default_toplevel[i];
-        if (strlen(d) == len && strncasecmp(d, name, len) == 0) return true;
+/* ---- 与内核 casefold 对齐的字面量比较 ----
+
+   /data/media 整棵树带 f2fs casefold 属性，内核按 UTF8_NFDICF 比名字
+   （NFD + 删除 Default_Ignorable_Code_Point + 全量 casefold），因此
+   "data\u200B" 与 "data" 在内核看来是同一个目录；而本文件的分类若只做
+   strncasecmp，同一个路径就会被判成普通目录而放行——判定与解析对名字的
+   理解不一致，正是绕过访问控制的形态。
+
+   表按本机内核 UTF8_NFDICF 的实测边界枚举（43 个候选码点逐一验证）：唯一
+   与 Unicode 表不同的条目是**不含 U+180F**（本机上它是唯一不折叠的候选）。
+   这里的比较只服务"与固定字面量比名字"，不改变段切分、也不改动路径本身：
+   含可忽略码点的普通文件名（emoji ZWJ 序列里的 U+200D 之类）照常是普通
+   名字，不会被拒绝，也不会被当成别的目录。 */
+static const uint32_t k_acl_ignorable[][2] = {
+    {0x00AD, 0x00AD},   {0x034F, 0x034F},   {0x061C, 0x061C},   {0x115F, 0x1160},
+    {0x17B4, 0x17B5},   {0x180B, 0x180E},   {0x200B, 0x200F},   {0x202A, 0x202E},
+    {0x2060, 0x206F},   {0x3164, 0x3164},   {0xFE00, 0xFE0F},   {0xFEFF, 0xFEFF},
+    {0xFFA0, 0xFFA0},   {0xFFF0, 0xFFF8},   {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A},
+    {0xE0000, 0xE0FFF},
+};
+
+/* 折叠比较的哨兵：EOF 表示比完，INVALID 表示路径里出现内核同样不接受的名字
+   （非法 UTF-8 / 过长编码 / 代理区），它与任何码点都不相等——这种名字不可能
+   与固定字面量等价，按不等处理即不额外放宽。 */
+#define ACL_CP_EOF 0u
+#define ACL_CP_INVALID 0xFFFFFFFFu
+
+static bool acl_cp_is_ignorable(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(k_acl_ignorable) / sizeof(k_acl_ignorable[0]); i++) {
+        if (cp >= k_acl_ignorable[i][0] && cp <= k_acl_ignorable[i][1]) return true;
     }
     return false;
+}
+
+/* 取下一个折叠后的码点：跳过默认可忽略码点，ASCII 大写折小写，NFD/casefold
+   后能落到 ASCII 的非 ASCII 码点单独映射（U+212A 开尔文符号 NFD 成 K，
+   U+017F 长 s casefold 成 s）；其余非 ASCII 码点原样保留——它们折叠后仍非
+   ASCII，与全为 ASCII 的字面量不可能相等。返回下一个位置。 */
+static const char* acl_fold_next(const char* p, const char* end, uint32_t* out) {
+    while (p < end) {
+        const unsigned char* s = (const unsigned char*)p;
+        uint32_t cp;
+        size_t n;
+        if (s[0] < 0x80) {
+            cp = s[0];
+            n = 1;
+        } else if ((s[0] & 0xE0) == 0xC0) {
+            cp = s[0] & 0x1Fu;
+            n = 2;
+        } else if ((s[0] & 0xF0) == 0xE0) {
+            cp = s[0] & 0x0Fu;
+            n = 3;
+        } else if ((s[0] & 0xF8) == 0xF0) {
+            cp = s[0] & 0x07u;
+            n = 4;
+        } else {
+            p++;
+            *out = ACL_CP_INVALID;
+            return p;
+        }
+        if ((size_t)(end - p) < n) {
+            *out = ACL_CP_INVALID;
+            return end;
+        }
+        for (size_t i = 1; i < n; i++) {
+            if ((s[i] & 0xC0) != 0x80) {
+                p++;
+                *out = ACL_CP_INVALID;
+                return p;
+            }
+            cp = (cp << 6) | (s[i] & 0x3Fu);
+        }
+        p += n;
+        if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) {
+            *out = ACL_CP_INVALID;
+            return p;
+        }
+        if (acl_cp_is_ignorable(cp)) continue;
+        if (cp >= 'A' && cp <= 'Z') cp += (uint32_t)('a' - 'A');
+        else if (cp == 0x212A) cp = 'k';
+        else if (cp == 0x017F) cp = 's';
+        *out = cp;
+        return p;
+    }
+    *out = ACL_CP_EOF;
+    return p;
+}
+
+/* 段与固定字面量是否等价：两侧都折叠后逐码点比较。 */
+static bool acl_seg_eq(const char* seg, size_t len, const char* lit) {
+    const char* p = seg;
+    const char* pend = seg + len;
+    const char* q = lit;
+    const char* qend = lit + strlen(lit);
+    for (;;) {
+        uint32_t a = ACL_CP_EOF;
+        uint32_t b = ACL_CP_EOF;
+        p = acl_fold_next(p, pend, &a);
+        q = acl_fold_next(q, qend, &b);
+        if (a == ACL_CP_EOF || b == ACL_CP_EOF) return a == b;
+        if (a != b) return false;
+    }
+}
+
+static bool acl_is_default_toplevel(const char* name, size_t len) {
+    for (size_t i = 0; i < sizeof(k_default_toplevel) / sizeof(k_default_toplevel[0]); i++) {
+        if (acl_seg_eq(name, len, k_default_toplevel[i])) return true;
+    }
+    return false;
+}
+
+/* 段是否为十进制 <user_id>：折叠后再看，默认可忽略码点不算数。不折叠会把
+   "/<U+200B>0/Android/data" 判成普通目录——那条路径清理后就是真实的
+   "0/Android/data"，即容器本身。 */
+static bool acl_seg_is_user_id(const char* seg, const char* end) {
+    bool any = false;
+    const char* c = seg;
+    while (c < end) {
+        uint32_t cp = ACL_CP_INVALID;
+        const char* next = acl_fold_next(c, end, &cp);
+        if (cp == ACL_CP_EOF) break;
+        if (cp == ACL_CP_INVALID || cp < '0' || cp > '9') return false;
+        any = true;
+        c = next;
+    }
+    return any;
 }
 
 /* 跳过路径开头的可选 "/<user_id>" 段（v1 挂载点 = /storage/emulated，
@@ -53,9 +173,7 @@ static const char* acl_skip_user_layer(const char* p) {
     const char* e = p;
     while (*e && *e != '/') e++;
     if (e == seg) return p; /* 空段 */
-    for (const char* c = seg; c < e; c++) {
-        if (*c < '0' || *c > '9') return p; /* 非纯数字：不是 user 层 */
-    }
+    if (!acl_seg_is_user_id(seg, e)) return p; /* 非纯数字：不是 user 层 */
     /* 纯数字首段即 <user_id> 层（v1 挂载点 /storage/emulated 下应用只看到
        "/0/..."）；"\0" 或 "/" 结尾时它是卷根本身，剥完指向结尾 → 分类为 ROOT。 */
     const char* q = e;
@@ -75,11 +193,6 @@ static const char* acl_next_seg(const char* p, const char** seg, size_t* len) {
     return p;
 }
 
-static bool acl_seg_eq(const char* seg, size_t len, const char* lit) {
-    size_t l = strlen(lit);
-    return len == l && strncasecmp(seg, lit, len) == 0;
-}
-
 NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     if (owner_pkg && size) owner_pkg[0] = '\0';
     if (!path) return NSP_PATH_NORMAL;
@@ -91,10 +204,7 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     {
         const char* e = p;
         while (*e && *e != '/') e++;
-        bool digits = (e > p);
-        for (const char* c = p; c < e && digits; c++)
-            if (*c < '0' || *c > '9') digits = false;
-        if (digits) {
+        if (acl_seg_is_user_id(p, e)) {
             const char* q = e;
             while (*q == '/') q++;
             if (!*q) return NSP_PATH_USER_ROOT;
@@ -194,7 +304,7 @@ void fw_acl_repair_storage_toplevel(const char* base) {
             struct stat st;
             if (lstat(cpath, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
             mode_t cur = st.st_mode & 07777;
-            if (strcasecmp(de->d_name, "Android") == 0) continue;
+            if (acl_seg_eq(de->d_name, strlen(de->d_name), "Android")) continue;
             if (!acl_is_default_toplevel(de->d_name, strlen(de->d_name))) {
                 /* 2771：vold/ROM 建的沙箱容器（如小米 HyperOS_Sandbox），权限由
                    厂商定，合法值，不告警。默认目录损坏成 2771 仍走下面的修正。 */
@@ -269,11 +379,36 @@ static bool acl_op_is_rename(NspAclOp op) {
 }
 
 /* 目标是否落在 obb 私有目录里（对齐 AOSP 的 isObbOrChildRelativePath）：能力档里
-   的 installer 只放行 obb，data 一律按未授权处理。 */
+   的 installer 只放行 obb，data 一律按未授权处理。段比较同样走折叠，
+   否则 "obb\u200B" 这类与内核等价的写法会把 data 子树冒充成 obb。 */
 static bool acl_path_in_obb(const char* path) {
     const char* p = acl_skip_user_layer(path);
-    if (strncasecmp(p, "Android/obb/", 12) != 0) return false;
-    return p[12] != '\0';
+    const char* seg = nullptr;
+    size_t len = 0;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "Android")) return false;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "obb")) return false;
+    return *p != '\0';
+}
+
+/* 列举过滤用：sub_path 是否是 Android 私有容器本身（/Android/data 或
+   /Android/obb，允许尾部 '/'）。与分类同口径折叠，否则同一个容器换个
+   "与内核等价"的写法，列举侧就认不出来、跨应用过滤整段失效。 */
+bool fw_acl_is_android_container(const char* sub_path, bool* is_obb) {
+    if (is_obb) *is_obb = false;
+    if (!sub_path) return false;
+    const char* p = acl_skip_user_layer(sub_path);
+    const char* seg = nullptr;
+    size_t len = 0;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "Android")) return false;
+    p = acl_next_seg(p, &seg, &len);
+    const bool obb = acl_seg_eq(seg, len, "obb");
+    if (!obb && !acl_seg_eq(seg, len, "data")) return false;
+    if (*p != '\0') return false;
+    if (is_obb) *is_obb = obb;
+    return true;
 }
 
 /* 跨应用放行档位判定：排序只有一份（fw_rules.h 的 nsp_xapp_access_of），这里

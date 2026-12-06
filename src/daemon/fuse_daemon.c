@@ -328,8 +328,8 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
        按普通条目可见、可 getattr/open——保留取证与手工回收能力，
        既不做列举过滤，也不在列举时就地删除。 */
     char norm_base[2048], norm_fuse_base[2048];
-    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：非规范 sub_path
-       （如 "/Android/data/"）会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
+    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：带尾部斜杠的
+       非规范 sub_path 会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
     readdir_base_normalize(norm_base, sizeof norm_base, sub_path);
     readdir_base_normalize(norm_fuse_base, sizeof norm_fuse_base, fuse_path);
     if (readdir_join_checked(item_sub_out, sub_sz, norm_base, name) != 0) return NSP_VIS_TOO_LONG;
@@ -347,15 +347,13 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
     bool skip_sandbox = (path_user_id < 0) || g_disable_sandbox;
     bool hide_others = (!skip_sandbox && current_pkg && current_pkg[0] &&
                         strcmp(current_pkg, "system") != 0 && strcmp(current_pkg, "unknown") != 0);
-    if (hide_others &&
-        (strcmp(sub_path, "/Android/data") == 0 || strcmp(sub_path, "/Android/data/") == 0 ||
-         strcmp(sub_path, "/Android/obb") == 0 || strcmp(sub_path, "/Android/obb/") == 0)) {
+    bool container_obb = false;
+    if (hide_others && fw_acl_is_android_container(sub_path, &container_obb)) {
         uid_t owner_uid = 0;
         bool same_app = (strcmp(name, current_pkg) == 0) ||
                         (fw_pkg_uid_for_package(name, &owner_uid) && owner_uid == uid);
-        bool is_obb = (strncmp(sub_path, "/Android/obb", 12) == 0);
         if (!same_app &&
-            fw_rules_cross_app_access_snapshot(current_pkg, uid, is_obb) == NSP_XAPP_NONE)
+            fw_rules_cross_app_access_snapshot(current_pkg, uid, container_obb) == NSP_XAPP_NONE)
             return NSP_VIS_SKIP;
     }
 

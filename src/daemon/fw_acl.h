@@ -113,6 +113,11 @@ void fw_acl_repair_storage_toplevel(const char* base);
    一级条目）：这些条目的 mode 由存储层决定，调用方的 mode/属主变更应被丢弃。 */
 bool fw_acl_is_structure_entry(const char* path);
 
+/* sub_path（已剥 user_id 层）是否是 Android 私有容器本身（/Android/data 或
+   /Android/obb，允许尾部 '/'）；is_obb 非空时写入是哪一种。比较与路径分类
+   同口径（见 fw_acl.c 的折叠注释），供列举过滤复用同一份判据。 */
+bool fw_acl_is_android_container(const char* sub_path, bool* is_obb);
+
 /* 判定结果 → 负 errno（ALLOW 返回 0）。 */
 int fw_acl_errno(NspAclVerdict v);
 
