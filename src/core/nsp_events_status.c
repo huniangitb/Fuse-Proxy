@@ -1,6 +1,7 @@
 #include "nsp_events_status.h"
 
 #include "nsp_constants.h"
+#include "nsp_util.h"
 
 #include <ctype.h>
 #include <dirent.h>
@@ -55,9 +56,8 @@ static int collect_daemons(DaemonProc* out, int max) {
     int n = 0;
     struct dirent* de;
     while ((de = readdir(d)) != nullptr && n < max) {
-        if (!isdigit((unsigned char)de->d_name[0])) continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
         char cmd[512];
         if (!read_cmdline(pid, cmd, sizeof(cmd))) continue;
         NspEventsOwner kind = nsp_events_classify_cmdline(cmd);
@@ -142,9 +142,8 @@ static int resolve_owner(long inode, const DaemonProc* procs, int n, bool full_s
     int owner = 0;
     struct dirent* de;
     while ((de = readdir(d)) != nullptr) {
-        if (!isdigit((unsigned char)de->d_name[0])) continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
         bool is_daemon = false;
         for (int i = 0; i < n; i++)
             if (procs[i].pid == pid) {

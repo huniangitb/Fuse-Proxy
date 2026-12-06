@@ -72,7 +72,8 @@ def build(work, source):
     command = cc + ["-std=c23", "-DTARGET_GNU=1", "-D_GNU_SOURCE", "-O1",
                     "-Wall", "-Wextra", "-Werror", "-I" + str(ROOT / "include")]
     command += SANITIZE
-    command += [str(source), str(ROOT / "tests/fixtures/fast_pid_threads_driver.c"),
+    command += [str(source), str(ROOT / "src/core/nsp_util.c"),
+                str(ROOT / "tests/fixtures/fast_pid_threads_driver.c"),
                 "-pthread", "-o", str(binary)]
     compiled = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=300)
     (work / "compile.log").write_text(compiled.stdout + compiled.stderr)

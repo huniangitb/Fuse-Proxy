@@ -157,4 +157,15 @@ bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out);
 uint64_t nsp_mono_ms(void);
 int64_t nsp_mono_us(void);
 
+/* /proc 下的纯数字目录名 → pid：整段必须是十进制数字且落在 [1, INT_MAX]。
+   /proc 里只有 pid 目录是纯数字，self/thread-self 之类的名字直接判否。
+   收敛前 6 处各写一份「看首字符 + atoi」：atoi 对超长名字是 UB，且
+   fast_pid 只看首字符，/proc 里出现 12abc 这类名字时会被当成 pid 12。 */
+bool nsp_proc_pid_name(const char* name, int* out);
+
+/* 从 /proc/<pid>/status 的一行取 "<key>:" 后的十进制整数。key 含冒号
+   （"Tgid:"/"PPid:"/"Uid:"），只匹配行首，冒号后允许空格与制表符，
+   其后的其它列忽略。收敛前 3 处各写一份 strncmp + atoi。 */
+bool nsp_proc_status_int(const char* line, const char* key, int* out);
+
 #endif

@@ -1257,8 +1257,8 @@ static void find_zygotes() {
     struct dirent* de;
     while ((de = readdir(dir)) != nullptr && g_zygote_count < 4) {
         if (de->d_type != DT_DIR) continue;
-        if (!isdigit(de->d_name[0])) continue;
-        int pid = atoi(de->d_name);
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
         char cmdline[64] = {0};
         if (proc_get_cmdline(pid, cmdline, sizeof(cmdline))) {
             if (strcmp(cmdline, "zygote") == 0 || strcmp(cmdline, "zygote64") == 0 ||
@@ -1329,8 +1329,8 @@ int scan_zygote_children() {
             if (d->d_reclen == 0) break;
             bpos += d->d_reclen;
             if (d->d_type != DT_DIR) continue;
-            if (!isdigit((unsigned char)d->d_name[0])) continue;
-            int pid = atoi(d->d_name);
+            int pid;
+            if (!nsp_proc_pid_name(d->d_name, &pid)) continue;
             if (pid < 1000) continue;
             if (!proc_get_cmdline(pid, cmdline, sizeof(cmdline))) continue;
             if (!is_process_safe_to_inject(cmdline)) continue;
@@ -1346,11 +1346,11 @@ int scan_zygote_children() {
             while (*line) {
                 char* nl = strchr(line, '\n');
                 if (nl) *nl = '\0';
-                if (line[0] == 'P' && line[1] == 'P' && line[2] == 'i' && line[3] == 'd' &&
-                    line[4] == ':')
-                    ppid = atoi(line + 5);
-                else if (line[0] == 'U' && line[1] == 'i' && line[2] == 'd' && line[3] == ':')
-                    uid = atoi(line + 4);
+                int v;
+                if (nsp_proc_status_int(line, "PPid:", &v))
+                    ppid = v;
+                else if (nsp_proc_status_int(line, "Uid:", &v))
+                    uid = v;
                 if (!nl) break;
                 line = nl + 1;
             }

@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -482,5 +483,29 @@ int64_t nsp_mono_us(void) {
     struct timespec ts;
     if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
     return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
+}
+
+bool nsp_proc_pid_name(const char* name, int* out) {
+    int pid;
+    if (!nsp_str_parse_uint_range(name, 1, INT_MAX, &pid)) return false;
+    if (out) *out = pid;
+    return true;
+}
+
+bool nsp_proc_status_int(const char* line, const char* key, int* out) {
+    if (!line || !key || !out) return false;
+    const size_t klen = strlen(key);
+    if (klen == 0 || strncmp(line, key, klen) != 0) return false;
+    const char* p = line + klen;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return false;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val > (INT_MAX - (*p - '0')) / 10) return false; /* 溢出即判否，不折回负数 */
+        val = val * 10 + (*p - '0');
+        p++;
+    }
+    *out = val;
+    return true;
 }
 

@@ -14,6 +14,7 @@
 #include "nsp_constants.h"
 #include "uid_map.h"
 #include "fast_pid.h"
+#include "nsp_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -849,8 +850,9 @@ static bool resolve_from_pid(uid_t uid, pid_t tid, char* out, size_t size) {
     if (fp) {
         char line[256];
         while (fgets(line, sizeof line, fp)) {
-            if (strncmp(line, "Tgid:", 5) == 0) {
-                main_pid = (pid_t)atoi(line + 5);
+            int tgid;
+            if (nsp_proc_status_int(line, "Tgid:", &tgid)) {
+                main_pid = (pid_t)tgid;
                 break;
             }
         }
@@ -898,8 +900,9 @@ static void resolve_uncached(uid_t uid, pid_t tid, char* out, size_t size, bool*
         if (fp) {
             char line[256];
             while (fgets(line, sizeof line, fp)) {
-                if (strncmp(line, "Tgid:", 5) == 0) {
-                    main_pid = (pid_t)atoi(line + 5);
+                int tgid;
+                if (nsp_proc_status_int(line, "Tgid:", &tgid)) {
+                    main_pid = (pid_t)tgid;
                     break;
                 }
             }

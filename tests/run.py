@@ -62,6 +62,15 @@ SUITE_MAP = [
     (("test_functional.py", "test_crash_log.py", "test_docs_sync.py"), (), (),
      "通用回归基线"),
 
+    # ── /proc 名字与 status 字段解析（nsp_proc_pid_name / nsp_proc_status_int）──
+    # 收敛前这两件事各有 6 份和 3 份手写副本：fast_pid 只看首字符就把 /proc 里的
+    # 12abc 当 pid 12，status 行 strncmp + atoi 把溢出串/无数字行当解析成功。
+    # 单元套件直编 nsp_util.c 守口径，并加一段「旧口径必须变红」的判别性对照。
+    (("test_util_proc.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h"),
+     ("nsp_proc_pid_name", "nsp_proc_status_int"),
+     "/proc 名字与 status 字段解析(nsp_util) / 口径 + 旧口径判别性对照"),
+
     # ── AGENTS.md 映射表 ──
     # ── 访问控制判定表（fw_acl.c）：AOSP 语义的唯一执行点 ──
     # 直编 fw_acl.c + 纯逻辑驱动（桩掉 uid→包名/特权/隔离开关三个事实源），
@@ -691,6 +700,7 @@ LAYERS = {
         "静态/契约（无挂载无网络，可并行）",
         (
             "test_docs_sync.py",
+            "test_util_proc.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -945,6 +955,7 @@ def layer_suites(layers):
 # 新套件默认按挂载类对待，要进白名单须先核对判据。
 PARALLEL_SAFE = frozenset({
     "test_docs_sync.py",          # 纯静态读文件（文档/台账一致性），无子进程/无挂载
+    "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

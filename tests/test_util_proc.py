@@ -1,0 +1,145 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""nsp_util 的 /proc 名字与 status 字段解析（nsp_proc_pid_name / nsp_proc_status_int）
+
+背景：这两件事在收敛前各有 6 份和 3 份手写副本，且口径已经漂移：
+  * 「/proc 下的纯数字目录名」有的只判首字符就 atoi（fast_pid 走 getdents64 那条
+    路径连首字符判完就直接用），于是 /proc 里的 `12abc` 会被当成 pid 12，超长
+    数字串是 UB；
+  * status 行解析是 strncmp + atoi，`Tgid:\t99999999999` 这种溢出串直接交给
+    atoi（UB），`Uid:\n` 这种无数字行拿到 0 也算解析成功。
+
+现在两者都只有一处实现（src/core/nsp_util.c），本套件守护它的口径：整段十进制、
+1..INT_MAX、冒号后可跟空格/制表符、溢出即判否。
+
+分层：L0（cc 直编 src/core/nsp_util.c + 驱动，无挂载无 daemon）。
+  A 段 新实现行为断言（13 项，含 /proc/self/status 的 Tgid 实测）；
+  B 段 判别性对照：同一驱动加 -DUTIL_PROC_LEGACY 走旧口径，必须在 C3/C6/C8 变红；
+  C 段 静态收敛契约：库里不许再出现手写的 Tgid/PPid/Uid 行解析或首字符判 pid。
+
+判别性：把 src/core/nsp_util.c 换回收敛前版本（UTIL_SRC=<旧副本>）会因缺函数而
+编译失败；B 段则证明「旧口径」确实过不了 A 段的口径断言。
+
+退出码：0 通过、1 失败。
+"""
+import os
+import re
+import shlex
+import subprocess
+import sys
+import tempfile
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+DRIVER = ROOT / "tests" / "fixtures" / "util_proc_driver.c"
+UTIL_SRC = Path(os.environ.get("UTIL_SRC") or (ROOT / "src" / "core" / "nsp_util.c"))
+UTIL_H = ROOT / "include" / "nsp_util.h"
+SRC_DIR = ROOT / "src"
+
+CC = shlex.split(os.environ.get("CC", "cc"))
+CFLAGS = ["-std=c23", "-O1", "-g", "-D_GNU_SOURCE", "-Wall", "-Wextra", "-Werror",
+          "-I", str(ROOT / "include")]
+
+
+def build(out, extra_sources, defines=()):
+    cmd = CC + CFLAGS + list(defines) + [str(DRIVER)] + [str(s) for s in extra_sources]
+    cmd += ["-o", str(out)]
+    return subprocess.run(cmd, capture_output=True, text=True)
+
+
+def parse_cases(text):
+    """把 `case <名> ok=<0|1> ...` 收成 {名: ok}。"""
+    cases = {}
+    for m in re.finditer(r"^case (\S+) ok=([01])\b", text, re.MULTILINE):
+        cases[m.group(1)] = m.group(2) == "1"
+    return cases
+
+
+def section_a(tmp):
+    """新实现：13 项口径断言全绿。"""
+    exe = tmp / "util_proc_new"
+    build_result = build(exe, [UTIL_SRC])
+    if build_result.returncode != 0:
+        print("编译失败（新实现）：\n" + build_result.stdout + build_result.stderr)
+        return 1
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    sys.stdout.write(run.stdout)
+    cases = parse_cases(run.stdout)
+    fails = 0
+    if len(cases) < 13:
+        print(f"❌ A0 只看到 {len(cases)} 个用例（期望 13）")
+        fails += 1
+    for name, ok in cases.items():
+        if not ok:
+            print(f"❌ A1 用例 {name} 断言失败")
+            fails += 1
+    if run.returncode != 0:
+        print(f"❌ A2 驱动退出码 {run.returncode}（期望 0）")
+        fails += 1
+    return fails
+
+
+def section_b(tmp):
+    """判别性：旧口径（首字符 + atoi）必须在 C3/C6/C8 变红。"""
+    exe = tmp / "util_proc_legacy"
+    build_result = build(exe, [], defines=["-DUTIL_PROC_LEGACY"])
+    if build_result.returncode != 0:
+        print("编译失败（旧口径对照）：\n" + build_result.stdout + build_result.stderr)
+        return 1
+    run = subprocess.run([str(exe)], capture_output=True, text=True)
+    sys.stdout.write(run.stdout)
+    cases = parse_cases(run.stdout)
+    fails = 0
+    if run.returncode == 0:
+        print("❌ B0 旧口径竟然全过——A 段断言没有判别力")
+        fails += 1
+    for name in ("C3_pid_trailing_junk", "C6_pid_overflow", "C8_status_overflow"):
+        if cases.get(name) is not False:
+            print(f"❌ B1 旧口径在 {name} 上应当失败（实测 {cases.get(name)}）")
+            fails += 1
+    return fails
+
+
+def section_c():
+    """静态收敛契约：不许再有手写副本。"""
+    fails = 0
+    header = UTIL_H.read_text(encoding="utf-8")
+    for sym in ("nsp_proc_pid_name", "nsp_proc_status_int"):
+        if sym not in header:
+            print(f"❌ C1 include/nsp_util.h 未声明 {sym}")
+            fails += 1
+
+    util_c = UTIL_SRC.read_text(encoding="utf-8")
+    for sym in ("bool nsp_proc_pid_name(", "bool nsp_proc_status_int("):
+        if sym not in util_c:
+            print(f"❌ C2 src/core/nsp_util.c 缺实现 {sym}")
+            fails += 1
+
+    # 手写的 status 行解析（strncmp 比 "Tgid:"/"PPid:"/"Uid:" 后直接 atoi）与首字符判
+    # pid 都不许回到 src/ 下：那是漂移的源头。
+    hand_rolled = re.compile(r'strncmp\(\s*line\s*,\s*"(?:Tgid|PPid|Uid):"')
+    first_char = re.compile(r"first\s*>=\s*'1'\s*&&\s*first\s*<=\s*'9'")
+    for path in sorted(SRC_DIR.rglob("*.c")):
+        text = path.read_text(encoding="utf-8", errors="replace")
+        if hand_rolled.search(text):
+            print(f"❌ C3 {path.relative_to(ROOT)} 又手写了 status 行解析，改用 nsp_proc_status_int")
+            fails += 1
+        if first_char.search(text):
+            print(f"❌ C4 {path.relative_to(ROOT)} 又用首字符判 pid，改用 nsp_proc_pid_name")
+            fails += 1
+    return fails
+
+
+def main():
+    fails = 0
+    with tempfile.TemporaryDirectory(prefix="util_proc_") as tmpdir:
+        tmp = Path(tmpdir)
+        fails += section_a(tmp)
+        fails += section_b(tmp)
+    fails += section_c()
+    print(f"total_failures={fails}")
+    return 1 if fails else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
