@@ -94,6 +94,15 @@ SUITE_MAP = [
      ("nsp_timespec_delta_ms", "nsp_timespec_delta_us"),
      "单调时钟原语(nsp_util) / 差值口径 + 手写副本静态契约"),
 
+    # ── mountinfo 扫描（nsp_mountinfo_scan / nsp_mountinfo_scan_file）──
+    # /proc/<pid>/mountinfo 是 seq_file，读取循环与字段解析必须有唯一实现。收敛前
+    # 4 份各写一遍（行缓冲 512/2048/4096 不一，一份用整行 strstr 判项目视图）。
+    (("test_util_mountinfo.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/ns_utils.c",
+      "src/log/log_ctl.c"),
+     ("nsp_mountinfo_scan", "nsp_mountinfo_scan_file"),
+     "mountinfo 扫描(nsp_util) / 字段解析 + 消费点静态契约"),
+
     # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
     # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
     # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
@@ -738,6 +747,7 @@ LAYERS = {
             "test_util_path.py",
             "test_uid_predicates.py",
             "test_util_time.py",
+            "test_util_mountinfo.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -996,6 +1006,7 @@ PARALLEL_SAFE = frozenset({
     "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
     "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
     "test_util_time.py",          # 同上（时钟原语），cc 直编 + 只读源码契约
+    "test_util_mountinfo.py",     # 同上（mountinfo 扫描），cc 直编 + 只读源码契约
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

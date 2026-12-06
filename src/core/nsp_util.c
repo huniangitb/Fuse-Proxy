@@ -609,6 +609,73 @@ int nsp_proc_ppid(int pid) {
     return ppid;
 }
 
+/* 预筛：nprefixes == 0 时全放行。只做 strstr，不做边界判定——边界由调用方
+   按 mount_point 精确比对（这里挡掉的是绝大多数无关行，省掉字段级解析）。 */
+static bool mi_prefilter(const char* line, const char* const* prefixes, int nprefixes) {
+    if (nprefixes <= 0 || !prefixes) return true;
+    for (int i = 0; i < nprefixes; i++) {
+        if (prefixes[i] && prefixes[i][0] && strstr(line, prefixes[i])) return true;
+    }
+    return false;
+}
+
+int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int nprefixes,
+                            NspMountLineFn cb, void* ctx) {
+    if (!path || !cb) return -1;
+    FILE* fp = fopen(path, "re");
+    if (!fp) return -1;
+    /* seq_file 每次 read 都从头重放挂载表（按字节偏移重放到当前位置），缓冲越小
+       越亏：默认 4KB 时真机 2.6MB 的挂载表要 ~640 次 read，等价 O(n²)。
+       堆缓冲而非 static：后台线程与主循环可能并发扫描。 */
+    char* iobuf = malloc(1u << 18);
+    if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
+    int count = 0;
+    char line[4096];
+    while (fgets(line, sizeof line, fp)) {
+        /* 超长行（填满缓冲且没遇换行）：整行丢弃并吃掉残段，绝不把一行裂成两条
+           畸形条目——碎片化的挂载点会让上层 umount 到错误位置。
+           这里不告警：本文件必须能脱离 common.c（log_internal）单独链接。 */
+        const size_t llen = strlen(line);
+        if (llen == sizeof line - 1 && line[llen - 1] != '\n') {
+            int c;
+            while ((c = fgetc(fp)) != EOF && c != '\n') {
+            }
+            continue;
+        }
+        if (!mi_prefilter(line, prefixes, nprefixes)) continue;
+        char mp[PATH_MAX] = {0};
+        char dev[64] = {0};
+        if (sscanf(line, "%*d %*d %63s %*s %4095s", dev, mp) != 2) continue;
+        char fstype[64] = {0};
+        char src[PATH_MAX] = {0};
+        const char* sep = strstr(line, " - ");
+        if (sep && sscanf(sep + 3, "%63s %4095s", fstype, src) < 1) src[0] = '\0';
+        int depth = 0;
+        for (const char* p = mp; *p; p++)
+            if (*p == '/') depth++;
+        const NspMountLine ln = {.mount_point = mp, .source = src, .fstype = fstype,
+                                 .dev = dev, .depth = depth};
+        count++;
+        if (cb(&ln, ctx) != 0) break;
+    }
+    fclose(fp);
+    free(iobuf);
+    return count;
+}
+
+int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes, NspMountLineFn cb,
+                       void* ctx) {
+    if (pid <= 0) return -1;
+    char path[64];
+    /* 自身进程走 /proc/self：省一次 pid 复用竞态窗口，也是既有实现与测试桩
+       （--wrap=fopen 匹配 "/proc/self/mountinfo"）依赖的字面形态。 */
+    if (pid == (int)getpid())
+        snprintf(path, sizeof path, "/proc/self/mountinfo");
+    else
+        snprintf(path, sizeof path, "/proc/%d/mountinfo", pid);
+    return nsp_mountinfo_scan_file(path, prefixes, nprefixes, cb, ctx);
+}
+
 bool nsp_proc_comm_is(int pid, const char* name) {
     if (pid <= 0 || !name) return false;
     char path[64];

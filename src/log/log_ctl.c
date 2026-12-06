@@ -169,18 +169,22 @@ static int resolve_fuse_pid(void) {
    守护进程死后挂载记录与 fstype 都不变，只看这里会把死视图报成正常）。
    行缓冲取 4096：mountinfo 的 overlay 行长可以到数百字节，512 会截断后半段的
    source 字段，于是 nsp_global 落在被截掉的部分 → 明明挂着却报未挂。 */
+static int global_view_cb(const NspMountLine* ln, void* vctx) {
+    /* 收敛前是「整行同时含 fuse 与 nsp_global」的子串判定，路径里带这两个词就能
+       骗过它；现在只在 fstype/source 字段上判。这里只做状态上报，不参与「已替换」
+       对账——视图健康看 fuse.alive。 */
+    const bool fuse = strstr(ln->fstype, "fuse") || strstr(ln->source, "fuse");
+    const bool ours = strstr(ln->fstype, "nsp_global") || strstr(ln->source, "nsp_global");
+    if (!fuse || !ours) return 0;
+    *(bool*)vctx = true;
+    return 1; /* 命中即停 */
+}
+
 static bool global_view_mounted(void) {
-    FILE* fp = fopen("/proc/self/mountinfo", "r");
-    if (!fp) return false;
     bool mounted = false;
-    char line[4096];
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "fuse") && strstr(line, "nsp_global")) {
-            mounted = true;
-            break;
-        }
-    }
-    fclose(fp);
+    /* 读取与字段解析走 nsp_util 的唯一实现（旧实现自带一份 fgets 循环，
+       行缓冲 512 → 4096 的修补也就一起消失了） */
+    if (nsp_mountinfo_scan((int)getpid(), nullptr, 0, global_view_cb, &mounted) < 0) return false;
     return mounted;
 }
 

@@ -205,6 +205,33 @@ void nsp_timespec_add_ms(struct timespec* ts, int64_t ms);
    否则等待永远立刻超时。时钟读取失败返回 false 且不写 *out。 */
 bool nsp_deadline_after_ms(int clockid, int64_t ms, struct timespec* out);
 
+/* mountinfo 的一行（字段口径见 linux 文档 filesystems/proc.rst）：
+   mount_point 是第 5 字段，dev 是第 3 字段，fstype/source 取自 `" - "` 之后。
+   指针只在回调期间有效。depth 是 mount_point 里 '/' 的个数，调用方可据此跳过
+   深子树。 */
+typedef struct {
+    const char* mount_point;
+    const char* source;
+    const char* fstype;
+    const char* dev;
+    int depth;
+} NspMountLine;
+
+/* 返回非 0 表示「不用再看后面的行」。 */
+typedef int (*NspMountLineFn)(const NspMountLine* ln, void* ctx);
+
+/* 扫描 mountinfo。prefixes 是**必要非充分**预筛：命中任一前缀的行才做字段级
+   解析（回调拿到的行与全量扫描完全一致，调用方仍须按 mount_point 精确判定）。
+   返回解析出的行数，打不开文件返回 -1。
+   收敛动机：`/proc/<pid>/mountinfo` 是 seq_file，每次 read 都从挂载表头部重放，
+   所以读缓冲与逐行开销直接决定耗时；收敛前 4 处各写一份读取循环（行缓冲
+   512/2048/4096 不一、有的用 sscanf 有的用 strstr 子串判定），长 overlay 行会
+   在 512 字节处被截断，判据随实现漂移。 */
+int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int nprefixes,
+                            NspMountLineFn cb, void* ctx);
+int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes,
+                       NspMountLineFn cb, void* ctx);
+
 /* /proc 下的纯数字目录名 → pid：整段必须是十进制数字且落在 [1, INT_MAX]。
    /proc 里只有 pid 目录是纯数字，self/thread-self 之类的名字直接判否。
    收敛前 6 处各写一份「看首字符 + atoi」：atoi 对超长名字是 UB，且

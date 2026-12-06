@@ -1273,30 +1273,34 @@ int ns_probe_target_view(int pid, const char* path, const char* src, bool* is_mo
     return 0;
 }
 
-int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mountinfo", pid);
-    FILE* fp = fopen(path, "re");
-    if (!fp) return -1;
-    /* 同 ns_mountinfo.c 的 mi_scan：seq_file 每次 read 都从头重放挂载表，缓冲越小
-       越亏（默认 4KB → 上千次 read）。这里同样拉到 256KB，且用堆缓冲避免线程串内容。 */
-    char* iobuf = malloc(1u << 18);
-    if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
-    int found = 0;
-    char line[2048], mount_point[1024];
-    while (fgets(line, sizeof(line), fp)) {
-        if (!fast_strstr(line, target_mount)) continue;
-        if (match_fs_name && !fast_strstr(line, match_fs_name)) continue;
-        if (fast_strstr(line, " - ") && sscanf(line, "%*s %*s %*s %*s %1023s", mount_point) == 1) {
-            if (strcmp(mount_point, target_mount) == 0) {
-                found = 1;
-                break;
-            }
-        }
+struct IsMountedCtx {
+    const char* target;
+    const char* match_fs_name;
+    bool found;
+};
+
+static int is_mounted_cb(const NspMountLine* ln, void* vctx) {
+    struct IsMountedCtx* c = (struct IsMountedCtx*)vctx;
+    /* 预筛只是「必要非充分」（子路径也含该前缀），精确判定在挂载点字段上 */
+    if (strcmp(ln->mount_point, c->target) != 0) return 0;
+    if (c->match_fs_name) {
+        /* 项目视图的识别字串可能落在 fstype（fuse.fuse_daemon）也可能落在
+           source（fuse_daemon / nsp_global），与收敛前的整行子串判定等价 */
+        if (!strstr(ln->fstype, c->match_fs_name) && !strstr(ln->source, c->match_fs_name))
+            return 0;
     }
-    fclose(fp);
-    free(iobuf);
-    return found;
+    c->found = true;
+    return 1; /* 命中即停 */
+}
+
+int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) {
+    if (!target_mount || !target_mount[0]) return -1;
+    struct IsMountedCtx c = {.target = target_mount, .match_fs_name = match_fs_name};
+    const char* prefixes[1] = {target_mount};
+    /* 读取循环与字段解析走 nsp_util 的唯一实现：收敛前这里有自己的一份
+       fgets(line[2048]) + sscanf，行缓冲与 ns_mountinfo.c 的 4096 不一致。 */
+    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c) < 0) return -1;
+    return c.found ? 1 : 0;
 }
 /* 核心优化：异步合并挂载完成后，用于回收父进程内存的全局回调 */
 void handle_async_mount_event(void* ptr) {
