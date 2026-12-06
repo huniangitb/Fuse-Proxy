@@ -27,8 +27,9 @@ daemon——backing 直通之后的下层 I/O 由内核按**调用方凭证**做
 仅 `MONITOR ON`（无改路径规则）时子树仍被挂 backing，监控静默失效。
 
 本用例临时编译实际源码（fw_rules.c 等，不经 Meson）并断言 12 组全局门配置 +
-22 组按路径门配置，另加 3 条源码静态契约（全局实例不得挂 backing、backing open
-失败日志必须经限频闸——它是每 dentry 查找都会重来的稳定事实，裸 LOG_DBG 会刷满日志）。
+22 组按路径门配置，另加 4 条源码静态契约（全局实例不得挂 backing、backing open
+失败日志必须经限频闸——它是每 dentry 查找都会重来的稳定事实，裸 LOG_DBG 会刷满日志、
+truncate/fallocate 自开 fd 必须带 O_CLOEXEC|O_NONBLOCK）。
 前置：本机 cc、json-c；缺失则以 SKIP_RC 退出（环境不具备 = gap，不计通过）。
 """
 import os
@@ -227,6 +228,27 @@ def static_contract():
     else:
         fail("静态契约：backing open 失败日志经限频闸",
              f"gated={gated} plain_dbg={plain}")
+
+    # daemon 自开 fd 的打开标志：vfs_truncate / vfs_fallocate 在 fi->fh 不可用时按名
+    # open 一次 backing 文件，只用 O_WRONLY 有两处硬伤——①daemon 随时可能 fork+exec
+    # 出 ns 操作/pm/logcat 子进程，继承下去就是长期持有的写句柄（unlink 后空间不回收）；
+    # ②backing 里若存在 FIFO（root/MediaProvider 能建），只写打开会永久阻塞 worker 线程。
+    flag_detail = []
+    for fn_name in ("static int vfs_truncate(", "static int vfs_fallocate("):
+        idx = text.find(fn_name)
+        fn_blk = _brace_block(text, idx) if idx >= 0 else None
+        if fn_blk is None:
+            flag_detail.append(f"{fn_name} 未找到")
+            continue
+        m = re.search(r"open\(p,\s*([^)]*)\)", fn_blk)
+        got = m.group(1) if m else "(无 open(p, ...))"
+        if "O_CLOEXEC" not in got or "O_NONBLOCK" not in got:
+            flag_detail.append(f"{fn_name} open(p, {got})")
+    if not flag_detail:
+        ok("静态契约：truncate/fallocate 自开 fd 带 O_CLOEXEC|O_NONBLOCK")
+    else:
+        fail("静态契约：truncate/fallocate 自开 fd 带 O_CLOEXEC|O_NONBLOCK",
+             "; ".join(flag_detail))
 
 
 def pkg_config(flag):

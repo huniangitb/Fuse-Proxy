@@ -2710,7 +2710,9 @@ static int vfs_fallocate(const char* path, int mode, off_t offset, off_t length,
     if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
         fd = (int)fi->fh;
     } else {
-        fd = open(p, O_WRONLY);
+        /* 与 vfs_truncate 同一口径：O_CLOEXEC 防被 fork+exec 的子进程继承成长期写句柄，
+           O_NONBLOCK 防 backing 里的 FIFO 把 worker 线程阻塞在只写打开上。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
         own_fd = true;
     }
     if (fd == -1) {
@@ -2886,7 +2888,11 @@ static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi)
     if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
         fd = (int)fi->fh;
     } else {
-        fd = open(p, O_WRONLY);
+        /* O_CLOEXEC：这个 fd 只在 ftruncate 期间短暂存在，daemon 随时可能 fork+exec
+           出 ns 操作/pm/logcat 子进程，继承下去会变成长期持有的写句柄（unlink 后
+           空间不回收）。O_NONBLOCK：backing 里若有 FIFO（root/MediaProvider 能建），
+           只写打开会一直阻塞 worker 线程；普通文件上 O_NONBLOCK 无副作用。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
         own_fd = true;
     }
     if (fd == -1) {
