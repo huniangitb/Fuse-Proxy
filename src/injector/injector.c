@@ -2028,6 +2028,7 @@ static bool grepl_backup_mount_ok(const NsMountEntry* e) {
 static bool grepl_observe_ns(int ns_pid, GreplView* v) {
     memset(v, 0, sizeof *v);
     v->fuse_ready = g_fuse_ready != 0;
+    v->fuse_alive = g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, 0) == 0;
     v->replaced_once = g_grepl_replaced_once;
     v->backup = GREPL_BACKUP_ABSENT;
     NsMountEntry* all = nullptr;
@@ -2178,7 +2179,7 @@ static void maybe_reconcile_global_replace(void) {
            理由变化才报一次，持续状态不按秒刷同一个句子。 */
         if (dec.why != GREPL_WHY_STARTUP && (int)dec.why != g_grepl_why_logged) {
             g_grepl_why_logged = (int)dec.why;
-            LOG_WRN("全局替换对账: 族根看不到且无法自行重建（%s），保持系统视图原样等待",
+            LOG_WRN("全局替换对账: 本轮不动挂载，等条件自行恢复（%s）",
                     grepl_reason_name(dec.why));
         } else if (dec.why == GREPL_WHY_STARTUP) {
             g_grepl_why_logged = -1;

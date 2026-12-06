@@ -8,10 +8,10 @@
 emulated 族根」，到首次真正替换相隔 37–44 秒，另有 454s/787s/885s/2194s/16549s 的
 长尾）。本套件守的是这套判定：
 
-  1. 源不在且**有过痕迹**（系统视图还在 / 替换成功过）→ 必须判「重建 FUSE 视图」，
-     不能和「无族根」一起退避——源是本进程自己挂的，等下去不会把源等回来；
-     反过来，开机早期源还没挂上、也没有任何痕迹时不得重建，否则会把还在启动
-     的守护进程反复杀掉；
+  1. 源不在时要分清三种情形：守护进程也没了 → 重建 FUSE；族根还挂在表里 →
+     不动它（源的挂载记录消失不等于族根上的超块没人响应，杀掉守护进程会把一份
+     还能用的视图打死）；族根与源都没了且有痕迹 → 重建 FUSE；
+     开机早期源还没挂上、也没有任何痕迹时一律不重建；
   2. 族根为零且**有曾经存在的痕迹**（系统视图还在 / 本进程替换成功过）→
      视图丢了：备份可用就按备份重建族根，否则至少把理由报成「丢了」而不是「还没建」；
   3. 族根为零且**没有任何痕迹** → 开机早期的正常等待（vold 启动延迟不得被误判成故障）；
@@ -24,7 +24,7 @@ emulated 族根」，到首次真正替换相隔 37–44 秒，另有 454s/787s/
 返回值区分（源不可用必须与无族根分开）。
 
 判别性：A 段用同一份驱动跑 tests/fixtures/grepl_gate_legacy.c（旧判定的语义副本），
-G2b/G3b/G5/G6/G9 必须与旧实现不同——旧实现这五行全是「WAIT + 启动早期」，B 段锁的
+G2b/G2c/G3b/G5/G6/G9 必须与旧实现不同——旧实现这几行全是「WAIT + 启动早期」，B 段锁的
 「源不在单独一档」在旧实现里也不存在。
 
 退出码：0 通过、1 失败。
@@ -48,39 +48,42 @@ NSREPL = ROOT / "src" / "injector" / "ns_global_replace.c"
 ACT_WAIT, ACT_REPLACE, ACT_RESTORE, ACT_REBUILD_FUSE = 0, 1, 2, 3
 WHY_READY, WHY_STARTUP, WHY_VIEW_LOST, WHY_NO_BACKUP, WHY_SRC_GONE = 0, 1, 2, 3, 4
 
-# (case, spec: ready,src,roots,storage,backup,replaced, 期望动作, 期望理由, 说明)
+# (case, spec: ready,alive,src,roots,storage,backup,replaced, 期望动作, 期望理由, 说明)
 CASES = [
-    ("G1_steady_replace", "1,1,3,0,0,0", ACT_REPLACE, WHY_READY,
+    ("G1_steady_replace", "1,1,1,3,0,0,0", ACT_REPLACE, WHY_READY,
      "源在 + 族根在：照常替换"),
-    ("G2_src_late_no_trace", "1,0,3,0,0,0", ACT_WAIT, WHY_STARTUP,
-     "族根已由 vold 建好、源还没挂上、本进程从没替换过：开机早期，等"),
-    ("G2b_src_gone_after_replace", "1,0,3,0,0,1", ACT_REBUILD_FUSE, WHY_SRC_GONE,
-     "替换过之后源不见了（全局视图不可用）：重建 FUSE，不是退避等待"),
-    ("G3_src_late_empty", "1,0,0,0,0,0", ACT_WAIT, WHY_STARTUP,
+    ("G2_src_gone_roots_trace_absent", "1,1,0,3,0,0,0", ACT_WAIT, WHY_SRC_GONE,
+     "族根在而源不在：不动它（就绪门控已覆盖开机早期，这里只保证不打死活视图）"),
+    ("G2b_src_gone_roots_alive", "1,1,0,3,0,0,1", ACT_WAIT, WHY_SRC_GONE,
+     "源的挂载记录不见了但族根还挂在表里且守护进程还在：不动它，等源回来"),
+    ("G2c_daemon_dead_src_gone", "1,0,0,3,0,0,1", ACT_REBUILD_FUSE, WHY_SRC_GONE,
+     "源不见了而且守护进程也没了：没有任何活着的后端，重建 FUSE"),
+    ("G3_src_late_empty", "1,1,0,0,0,0,0", ACT_WAIT, WHY_STARTUP,
      "源与族根都没建、无任何痕迹：开机早期，等"),
-    ("G3b_src_gone_view_present", "1,0,0,1,0,0", ACT_REBUILD_FUSE, WHY_SRC_GONE,
-     "系统视图还在而源不见了（且未替换过）：视图不可用，重建 FUSE"),
-    ("G4_startup_wait", "1,1,0,0,0,0", ACT_WAIT, WHY_STARTUP,
+    ("G3b_src_gone_view_present", "1,1,0,0,1,0,0", ACT_REBUILD_FUSE, WHY_SRC_GONE,
+     "系统视图还在、源与族根都没了（守护进程还在）：既有视图整条不见了，重建 FUSE"),
+    ("G4_startup_wait", "1,1,1,0,0,0,0", ACT_WAIT, WHY_STARTUP,
      "族根还没建且无任何痕迹：开机早期的正常等待"),
-    ("G5_view_lost_restore", "1,1,0,1,1,0", ACT_RESTORE, WHY_VIEW_LOST,
+    ("G5_view_lost_restore", "1,1,1,0,1,1,0", ACT_RESTORE, WHY_VIEW_LOST,
      "系统视图还在而族根没了 + 备份可用：按备份重建族根"),
-    ("G6_lost_no_backup", "1,1,0,1,0,0", ACT_WAIT, WHY_NO_BACKUP,
+    ("G6_lost_no_backup", "1,1,1,0,1,0,0", ACT_WAIT, WHY_NO_BACKUP,
      "视图丢了但没有备份：理由必须是「丢了」而不是「还没建」"),
-    ("G7_backup_unknown", "1,1,0,1,2,0", ACT_WAIT, WHY_NO_BACKUP,
+    ("G7_backup_unknown", "1,1,1,0,1,2,0", ACT_WAIT, WHY_NO_BACKUP,
      "备份状态未知（挂载表读不到）不得当作可重建"),
-    ("G8_not_ready", "0,1,3,0,0,0", ACT_WAIT, WHY_STARTUP,
+    ("G8_not_ready", "0,1,1,3,0,0,0", ACT_WAIT, WHY_STARTUP,
      "未就绪：不动挂载（理由不参与处置，只断言动作）"),
-    ("G9_replaced_once_no_backup", "1,1,0,0,0,1", ACT_WAIT, WHY_NO_BACKUP,
+    ("G9_replaced_once_no_backup", "1,1,1,0,0,0,1", ACT_WAIT, WHY_NO_BACKUP,
      "本进程替换成功过而后族根没了 + 无备份：属于「丢了」，不是「还没建」"),
-    ("G10_backup_valid_but_no_trace", "1,1,0,0,1,0", ACT_WAIT, WHY_STARTUP,
+    ("G10_backup_valid_but_no_trace", "1,1,1,0,0,1,0", ACT_WAIT, WHY_STARTUP,
      "只有备份点、没有任何曾经存在的痕迹：仍按启动早期等待（启动延迟不误判）"),
 ]
 
-# 这五行在旧判定下必然不同：旧实现没有「重建视图」与「按备份重建」两条出路，
-# 也不区分「丢了」与「还没建」
-DISCRIMINATING = {"G2b_src_gone_after_replace", "G3b_src_gone_view_present",
-                  "G5_view_lost_restore", "G6_lost_no_backup",
-                  "G9_replaced_once_no_backup"}
+# 这几行在旧判定下必然不同：旧实现没有「重建视图」与「按备份重建」两条出路，
+# 也不区分「丢了」「还没建」「源不见了」
+DISCRIMINATING = {"G2_src_gone_roots_trace_absent", "G2b_src_gone_roots_alive",
+                  "G2c_daemon_dead_src_gone",
+                  "G3b_src_gone_view_present", "G5_view_lost_restore",
+                  "G6_lost_no_backup", "G9_replaced_once_no_backup"}
 
 
 def read(path):
@@ -199,6 +202,8 @@ def section_b():
     failures += check("B13_unknown_table_never_rebuilds",
                       unknown >= 0 and decide >= 0 and unknown < decide,
                       f"unknown_guard={unknown} decide={decide}")
+    failures += check("B14_daemon_liveness_observed",
+                      "v->fuse_alive" in inj and "kill(g_global_fuse.fuse_pid, 0)" in inj)
     return failures
 
 

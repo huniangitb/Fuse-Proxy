@@ -12,8 +12,13 @@ GreplDecision grepl_decide(const GreplView* view) {
        族根为零」的两种情形。 */
     const bool had_view = view->storage_view || view->replaced_once;
     if (!view->src_mounted) {
-        if (had_view) return (GreplDecision){GREPL_ACT_REBUILD_FUSE, GREPL_WHY_SRC_GONE};
-        return (GreplDecision){GREPL_ACT_WAIT, GREPL_WHY_STARTUP};
+        /* 守护进程没了：源不会自己回来，视图上没有任何活着的后端 */
+        if (!view->fuse_alive) return (GreplDecision){GREPL_ACT_REBUILD_FUSE, GREPL_WHY_SRC_GONE};
+        /* 族根还挂在表里：它们绑的可能是仍然活着的超块，杀掉守护进程等于
+           把一份还能用的视图打死。等源回来按 dev 重新替换即可。 */
+        if (view->root_count > 0) return (GreplDecision){GREPL_ACT_WAIT, GREPL_WHY_SRC_GONE};
+        if (!had_view) return (GreplDecision){GREPL_ACT_WAIT, GREPL_WHY_STARTUP};
+        return (GreplDecision){GREPL_ACT_REBUILD_FUSE, GREPL_WHY_SRC_GONE};
     }
     if (view->root_count > 0) return (GreplDecision){GREPL_ACT_REPLACE, GREPL_WHY_READY};
     /* 到这里：源在，族根一个都没有。分「还没建」与「丢了」 */
