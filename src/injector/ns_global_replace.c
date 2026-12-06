@@ -402,14 +402,16 @@ static int do_global_replace(void* raw) {
     /* 源必须是本命名空间内真实的挂载点。旧实现只打一行 DEBUG 就继续：源是普通目录
        （FUSE 未起/传播未到位/daemon 崩溃后残留）时，下面的 bind 会把空目录装进
        族根——所有应用的 /storage/emulated/0 立刻变空，且状态检测因 src_dev 为空
-       无法判 REPLACED，周期对账每 5s 重复替换（每次都先卸后 bind）。按「未就绪」
-       返回 1（与"无族根"同口径），让对账退避，族根一点不动。 */
+       无法判 REPLACED，周期对账每 5s 重复替换（每次都先卸后 bind）。
+       这里返回独立的 NS_GREPL_RC_SRC_GONE（不放进「无族根」那一档）：源不在是
+       「全局视图不可用」，处置是重建视图；无族根是「vold 还没建」，处置是等。
+       两种处置完全不同，调用方必须分得开。 */
     if (src_dev[0] == '\0') {
-        LOG_WRN("全局替换: 源 %s 在本命名空间不是挂载（FUSE 未就绪），放弃本次替换", fuse_src);
+        LOG_WRN("全局替换: 源 %s 在本命名空间不是挂载（全局视图不可用），放弃本次替换", fuse_src);
         free(all);
         free(roots);
         free(sub);
-        return 1;
+        return NS_GREPL_RC_SRC_GONE;
     }
 
     /* 1. 枚举全部族根（触顶即拒绝：固定缓冲静默截断会导致部分族根不备份/
@@ -437,9 +439,11 @@ static int do_global_replace(void* raw) {
     if (root_count == 0) {
         /* 「没有族根」不是成功：vold 在用户启动时才建立 /mnt/<族>/<uid>/emulated，
            injector 可能先于它就绪。旧实现返回 0（成功），调用方此后永不重试——
-           真机上表现为「开机后 v2/v3 不生效」且无任何失败迹象。改返回 1 表示
-           「尚未就绪、需要重试」，由 injector 的周期对账接管。 */
-        LOG_WRN("全局替换: 未找到任何 emulated 族根（vold 尚未建立），稍后重试");
+           真机上表现为「开机后 v2/v3 不生效」且无任何失败迹象。返回 1 = 这次没有
+           可替换的族根，由 injector 的周期对账接管。
+           这里只说观测到的事实，不替调用方断言成因：族根缺席既可能是还没建，也可能
+           是被卸掉了，区分靠对账手里的其它观测（见 include/grepl_gate.h）。 */
+        LOG_WRN("全局替换: 本命名空间没有 emulated 族根，本次不动挂载");
         free(all);
         free(roots);
         free(sub);
@@ -623,8 +627,13 @@ int ns_global_replace_system(int mnt_ns_pid, const char* fuse_src, const char* b
     struct GlobalReplaceArgs args = {fuse_src, backup_root, g_global_backup_done};
     int child_err = 0;
     int ret = run_in_mnt_ns_timeout(mnt_ns_pid, do_global_replace, &args, &child_err, 15000);
+    if (ret == NS_GREPL_RC_SRC_GONE) {
+        /* 源不可用：一个挂载都没动，不打成错误（对账据此走重建视图而不是退避等待） */
+        LOG_DBG("全局替换: 源不在目标命名空间，本次不动挂载");
+        return ret;
+    }
     if (ret == 1) {
-        /* 尚未就绪（无族根）：不置 backup_done、不打成错误，交给调用方按退避重试 */
+        /* 无族根：不置 backup_done、不打成错误，交给调用方按退避重试 */
         LOG_DBG("全局替换: 族根尚未建立，等待重试");
         return 1;
     }

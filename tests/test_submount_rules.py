@@ -36,6 +36,7 @@ def main():
             "-I", str(ROOT / "src/injector"),
             f'-DMOUNT_MANAGER_SRC="{SOURCE}"', f"-DSUBMOUNT_LEGACY_HELPER={int(legacy)}",
             str(DRIVER), str(ROOT / "src/core/common.c"), str(ROOT / "src/core/nsp_util.c"),
+            str(ROOT / "src/injector/data_gate.c"),
             "-o", str(exe),
         ]
         try:

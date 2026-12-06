@@ -6,6 +6,7 @@
 #include "config_parser.h"
 #include "inject_target.h"
 #include "injector.h"
+#include "data_gate.h"
 #include "common.h"
 #include "sys_pkg.h"
 #include "fast_pid.h"
@@ -334,6 +335,14 @@ int perform_app_mount(const char* pkg, int pid, uid_t uid, const char* mnt_src,
         invalidate_mount_cache(pid);
         return -1;
     }
+    /* 存储还没解到可读：此刻替上去的视图背后是打不开的树，应用看到的是「存储里
+       什么都没有」。交给后台重试队列——门关着时它不取条目，尝试次数不消耗。 */
+    NspDataWhy data_why;
+    if (!nsp_data_gate_ready((int)(uid / NSP_PER_USER_UID_STRIDE), &data_why)) {
+        LOG_DBG("存储未就绪（%s），推迟挂载: %s(PID:%d)", nsp_data_why_name(data_why), pkg, pid);
+        schedule_retry_mount(pkg, pid);
+        return -1;
+    }
     /*
      * 专属映射策略：
      * 1. 如果是 com.android.providers.media.module，则强制映射到专用媒体 FUSE 挂载源，不允许使用全局 FUSE。
@@ -464,6 +473,13 @@ int perform_app_mount_sync(const char* pkg, int pid, uid_t uid, const char* mnt_
         LOG_DBG("目标进程已退出，跳过同步挂载: %s(PID:%d)", pkg, pid);
         invalidate_mount_cache(pid);
         return -1;
+    }
+    /* 同异步版：存储未就绪时不挂，按「未就绪」语义交回调用方（IPC 侧会把它当
+       fail-open 交给后台重试队列，而不是当成失败报错）。 */
+    NspDataWhy data_why;
+    if (!nsp_data_gate_ready((int)(uid / NSP_PER_USER_UID_STRIDE), &data_why)) {
+        LOG_DBG("存储未就绪（%s），推迟同步挂载: %s(PID:%d)", nsp_data_why_name(data_why), pkg, pid);
+        return NSP_MOUNT_DEFERRED;
     }
 
     if (is_exact_media_module(pkg)) {
