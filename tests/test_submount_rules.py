@@ -32,6 +32,8 @@ def main():
         command = cc + shlex.split(os.environ.get("CFLAGS", "")) + [
             "-std=c23", "-O1", "-Wall", "-Wextra", "-D_GNU_SOURCE",
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-pthread",
+            # 回退扫描走公共扫描器（自己 fopen mountinfo）：读取缝用 --wrap=fopen
+            "-Wl,--wrap=fopen",
             "-I", str(ROOT / "include"), "-I", str(ROOT / "src/core"),
             "-I", str(ROOT / "src/injector"),
             f'-DMOUNT_MANAGER_SRC="{SOURCE}"', f"-DSUBMOUNT_LEGACY_HELPER={int(legacy)}",

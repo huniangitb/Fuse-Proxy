@@ -32,7 +32,10 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 DRIVER = ROOT / "tests" / "fixtures" / "mount_state_read_driver.c"
-MOUNT_MANAGER = ROOT / "src" / "injector" / "mount_manager.c"
+# MOUNT_MANAGER_SRC 换旧副本复验判别性（旧实现自带解析 → Q1/Q8 必红）
+MOUNT_MANAGER = Path(
+    os.environ.get("MOUNT_MANAGER_SRC") or (ROOT / "src" / "injector" / "mount_manager.c")
+)
 INJECT_TARGET = ROOT / "src" / "injector" / "inject_target.c"
 
 
@@ -51,10 +54,14 @@ def run_driver():
             "-std=c23", "-O1", "-g", "-D_GNU_SOURCE",
             # 本组只调用 read_mount_state；不让无调用者的挂载执行体引入依赖。
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections",
+            # 回退扫描已收口到公共扫描器（nsp_mountinfo_scan）：链接真实实现，
+            # 并用 --wrap=fopen 把 /proc/<pid>/mountinfo 换成合成内容
+            "-Wl,--wrap=fopen",
             "-I", str(ROOT / "include"),
             "-I", str(ROOT / "src" / "core"),
             "-I", str(ROOT / "src" / "injector"),
             str(DRIVER),
+            str(ROOT / "src" / "core" / "nsp_util.c"),
             "-o", str(exe),
         ]
         build = subprocess.run(cmd, capture_output=True, text=True)
@@ -78,18 +85,39 @@ def body_of(text, signature, span=4000):
     return text[at:at + span] if at >= 0 else ""
 
 
+def func_body(text, signature):
+    """切到函数结尾（列 0 的 '}'）——固定长度切片会在大函数上切掉后半段，让
+    「回退扫描走公共实现」这类契约假红。"""
+    at = text.find(signature)
+    if at < 0:
+        return ""
+    end = text.find("\n}\n", at)
+    return text[at:end + 3] if end > 0 else text[at:]
+
+
 def run_contracts():
     failures = 0
     mm = read(MOUNT_MANAGER)
-    state = body_of(mm, "static bool read_mount_state(")
+    # 必须匹配定义而不是前置声明（声明的同名前缀会切出 200 多字节的空壳）
+    state = func_body(
+        mm, "static bool read_mount_state(int pid, const char* target, const char* backup, MountState* st) {"
+    )
 
-    failures += check("Q1_state_read_is_unbounded",
-                      "read_file_dynamic(path, &nread, 0)" in state)
-    failures += check("Q2_read_failure_is_unknown",
-                      "if (!buf) return false;" in state)
+    # 回退扫描走公共扫描器：解析只有一份实现（旧实现在这里又手写了一遍跳字段 +
+    # 整行子串匹配，行缓冲/超长行口径与别处不同），且一次扫描定性 target/backup/源
+    # 指纹，不再像旧实现那样先扫一遍找全局源的 dev、再扫第二遍找目标
+    failures += check("Q1_state_read_uses_public_scanner",
+                      state.count("nsp_mountinfo_scan(") == 1)
+    failures += check("Q2_read_failure_is_unknown", "< 0) return false;" in state)
+    # 只扫代码：注释里为了说明历史会提到被删掉的写法，别把它判成复活
+    state_code = re.sub(r"/\*.*?\*/", "", state, flags=re.S)
+    state_code = re.sub(r"//[^\n]*", "", state_code)
+    failures += check("Q8_state_read_has_no_handwritten_parser",
+                      "sscanf(" not in state_code and "read_file_dynamic" not in state_code and
+                      "fast_strstr(" not in state_code)
     memset_at = state.find("memset(st, 0, sizeof(*st));")
-    failures += check("Q3_state_is_cleared_before_any_failure",
-                      0 <= memset_at < state.find("if (!buf) return false;"))
+    fail_at = state.find("< 0) return false;")
+    failures += check("Q3_state_is_cleared_before_any_failure", 0 <= memset_at < fail_at)
     failures += check("Q4_state_read_has_no_fixed_capacity",
                       "NS_MOUNTINFO_MAX" not in mm)
 

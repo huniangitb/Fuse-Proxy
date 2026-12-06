@@ -16,7 +16,8 @@
 
 分层：A 段直编实际源码（ns_mountinfo.c + ns_global_replace.c）+ --wrap=fopen 喂
 合成 mountinfo（L0，无挂载无特权）；B 段静态契约锁住调用点不得退回去用固定上限，
-以及 mount_manager.c 的挂载状态读取仍然是无上限读取且失败按未知处理。
+以及 mount_manager.c 的挂载状态读取走公共扫描器（流式逐行、无整份上限）、失败按
+未知处理。
 
 判别性：旧实现在 A1/A2/B1 失败（读回 4096 条、状态 UNKNOWN）；把「读失败」当
 「没有挂载」会让 C1/C2/C3 失败。
@@ -137,9 +138,14 @@ def run_contracts():
                       "if (st.truncated) continue" not in impl and
                       "if (st.truncated) break" not in impl)
 
-    # mount_manager：挂载状态读取无上限（max_size=0），且失败一律不当「未挂载」
-    failures += check("P10_mount_state_read_is_unbounded",
-                      "read_file_dynamic(path, &nread, 0)" in mm)
+    # mount_manager：挂载状态回退扫描走公共扫描器（流式逐行 → 没有整份上限），
+    # 失败一律不当「未挂载」，且不得再自带一份解析
+    # 只扫代码：注释里说明历史实现时会提到被删掉的写法
+    mm_code = re.sub(r"/\*.*?\*/", "", mm, flags=re.S)
+    mm_code = re.sub(r"//[^\n]*", "", mm_code)
+    failures += check("P10_mount_state_read_uses_public_scanner",
+                      "nsp_mountinfo_scan(" in mm_code and "read_file_dynamic" not in mm_code and
+                      "sscanf(" not in mm_code)
     callers = re.findall(r"read_mount_state\(([^;]*)\);", mm)
     checked = len(re.findall(r"if \(!read_mount_state\(", mm))
     failures += check("P11_every_call_site_checks_read_result",

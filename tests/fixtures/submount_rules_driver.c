@@ -5,14 +5,12 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#define read_file_dynamic submount_test_read_file_dynamic
 #define log_internal submount_test_log_internal
 #define kill submount_test_kill
 #ifndef MOUNT_MANAGER_SRC
 #define MOUNT_MANAGER_SRC "mount_manager.c"
 #endif
 #include MOUNT_MANAGER_SRC
-#undef read_file_dynamic
 #undef log_internal
 #undef kill
 
@@ -72,13 +70,14 @@ static void set_rule(AppConfig* cfg, int type, const char* path) {
     }
 }
 
-/* Synthetic mountinfo forces the production mount-state parser fallback. */
-char* submount_test_read_file_dynamic(const char* path, size_t* out_size, size_t max_size) {
-    (void)path;
-    (void)max_size;
-    const char* text = "100 99 0:1 / /storage/emulated rw - sdcardfs sdcardfs rw\n";
-    if (out_size) *out_size = strlen(text);
-    return strdup(text);
+/* Synthetic mountinfo forces the production mount-state parser fallback: the read
+ * path is the public scanner (nsp_mountinfo_scan → fopen("/proc/<pid>/mountinfo")),
+ * so the seam is --wrap=fopen rather than a read_file_dynamic stub. */
+FILE* __real_fopen(const char* path, const char* mode);
+FILE* __wrap_fopen(const char* path, const char* mode) {
+    static const char text[] = "100 99 0:1 / /storage/emulated rw - sdcardfs sdcardfs rw\n";
+    if (path && strstr(path, "mountinfo")) return fmemopen((void*)text, sizeof text - 1, "r");
+    return __real_fopen(path, mode);
 }
 int submount_test_kill(pid_t pid, int sig) {
     (void)pid;

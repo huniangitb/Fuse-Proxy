@@ -184,7 +184,8 @@ static bool global_view_mounted(void) {
     bool mounted = false;
     /* 读取与字段解析走 nsp_util 的唯一实现（旧实现自带一份 fgets 循环，
        行缓冲 512 → 4096 的修补也就一起消失了） */
-    if (nsp_mountinfo_scan((int)getpid(), nullptr, 0, global_view_cb, &mounted) < 0) return false;
+    if (nsp_mountinfo_scan((int)getpid(), nullptr, 0, global_view_cb, &mounted, nullptr) < 0)
+        return false;
     return mounted;
 }
 

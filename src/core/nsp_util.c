@@ -620,8 +620,9 @@ static bool mi_prefilter(const char* line, const char* const* prefixes, int npre
 }
 
 int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int nprefixes,
-                            NspMountLineFn cb, void* ctx) {
+                            NspMountLineFn cb, void* ctx, NspMountStats* out_stats) {
     if (!path || !cb) return -1;
+    NspMountStats st = {0};
     FILE* fp = fopen(path, "re");
     if (!fp) return -1;
     /* seq_file 每次 read 都从头重放挂载表（按字节偏移重放到当前位置），缓冲越小
@@ -640,9 +641,13 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
             int c;
             while ((c = fgetc(fp)) != EOF && c != '\n') {
             }
+            st.truncated = true;
             continue;
         }
+        st.lines++;
+        st.bytes += (long)llen;
         if (!mi_prefilter(line, prefixes, nprefixes)) continue;
+        st.candidates++;
         char mp[PATH_MAX] = {0};
         char dev[64] = {0};
         if (sscanf(line, "%*d %*d %63s %*s %4095s", dev, mp) != 2) continue;
@@ -660,11 +665,12 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
     }
     fclose(fp);
     free(iobuf);
+    if (out_stats) *out_stats = st;
     return count;
 }
 
 int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes, NspMountLineFn cb,
-                       void* ctx) {
+                       void* ctx, NspMountStats* out_stats) {
     if (pid <= 0) return -1;
     char path[64];
     /* 自身进程走 /proc/self：省一次 pid 复用竞态窗口，也是既有实现与测试桩
@@ -673,7 +679,7 @@ int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes, NspM
         snprintf(path, sizeof path, "/proc/self/mountinfo");
     else
         snprintf(path, sizeof path, "/proc/%d/mountinfo", pid);
-    return nsp_mountinfo_scan_file(path, prefixes, nprefixes, cb, ctx);
+    return nsp_mountinfo_scan_file(path, prefixes, nprefixes, cb, ctx, out_stats);
 }
 
 bool nsp_proc_comm_is(int pid, const char* name) {

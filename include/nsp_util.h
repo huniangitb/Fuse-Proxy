@@ -220,6 +220,15 @@ typedef struct {
 /* 返回非 0 表示「不用再看后面的行」。 */
 typedef int (*NspMountLineFn)(const NspMountLine* ln, void* ctx);
 
+/* 一次扫描的规模快照（诊断用，可为 NULL）。调用方据 truncated 判断「这份列表可能
+   不完整」——丢弃过超长行时挂载判定必须按「未知」处理，不能当成「没挂载」。 */
+typedef struct {
+    long lines;      /* 读到的行数（不含被丢弃的超长行） */
+    long bytes;      /* 读到的字节数 */
+    long candidates; /* 通过前缀预筛、真正做了字段解析的行数 */
+    bool truncated;  /* 是否丢弃过超长行 */
+} NspMountStats;
+
 /* 扫描 mountinfo。prefixes 是**必要非充分**预筛：命中任一前缀的行才做字段级
    解析（回调拿到的行与全量扫描完全一致，调用方仍须按 mount_point 精确判定）。
    返回解析出的行数，打不开文件返回 -1。
@@ -228,9 +237,9 @@ typedef int (*NspMountLineFn)(const NspMountLine* ln, void* ctx);
    512/2048/4096 不一、有的用 sscanf 有的用 strstr 子串判定），长 overlay 行会
    在 512 字节处被截断，判据随实现漂移。 */
 int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int nprefixes,
-                            NspMountLineFn cb, void* ctx);
+                            NspMountLineFn cb, void* ctx, NspMountStats* out_stats);
 int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes,
-                       NspMountLineFn cb, void* ctx);
+                       NspMountLineFn cb, void* ctx, NspMountStats* out_stats);
 
 /* /proc 下的纯数字目录名 → pid：整段必须是十进制数字且落在 [1, INT_MAX]。
    /proc 里只有 pid 目录是纯数字，self/thread-self 之类的名字直接判否。

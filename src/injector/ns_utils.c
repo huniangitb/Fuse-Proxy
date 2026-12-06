@@ -1299,7 +1299,7 @@ int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) 
     const char* prefixes[1] = {target_mount};
     /* 读取循环与字段解析走 nsp_util 的唯一实现：收敛前这里有自己的一份
        fgets(line[2048]) + sscanf，行缓冲与 ns_mountinfo.c 的 4096 不一致。 */
-    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c) < 0) return -1;
+    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c, nullptr) < 0) return -1;
     return c.found ? 1 : 0;
 }
 /* 核心优化：异步合并挂载完成后，用于回收父进程内存的全局回调 */

@@ -11,7 +11,6 @@
 #include "common.h"
 #include "sys_pkg.h"
 #include "fast_pid.h"
-#include "fast_search.h"
 #include <stdio.h>
 #include <string.h>
 #include <errno.h>
@@ -22,9 +21,6 @@
 #ifdef TARGET_ANDROID
 #include <sys/system_properties.h>
 #endif
-
-/* read_file_dynamic 已抽取至 src/core/common.c（公共工具，见 common.h），
-   此处不再重复实现 */
 
 bool app_has_active_rules(const char* pkg, uid_t uid) {
     int user_id = uid / NSP_PER_USER_UID_STRIDE;
@@ -141,6 +137,47 @@ bool is_project_fuse_cached(int pid, const char* target_path) {
     return mnt.target_has_fuse || mnt.target_has_fuse_daemon;
 }
 
+/* 整文件回退扫描的收集状态（见 read_mount_state 里的注释）。 */
+struct MntProbeCtx {
+    const char* target;
+    const char* backup; /* 可为 NULL / ""：表示不关心备份点 */
+    const char* src;    /* 全局 FUSE 源挂载点，可为 NULL */
+    char src_dev[64];
+    bool src_seen;
+    char t_dev[64]; /* target 首个匹配行的 dev，供扫描后与源指纹比对 */
+    bool t_seen, t_fuse, t_fuse_daemon;
+    bool b_seen, b_fuse, b_fuse_daemon;
+};
+
+/* 行级判定：fstype/source 里出现 fuse_daemon 就算项目视图。旧实现用整行子串，
+   两者等价——挂载选项里不会出现这个名字。 */
+static int mnt_probe_cb(const NspMountLine* ln, void* vctx) {
+    struct MntProbeCtx* c = vctx;
+    if (!c->src_seen && c->src && c->src[0] && strcmp(ln->mount_point, c->src) == 0) {
+        snprintf(c->src_dev, sizeof c->src_dev, "%s", ln->dev);
+        c->src_seen = true;
+    }
+    const bool is_target = strcmp(ln->mount_point, c->target) == 0;
+    const bool is_backup = c->backup && c->backup[0] && strcmp(ln->mount_point, c->backup) == 0;
+    if (!is_target && !is_backup) return 0;
+    const bool fuse = strstr(ln->fstype, "fuse.fuse_daemon") != nullptr;
+    const bool fuse_daemon = fuse || strstr(ln->fstype, "fuse_daemon") != nullptr ||
+                             strstr(ln->source, "fuse_daemon") != nullptr;
+    if (is_target) {
+        if (!c->t_seen) snprintf(c->t_dev, sizeof c->t_dev, "%s", ln->dev);
+        c->t_seen = true;
+        c->t_fuse = c->t_fuse || fuse;
+        c->t_fuse_daemon = c->t_fuse_daemon || fuse_daemon;
+    }
+    if (is_backup) {
+        c->b_seen = true;
+        c->b_fuse = c->b_fuse || fuse;
+        c->b_fuse_daemon = c->b_fuse_daemon || fuse_daemon;
+    }
+    /* 两处结论都定了、且源指纹不可能再改变结论时才提前收工（省掉剩下的解析） */
+    const bool src_done = c->src_seen || !c->src || !c->src[0];
+    return (c->t_seen && c->b_seen && src_done) ? 1 : 0;
+}
 static bool read_mount_state(int pid, const char* target, const char* backup, MountState* st) {
     memset(st, 0, sizeof(*st));
     /* ── 快路径：不读 mountinfo ──────────────────────────────────────────────
@@ -178,87 +215,42 @@ static bool read_mount_state(int pid, const char* target, const char* backup, Mo
         /* backup 探测不了：清掉结论，整体回退整文件扫描（保持旧语义） */
         memset(st, 0, sizeof(*st));
     }
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mountinfo", pid);
-    size_t nread = 0;
-    char* buf = read_file_dynamic(path, &nread, 0);
-    if (!buf) return false;
-    size_t tlen = strlen(target);
-    size_t blen = strlen(backup);
-    /* 全局替换共享传播视图：fstype 可能不含 fuse_daemon（mountinfo source 是
-       devname/fsname），需以 dev（major:minor，bind/共享视图与源同 superblock）
-       判定。先收集全局 FUSE 源挂载点在该命名空间内的 dev */
-    char src_dev[64] = {0};
+    /* ── 回退：整文件扫描（快路径探测不了时才走） ────────────────────────────
+       解析的唯一实现是 nsp_mountinfo_scan（src/core/nsp_util.c）。旧实现在这里又
+       写了一遍「read_file_dynamic + 手写跳四个字段 + 整行子串匹配」，行缓冲与超长
+       行口径跟别处都不一样（≥4096 字节的行被悄悄截断成畸形条目），而且为了拿全局
+       源的 dev 先把整份文件扫一遍、再扫第二遍找目标。现在一次扫描回答三件事：
+         ① 全局 FUSE 源在本 ns 的 dev 指纹（共享传播视图的 fstype 可能不含
+            fuse_daemon，只能靠 dev 判）；
+         ② target 是否挂载 / 是否项目视图；
+         ③ backup 同上。
+       前缀预筛把「与这三个路径无关」的行整行跳过——mountinfo 是整份文件，条目
+       上万，这是回退路径上唯一还能省的解析开销。 */
     const char* src = get_active_mnt_src();
-    if (src) {
-        char* l = buf;
-        while (l < buf + nread) {
-            char* nl = strchr(l, '\n');
-            char devbuf[64] = {0}, mpbuf[PATH_MAX] = {0};
-            if (sscanf(l, "%*d %*d %63s %*s %4095s", devbuf, mpbuf) == 2 &&
-                strcmp(mpbuf, src) == 0) {
-                strncpy(src_dev, devbuf, sizeof(src_dev) - 1);
-                break;
-            }
-            if (!nl) break;
-            l = nl + 1;
-        }
+    struct MntProbeCtx c = {.target = target, .backup = backup, .src = src};
+    const char* prefixes[3];
+    int npre = 0;
+    prefixes[npre++] = target;
+    if (backup && backup[0]) prefixes[npre++] = backup;
+    if (src && src[0]) prefixes[npre++] = src;
+    /* 打开失败 = 结论未知：调用方据返回值决定要不要动手，绝不能当成「没挂载」 */
+    if (nsp_mountinfo_scan(pid, prefixes, npre, mnt_probe_cb, &c, nullptr) < 0) return false;
+    /* dev 指纹比对：全局替换的共享传播视图 fstype 不含 fuse_daemon，只有 dev
+       （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。mountinfo
+       按挂载创建顺序排列，源一般排在目标之前；万一排在后面，这里补比一次 */
+    const bool dev_ours = c.src_seen && c.src_dev[0] && strcmp(c.t_dev, c.src_dev) == 0;
+    if (c.t_seen) {
+        st->target_is_mounted = true;
+        if (c.t_fuse || dev_ours) st->target_has_fuse = true;
+        if (c.t_fuse_daemon) st->target_has_fuse_daemon = true;
+        /* 结论来自扫描而非探测：条目在 ≠ 连接可用 */
+        if (st->target_has_fuse || st->target_has_fuse_daemon) st->target_fuse_unverified = true;
     }
-    char* line = buf;
-    while (line < buf + nread) {
-        char* next_line = strchr(line, '\n');
-        if (next_line) *next_line = '\0';
-        if (fast_strstr(line, target) != nullptr || fast_strstr(line, backup) != nullptr) {
-            char* p = line;
-            int fields_skipped = 0;
-            while (fields_skipped < 4 && *p) {
-                if (*p == ' ') {
-                    fields_skipped++;
-                    while (*p == ' ') p++;
-                } else {
-                    p++;
-                }
-            }
-            if (fields_skipped == 4 && *p) {
-                char* mp_start = p;
-                while (*p && *p != ' ') p++;
-                size_t mp_len = p - mp_start;
-                if (mp_len > 0) {
-                    bool target_match = (mp_len == tlen && memcmp(mp_start, target, tlen) == 0);
-                    bool backup_match = (mp_len == blen && memcmp(mp_start, backup, blen) == 0);
-                    if (target_match || backup_match) {
-                        bool has_fuse = (fast_strstr(line, "fuse.fuse_daemon") != nullptr);
-                        bool has_fuse_daemon = (fast_strstr(line, "fuse_daemon") != nullptr);
-                        if (target_match) {
-                            st->target_is_mounted = true;
-                            /* dev 匹配：全局替换共享传播视图（fstype 不含 fuse_daemon
-                               时仅 dev 与全局 FUSE 源一致可判定为项目视图） */
-                            char devbuf[64] = {0};
-                            sscanf(line, "%*d %*d %63s", devbuf);
-                            if (has_fuse || (src_dev[0] && strcmp(devbuf, src_dev) == 0))
-                                st->target_has_fuse = true;
-                            if (has_fuse_daemon) st->target_has_fuse_daemon = true;
-                            /* 结论来自扫描而非探测：条目在 ≠ 连接可用 */
-                            if (st->target_has_fuse || st->target_has_fuse_daemon)
-                                st->target_fuse_unverified = true;
-                        }
-                        if (backup_match) {
-                            st->backup_is_mounted = true;
-                            if (has_fuse) st->backup_has_fuse = true;
-                            if (has_fuse_daemon) st->backup_has_fuse_daemon = true;
-                        }
-                        /* 需要 target 和 backup 均确定后才退出 */
-                        if (st->target_is_mounted && st->backup_is_mounted) {
-                            break;
-                        }
-                    }
-                }
-            }
-        }
-        if (!next_line) break;
-        line = next_line + 1;
+    if (c.b_seen) {
+        st->backup_is_mounted = true;
+        if (c.b_fuse) st->backup_has_fuse = true;
+        if (c.b_fuse_daemon) st->backup_has_fuse_daemon = true;
     }
-    free(buf);
     return true;
 }
 

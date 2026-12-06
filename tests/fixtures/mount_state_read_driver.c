@@ -51,14 +51,14 @@
 static char g_mountinfo[4u << 20];
 static size_t g_mountinfo_len;
 static bool g_read_fails;
-static size_t g_read_max_size_seen = (size_t)-1;
+static int g_mountinfo_open_count; /* 公共扫描器确实按路径 fopen 了 mountinfo */
 static int g_probe_rc = -1; /* 默认让快路径「探测不了」，强制走整文件扫描 */
 
 static void mi_reset(void) {
     g_mountinfo_len = 0;
     g_mountinfo[0] = '\0';
     g_read_fails = false;
-    g_read_max_size_seen = (size_t)-1;
+    g_mountinfo_open_count = 0;
 }
 
 static void mi_add(const char* dev, const char* mount_point) {
@@ -77,9 +77,11 @@ static void mi_add(const char* dev, const char* mount_point) {
 
 /* ══════════════ 外部依赖的最小桩 ══════════════ */
 
+/* 旧源码复验用：HEAD 之前的实现从这条缝读 mountinfo。新实现不再调用它，保留
+   是为了 MOUNT_MANAGER_SRC=<旧副本> 时仍能链接，从而证明新契约在旧实现上必红。 */
 char* read_file_dynamic(const char* path, size_t* out_size, size_t max_size) {
     (void)path;
-    g_read_max_size_seen = max_size;
+    (void)max_size;
     if (g_read_fails) {
         errno = EACCES;
         return nullptr;
@@ -90,6 +92,22 @@ char* read_file_dynamic(const char* path, size_t* out_size, size_t max_size) {
     copy[g_mountinfo_len] = '\0';
     if (out_size) *out_size = g_mountinfo_len;
     return copy;
+}
+
+/* 读取缝：公共扫描器自己 fopen("/proc/<pid>/mountinfo")，这里用 --wrap=fopen 把
+   那一次打开换成合成内容——解析、预筛、超长行处理全走真实实现，只有「文件里
+   有什么」可控。read_file_dynamic 已不再是这条路径的读取实现。 */
+FILE* __real_fopen(const char* path, const char* mode);
+FILE* __wrap_fopen(const char* path, const char* mode) {
+    if (path && strstr(path, "mountinfo")) {
+        g_mountinfo_open_count++;
+        if (g_read_fails) {
+            errno = EACCES;
+            return nullptr;
+        }
+        return fmemopen(g_mountinfo, g_mountinfo_len ? g_mountinfo_len : 1, "r");
+    }
+    return __real_fopen(path, mode);
 }
 
 int ns_probe_target_view(int pid, const char* path, const char* src, bool* is_mount, bool* is_ours) {
@@ -299,9 +317,49 @@ int main(void) {
                                              (st.target_has_fuse || st.target_has_fuse_daemon),
           detail);
 
-    /* D：读取按不设上限发起（max_size=0）——固定上限会把条目多的命名空间截断 */
-    snprintf(detail, sizeof detail, "max_size=%zu", g_read_max_size_seen);
-    check("D1_read_is_unbounded", g_read_max_size_seen == 0, detail);
+    /* D：读取走公共扫描器（按路径 fopen + 流式逐行解析，没有整份缓冲上限） */
+    snprintf(detail, sizeof detail, "mountinfo_opens=%d", g_mountinfo_open_count);
+    check("D1_read_goes_through_scanner", g_mountinfo_open_count > 0, detail);
+
+    /* E：dev 指纹——全局替换的共享传播视图 fstype 不含 fuse_daemon，只有 dev 与
+       全局源一致才能判定为项目视图（旧实现同样靠 dev，这里锁住不回退） */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add("0:364", TARGET); /* 同 superblock、fstype=tmpfs */
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d unverified=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0,
+             st.target_fuse_unverified ? 1 : 0);
+    check("E1_dev_fingerprint_marks_project_view",
+          ok && st.target_is_mounted && st.target_has_fuse && st.target_fuse_unverified, detail);
+
+    /* E2：备份点同样被定性（合并挂载要判断备份树是否已就位） */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add("0:500", "/mnt/nsp_backup/app");
+    ok = read_mount_state((int)getpid(), TARGET, "/mnt/nsp_backup/app", &st);
+    snprintf(detail, sizeof detail, "ok=%d bmounted=%d bours=%d", ok ? 1 : 0,
+             st.backup_is_mounted ? 1 : 0,
+             (st.backup_has_fuse || st.backup_has_fuse_daemon) ? 1 : 0);
+    check("E2_backup_is_classified", ok && st.backup_is_mounted &&
+                                        (st.backup_has_fuse || st.backup_has_fuse_daemon),
+          detail);
+
+    /* E3：超长行整行丢弃，不影响其后的目标行（畸形条目绝不能被当成挂载点） */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    {
+        char big[6000];
+        memset(big, 'x', sizeof big - 1);
+        big[sizeof big - 1] = '\0';
+        int n = snprintf(g_mountinfo + g_mountinfo_len, sizeof g_mountinfo - g_mountinfo_len,
+                         "600 599 0:600 / /data/media/0/%s rw - tmpfs tmpfs rw\n", big);
+        if (n > 0 && g_mountinfo_len + (size_t)n < sizeof g_mountinfo) g_mountinfo_len += (size_t)n;
+    }
+    mi_add("0:364", TARGET);
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d", ok ? 1 : 0, st.target_is_mounted ? 1 : 0);
+    check("E3_overlong_line_dropped_target_still_found", ok && st.target_is_mounted, detail);
 
     printf(g_fail == 0 ? "===== mount state read driver: all cases passed =====\n"
                        : "===== mount state read driver: %d case(s) failed =====\n",
