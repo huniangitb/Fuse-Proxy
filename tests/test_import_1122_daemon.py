@@ -28,6 +28,19 @@ def extract(text, signature, optional=False):
     return text[start:end + 3]
 
 
+def extract_enum(text, signature, optional=False):
+    """切出一段 enum 声明（以 "};" 结尾）：extract() 只认列 0 的 "}"，切不到它。"""
+    start = text.find(signature)
+    if start < 0:
+        if optional:
+            return ""
+        raise ValueError(f"找不到枚举: {signature}")
+    end = text.find("};", start)
+    if end < 0:
+        raise ValueError(f"找不到枚举结束: {signature}")
+    return text[start:end + 3] + "\n"
+
+
 def run(command, timeout):
     result = subprocess.run(command, text=True, capture_output=True, timeout=timeout)
     if result.stdout:
@@ -47,8 +60,10 @@ def main():
     source = "\n".join([
         extract(rules, "static bool br_path_android_passthrough("),
         extract(rules, "static void br_ensure_sandbox_dir("),
-        # 属性丢弃的折叠计数助手（chmod_acl_drop_note / vfs_chmod / vfs_chown 共用）；
-        # optional 以便 FUSE_DAEMON_SRC 指向旧源码（那时计数逻辑内联在各自函数里）。
+        # 属性丢弃的折叠计数助手（chmod_acl_drop_note / vfs_chmod / vfs_chown 共用）
+        # 及其"按原因各自计数"的枚举；两处都 optional，以便 FUSE_DAEMON_SRC 指向
+        # 旧源码（那时计数逻辑内联在各自函数里、也没有 DROP_* 枚举）。
+        extract_enum(daemon, "enum { DROP_STRUCT_CHMOD", optional=True),
         extract(daemon, "static bool setattr_drop_due(", optional=True),
         extract(daemon, "static void chmod_acl_drop_note(", optional=True),
         "#define mknod import_mknod\n#define lgetxattr import_lgetxattr",

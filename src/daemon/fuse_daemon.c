@@ -1880,7 +1880,11 @@ static int vfs_rmdir(const char* path) {
                monitor_on);
     if (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET) {
         if (!fw_virtual_dir_empty(path, sub_path, p, current_pkg, path_user_id, ctx->uid)) {
-            log_fuse_err("RMDIR_NOT_EMPTY", path, ENOTEMPTY);
+            /* 这是我方主动拒绝（虚拟目录里的结构条目非空），不是内核答案：不走
+               log_fuse_err——它的静默集含 ENOTEMPTY（内核 rmdir 非空的普通答案），
+               套到这里会让"拒绝删除结构条目"变成零记录。降级为 DEBUG：逐事件 ERROR
+               会被应用探测刷爆，但现场仍需能看见是谁在试。 */
+            LOG_DBG("rmdir 拒绝：虚拟目录里的结构条目非空，不改动存储根 %s", path);
             VFS_RETURN(-ENOTEMPTY);
         }
         int ret = rmdir(p);
@@ -2811,17 +2815,22 @@ static int vfs_fsyncdir(const char* path, int datasync, struct fuse_file_info* f
 /* 属性丢弃（chmod/chown 对结构条目、chmod 对带 ACL 条目）的结果恒定：操作
    静默成功、mode/属主不变。逐事件记一条等于给应用一个刷日志的开关——文件管理器
    遍历目录会连打成百上千次，故统一走"首个 + 每 1024 次"的有界计数。
-   返回 true 表示这次该打，*out_n 给累计值供日志引用（首条 n=1）。 */
-static bool setattr_drop_due(unsigned long* out_n) {
-    static atomic_ulong seq;
-    unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
+   **三种原因各自一条序列**：合并成一个计数器时，高频的一类（结构条目 chown）会把
+   另外两类（结构条目 chmod、带 ACL 的 chmod）的"首个"与 1024 序列整体吃掉，日志
+   里就再也分不清到底是谁在丢属性。返回 true 表示这次该打，*out_n 给该原因的累计值
+   （首条 n=1）。why 只能取下面枚举值，调用方是固定字面量，无需范围检查。 */
+enum { DROP_STRUCT_CHMOD = 0, DROP_STRUCT_CHOWN = 1, DROP_ACL_CHMOD = 2, DROP_CAUSE_N };
+
+static bool setattr_drop_due(int why, unsigned long* out_n) {
+    static atomic_ulong seq[DROP_CAUSE_N];
+    unsigned long n = atomic_fetch_add_explicit(&seq[why], 1, memory_order_relaxed) + 1;
     if (out_n) *out_n = n;
     return n == 1 || (n & 1023u) == 0;
 }
 
 static void chmod_acl_drop_note(const char* path, mode_t mode) {
     unsigned long n = 0;
-    if (setattr_drop_due(&n))
+    if (setattr_drop_due(DROP_ACL_CHMOD, &n))
         LOG_WRN("丢弃带 ACL 条目的 chmod: path=%s mode=%04o（累计 %lu 次）",
                 path, (unsigned)(mode & 07777), n);
 }
@@ -2838,7 +2847,7 @@ static int vfs_chmod(const char* path, mode_t mode, struct fuse_file_info* fi) {
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     if (fw_acl_is_structure_entry(path)) {
         unsigned long n = 0;
-        if (setattr_drop_due(&n))
+        if (setattr_drop_due(DROP_STRUCT_CHMOD, &n))
             LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o（累计 %lu 次）", path,
                     (unsigned)(mode & 07777), n);
         VFS_RETURN(0);
@@ -2865,7 +2874,7 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
     /* 结构条目同 chmod：属主由存储层决定，丢弃变更并静默成功（AOSP 口径）。 */
     if (fw_acl_is_structure_entry(path)) {
         unsigned long n = 0;
-        if (setattr_drop_due(&n))
+        if (setattr_drop_due(DROP_STRUCT_CHOWN, &n))
             LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u（累计 %lu 次）", path,
                     (unsigned)uid, (unsigned)gid, n);
         VFS_RETURN(0);

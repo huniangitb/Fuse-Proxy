@@ -18,6 +18,7 @@
 #include "module_loader.h"
 #include "nsp_log.h"
 #include "nsp_util.h"
+#include <pthread.h>
 #include <stdatomic.h>
 
 /* 回读块大小：一次 64KiB 进栈，后端 read 的粒度由模块自己决定 */
@@ -35,12 +36,34 @@
 enum { INGEST_FAIL_WRITE = 0, INGEST_FAIL_RENAME = 1, INGEST_FAIL_N };
 static NspLogGate g_ingest_fail_gate[INGEST_FAIL_N];
 static const char* const g_ingest_fail_what[INGEST_FAIL_N] = {"回读写入", "落点改名"};
+/* nsp_log_gate 非线程安全（无同步地读写 last/suppressed），而这条路径由 FUSE 多
+   worker 的 FLUSH/FSYNC 并发触发（fuse_loop_mt，默认 2 worker）：不加锁会让 last
+   被回退（同因在 5 分钟内重复输出，限频失效）并丢 suppressed 更新（折叠条数少报）。
+   与 fuse_daemon.c 的 backing_decline_log 同一纪律：短锁只包 gate，日志放锁外。 */
+static pthread_mutex_t g_ingest_fail_mu = PTHREAD_MUTEX_INITIALIZER;
 
 static bool ingest_ok_due(unsigned long* out_n) {
     static atomic_ulong seq;
     unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
     if (out_n) *out_n = n;
     return n == 1 || (n & 1023u) == 0;
+}
+
+/* 失败侧的唯一出口：闸门在锁内取，日志在锁外打（LOG_WRN 会走日志环，持锁打日志
+   等于让其它 FUSE worker 排在这条 IO 后面）。kind 只取上面枚举值。 */
+static void ingest_fail_log(int kind, const char* real, const char* op, int rc) {
+    unsigned folded = 0;
+    pthread_mutex_lock(&g_ingest_fail_mu);
+    bool emit = nsp_log_gate(&g_ingest_fail_gate[kind], nullptr, 300, &folded);
+    pthread_mutex_unlock(&g_ingest_fail_mu);
+    if (!emit) return;
+    if (kind == INGEST_FAIL_RENAME)
+        LOG_WRN("后端落点物化改名失败：%s（errno=%d，%s侧 5 分钟内同因已折叠 %u 次）", real, rc,
+                g_ingest_fail_what[kind], folded);
+    else
+        LOG_WRN("后端落点物化失败：%s（%s rc=%d），本地不留副本（%s侧 5 分钟内同因已折叠 %u"
+                " 次）",
+                real, op, rc, g_ingest_fail_what[kind], folded);
 }
 
 static int ingest_write_all(int fd, const char* buf, size_t len) {
@@ -138,11 +161,7 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     }
     if (rc != 0) {
         unlink(tmp);
-        unsigned folded = 0;
-        if (nsp_log_gate(&g_ingest_fail_gate[INGEST_FAIL_WRITE], nullptr, 300, &folded))
-            LOG_WRN("后端落点物化失败：%s（%s rc=%d），本地不留副本（%s侧 5 分钟内同因已"
-                    "折叠 %u 次）",
-                    real, op, rc, g_ingest_fail_what[INGEST_FAIL_WRITE], folded);
+        ingest_fail_log(INGEST_FAIL_WRITE, real, op, rc);
         return rc;
     }
     /* 属性收尾走唯一出口（属主跟随父目录、共享存储组位、SELinux 上下文）：
@@ -151,10 +170,7 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     if (rename(tmp, real) != 0) {
         int err = errno;
         unlink(tmp);
-        unsigned folded = 0;
-        if (nsp_log_gate(&g_ingest_fail_gate[INGEST_FAIL_RENAME], nullptr, 300, &folded))
-            LOG_WRN("后端落点物化改名失败：%s（errno=%d，%s侧 5 分钟内同因已折叠 %u 次）", real,
-                    err, g_ingest_fail_what[INGEST_FAIL_RENAME], folded);
+        ingest_fail_log(INGEST_FAIL_RENAME, real, nullptr, err);
         return -err;
     }
     unsigned long ok_n = 0;

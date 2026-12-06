@@ -66,6 +66,8 @@ static char g_mount_src[MAX_MOUNT_CALLS][256];
 static char g_mount_tgt[MAX_MOUNT_CALLS][256];
 /* 让挂载源为 <mock_fail_source> 的那次 mount 失败（其余成功） */
 static const char* g_fail_source;
+/* 那次失败的 errno：ENOENT=未就绪暂态，EPERM/EACCES=权限拒绝（不可折成 DEBUG） */
+static int g_fail_errno = ENOENT;
 static char g_logbuf[8192];
 /* ns_read_mountinfo_pid 的合成返回：族根挂载点（NULL 表示不提供） */
 static const char* g_family_root;
@@ -143,7 +145,7 @@ int __wrap_mount(const char* source, const char* target, const char* fstype, uns
     }
     g_mount_calls++;
     if (g_fail_source && source && strcmp(source, g_fail_source) == 0) {
-        errno = ENOENT; /* 应用 ns 内源不可见：真实内核语义 */
+        errno = g_fail_errno; /* 默认 ENOENT＝应用 ns 内源不可见；可注入 EPERM 等 */
         return -1;
     }
     return 0;
@@ -295,6 +297,7 @@ static void reset_case(const char* fail_source, const char* family_root) {
     g_collect_multi_calls = 0;
     memset(g_umount_flags, 0, sizeof g_umount_flags);
     g_fail_source = fail_source;
+    g_fail_errno = ENOENT;
     g_family_root = family_root;
 }
 
@@ -359,6 +362,19 @@ int main(void) {
           "后台通道的瞬时失败被记成了 WARN/ERROR");
     check("A7 后台通道用「暂缓」措辞且不宣称失败", log_has("暂缓") && !log_has("Combined mount"),
           "措辞与权威尝试未区分");
+
+    /* A8/A9. 后台通道 + 权限类 errno（SELinux 拒绝 bind）：这不是"未就绪"的
+       暂态，重试 20 次也不会自愈，必须仍 loud——否则 error.log 里一条都没有，
+       真机现场只剩「挂载重试耗尽」那条不带 errno 的 WARN。 */
+    reset_case("/mnt/nsp_global", "/mnt/user/0/emulated");
+    g_fail_errno = EPERM;
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("A8 后台通道 EPERM 仍返回原始 errno(EPERM)", rc == EPERM,
+          rc == EPERM ? "" : "权限类 errno 被吞或改写");
+    check("A9 后台通道 EPERM 仍写 ERROR（权限拒绝不是暂态）",
+          g_err_lines > 0 && log_has("Combined mount"),
+          "权限类失败被折成 DEBUG：现场无从取证");
 
     /* B. 源 bind 失败 + 族根不可用 → 不回滚、loud 报错 */
     reset_case("/mnt/nsp_global", nullptr);

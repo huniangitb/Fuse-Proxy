@@ -1889,6 +1889,13 @@ static bool data_gate_check(void) {
     return true;
 }
 
+/* 重试挂载的 DEBUG 预算：每次尝试都打一条 = 挂不上的应用 20 行。只在**进档**那几次
+   报——档位由 retry_queue.c 的 nsp_retry_backoff_ms 决定（20ms×10 → 100ms×5 →
+   1/2/4/8s，故档位起点是第 1/11/16 次，20 是最后一次），中间同因重试不重复。 */
+static bool retry_log_due(int attempts) {
+    return attempts == 1 || attempts == 11 || attempts == 16 || attempts == 20;
+}
+
 static void retry_pending_mounts(void) {
     if (!g_fuse_ready) return;
     /* 存储未就绪时连条目都不取：nsp_retry_next 会给取出的条目累加尝试次数，
@@ -1970,9 +1977,7 @@ static void retry_pending_mounts(void) {
             before.start != after.start || before.parent_start != after.parent_start ||
             before.dev != after.dev || before.parent_dev != after.parent_dev ||
             before.ino != after.ino || before.parent_ino != after.parent_ino) continue;
-        /* 每次尝试都打一条 = 挂不上的应用 20 行；只在第 1 次与换档（1/2/4/8/16）
-           报，中间同因重试不重复。 */
-        if ((e.attempts & (e.attempts - 1)) == 0)
+        if (retry_log_due(e.attempts))
             LOG_DBG("重试挂载 %s(PID:%d, UID:%d) 第 %d 次", e.pkg, e.pid, uid, e.attempts);
         /* 结果由 handle_async_mount_event 收尾：成功清账、失败重新入队等下一轮退避。
            这里**不**按返回值摘条目——异步派发成功不等于挂载成功（旧实现正是在此

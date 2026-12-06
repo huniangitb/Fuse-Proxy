@@ -75,8 +75,10 @@ def main():
         # Snapshot layout is extracted too: never duplicate a production struct in the fixture.
         identity = re.search(r"typedef struct \{[^{}]*\} RetryMountIdentity;", inj_text, re.S)
         funcs = [identity.group()] if identity else []
+        # retry_log_due 是 retry_pending_mounts 的"只在换档打一条"判据；optional
+        # 以便 INJECTOR_SRC 指向旧源码（那时条件内联在位掩码判断里）。
         funcs += [function(inj_text, n, optional=True) for n in
-                  ("retry_proc_identity", "retry_mount_ns_ready")]
+                  ("retry_proc_identity", "retry_mount_ns_ready", "retry_log_due")]
         funcs += [function(inj_text, "retry_pending_mounts"), arg.group(),
                   function(ipc_text, "ipc_post_mount_thread")]
         (tmp / "production.inc").write_text("\n\n".join(funcs))

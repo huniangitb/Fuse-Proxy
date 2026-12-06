@@ -118,7 +118,9 @@ def main():
             missing.append(msg)
             continue
         window = combined[max(0, hit - 400):hit]
-        if "} else {" in window and "combined_mount_is_quiet(args)" in window:
+        quiet_ref = ("combined_mount_is_quiet(args)" in window or
+                     "combined_mount_fail_is_quiet(args, err)" in window)
+        if "} else {" in window and quiet_ref:
             gated += 1
     check("A3 三条与通道相关的失败结论都在 quiet 的 else 分支里",
           gated == len(quiet_exits),
@@ -130,6 +132,12 @@ def main():
     check("A5 回滚成功按通道分档（quiet 只记 DEBUG），回滚失败恒 loud",
           "quiet ? LOG_DEBUG : LOG_WARN" in rb and "回滚未成功" in rb,
           "回滚成功仍恒 WARN，或回滚失败被静默")
+
+    check("A6 bind 失败按 errno 分档：EPERM/EACCES 等非暂态仍 loud",
+          "combined_mount_err_is_transient(int err)" in ns and
+          "combined_mount_fail_is_quiet(args, err)" in combined and
+          "EPERM" not in func_body(ns, "static bool combined_mount_err_is_transient(int err) {"),
+          "权限类 errno 被当成暂态折成 DEBUG，真机上取证只剩一条不带 errno 的 WRN")
 
     print("── B. IPC 层不重复报挂载/还原失败（ipc_server.c）──")
     ipc = src["ipc_server"]
@@ -145,9 +153,11 @@ def main():
     check("C1 对账失败经 nsp_log_gate 限速（1s tick × 退避 30s 会永不停止地刷）",
           "nsp_log_gate(&grepl_fail_gate" in inj,
           "对账失败仍逐轮 LOG_ERR")
-    check("C2 重试挂载 DEBUG 只报第 1 次与换档（1/2/4/8/16）",
-          "(e.attempts & (e.attempts - 1)) == 0" in inj,
-          "每次尝试都打一条 = 挂不上的应用 20 行")
+    rl = func_body(inj, "static bool retry_log_due(int attempts) {")
+    check("C2 重试挂载 DEBUG 只在进档时打（档位起点 1/11/16，加最后一次 20）",
+          "retry_log_due(e.attempts)" in inj and "attempts == 1" in rl and
+          "attempts == 11" in rl and "attempts == 16" in rl and "attempts == 20" in rl,
+          "每次尝试都打一条 = 挂不上的应用 20 行，或档位与 retry_queue 的退避不符")
     check("C3 「拉起媒体 FUSE」只在 worker 报一次（tick 侧不再同义重复）",
           "惰性启动媒体 FUSE 实例" not in inj and "拉起专属媒体 FUSE 实例" in inj,
           "同一事实两处 INFO")
@@ -158,30 +168,43 @@ def main():
     check("D1 log_fuse_err 静默集含 ENOTEMPTY（rmdir 非空目录是 POSIX 业务答案）",
           "ENOTEMPTY" in lfe,
           "每次探测空目录落一条 ERROR + fuse_crash.log")
-    check("D2 属性丢弃走统一折叠（首个 + 每 1024 次）",
-          "static bool setattr_drop_due(" in fd and fd.count("setattr_drop_due(&n)") >= 3,
-          "chmod/chown 结构条目仍逐事件 LOG_WRN")
+    check("D2 属性丢弃按原因各自折叠（首个 + 每 1024 次）",
+          "static bool setattr_drop_due(int why, unsigned long* out_n)" in fd and
+          fd.count("setattr_drop_due(DROP_") >= 3 and
+          "DROP_STRUCT_CHMOD = 0, DROP_STRUCT_CHOWN = 1, DROP_ACL_CHMOD = 2" in fd,
+          "三种原因共用一条序列会互相淹没（高频一类吃掉另两类的首条与 1024 序列）")
     chmod_body = func_body(fd, "static int vfs_chmod(")
     chown_body = func_body(fd, "static int vfs_chown(")
     check("D3 chmod/chown 的结构条目分支不再直接 LOG_WRN",
-          "setattr_drop_due(&n)" in chmod_body and "setattr_drop_due(&n)" in chown_body,
+          "setattr_drop_due(DROP_STRUCT_CHMOD, &n)" in chmod_body and
+          "setattr_drop_due(DROP_STRUCT_CHOWN, &n)" in chown_body,
           "仍有无限速的丢弃日志")
+    check("D4 我方合成的 rmdir 拒绝不走 log_fuse_err（它的静默集含 ENOTEMPTY）",
+          'log_fuse_err("RMDIR_NOT_EMPTY"' not in fd and "rmdir 拒绝" in fd,
+          "拒绝删除结构条目变成零记录")
 
     print("── E. 后端落点物化（fw_ingest.c）──")
     fi = src["fw_ingest"]
     check("E1 成功日志按「首个 + 每 1024 次」折叠（批量上传 = N 条）",
           "static bool ingest_ok_due(" in fi and "if (ingest_ok_due(&ok_n))" in fi,
           "每个后端写文件都打一条 DEBUG")
+    fail_body = func_body(fi, "static void ingest_fail_log(int kind, const char* real, const char* op, int rc) {")
     check("E2 物化失败按后端 5 分钟一条（同因折叠并计数）",
-          fi.count("nsp_log_gate(&g_ingest_fail_gate[") >= 2,
+          "nsp_log_gate(&g_ingest_fail_gate[kind]" in fail_body and
+          "ingest_fail_log(INGEST_FAIL_WRITE" in fi and
+          "ingest_fail_log(INGEST_FAIL_RENAME" in fi,
           "物化失败/改名失败仍逐文件 WRN")
+    check("E3 闸门在 FUSE 多 worker 下加锁（nsp_log_gate 非线程安全）",
+          "pthread_mutex_lock(&g_ingest_fail_mu)" in fail_body and
+          "pthread_mutex_unlock(&g_ingest_fail_mu)" in fail_body,
+          "并发下 last 被回退（限频失效）且 suppressed 丢更新（折叠条数少报）")
 
     print("── F. 对端可控输入与每进程恒定的日志（ipc_server.c）──")
     check("F1 非法 pid 拒绝经闸门（内容由对端决定）",
           "nsp_log_gate(&bad_request_gate" in ipc and "拒绝非法 pid" in ipc,
           "任意应用可刷满日志")
     check("F2 非法 uid 拒绝经同一闸门",
-          "拒绝非法 uid" in ipc and ipc.count("nsp_log_gate(&bad_request_gate") >= 2,
+          "拒绝非法 uid" in ipc and ipc.count("nsp_log_gate(&bad_request_gate") >= 4,
           "非法 uid 仍逐条 WRN")
     check("F3 SCHED_FIFO 降级每进程只报首次",
           "atomic_exchange_explicit(&sched_degraded_logged" in ipc,

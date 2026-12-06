@@ -754,6 +754,20 @@ static bool combined_mount_is_quiet(const struct CombinedMountArgs* args) {
            (args->readiness_ms > 0 && args->readiness_ms <= NSP_READINESS_INLINE_MAX_MS);
 }
 
+/* 带 errno 的失败（bind）再加一道判据：只有**暂态**才随通道降级。
+   ENODEV/ENOENT＝源还没传播到本 ns；EBUSY＝目标正被别的挂载占着；ENOTCONN＝FUSE
+   连接还没建立；EAGAIN＝瞬时资源不足——这些重试能收敛。EPERM/EACCES（SELinux 拒绝、
+   unshare 后丢了挂载权）、EINVAL（参数问题）重试一万次也一样，任何通道都必须 loud
+   写 error.log：否则真机上「应用存储被 SELinux 挡住」只剩 injector 那条不带 errno 的
+   「挂载重试耗尽」WRN，取证能力比收敛前更差。 */
+static bool combined_mount_err_is_transient(int err) {
+    return err == ENODEV || err == ENOENT || err == EBUSY || err == ENOTCONN || err == EAGAIN;
+}
+
+static bool combined_mount_fail_is_quiet(const struct CombinedMountArgs* args, int err) {
+    return combined_mount_is_quiet(args) && combined_mount_err_is_transient(err);
+}
+
 /* 就绪门控（仅进程生命周期首次注入，先于任何 umount2）：ColorOS 等 ROM 的应用
    命名空间可能尚未建立 /storage/emulated 条目且 /storage tmpfs 只读——旧实现此处
    mkdir_recursive 触发 EROFS 降级。现改为等待 vold 完成装配：5ms 步进（旧实现
@@ -939,7 +953,8 @@ static int do_combined_mount(void* raw_args) {
     if (mount(source, target, nullptr, MS_BIND | MS_REC, nullptr) != 0) {
         int err = errno;
         SEG_MARK(NSP_SEG_BIND);
-        if (combined_mount_is_quiet(args)) {
+        /* 只有暂态 errno 才随通道降级：EPERM/EACCES 这类重试也收敛不了，必须 loud */
+        if (combined_mount_fail_is_quiet(args, err)) {
             LOG_DBG("[%s] 合并挂载暂缓: mount(src=%s, tgt=%s) errno=%d (%s)", pkg, source, target,
                     err, strerror(err));
         } else {
@@ -954,7 +969,8 @@ static int do_combined_mount(void* raw_args) {
         /* 回滚：本函数前面已经卸载了 backup 与 target 下的子挂载以及 target 本身，
            挂载再失败就把应用留在"裸"状态（连 /storage/emulated 都没有，直到进程
            重启或重试成功）。用应用 ns 内始终存活的族根重新 bind 出原生视图。 */
-        ns_rollback_to_family_root(pkg, target, args->app_uid, combined_mount_is_quiet(args));
+        ns_rollback_to_family_root(pkg, target, args->app_uid,
+                                   combined_mount_fail_is_quiet(args, err));
         return err;
     }
     SEG_MARK(NSP_SEG_BIND);

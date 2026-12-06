@@ -657,12 +657,18 @@ static bool ipc_verify_app_identity(pid_t peer_pid, uid_t peer_uid, const char* 
        宁可拒绝一次合法请求，也不让伪造包名落进 uid.map）。 */
     char cmdline[256] = {0};
     if (!proc_get_cmdline((pid_t)pid, cmdline, sizeof cmdline)) {
-        LOG_WRN("IPC: 拒绝无法读取 cmdline 的请求（pid=%d）", pid);
+        unsigned folded = 0;
+        if (nsp_log_gate(&bad_request_gate, nullptr, 60, &folded))
+            LOG_WRN("IPC: 拒绝无法读取 cmdline 的请求（pid=%d，60s 内同因已折叠 %u 次）", pid,
+                    folded);
         return false;
     }
     if (!ipc_pkg_matches_cmdline(cmdline, pkg)) {
-        LOG_WRN("IPC: 拒绝包名与进程不符的请求（自报 %s，/proc/%d cmdline=%s）", pkg, pid,
-                cmdline);
+        unsigned folded = 0;
+        if (nsp_log_gate(&bad_request_gate, nullptr, 60, &folded))
+            LOG_WRN("IPC: 拒绝包名与进程不符的请求（自报 %s，/proc/%d cmdline=%s，60s 内同因"
+                    "已折叠 %u 次）",
+                    pkg, pid, cmdline, folded);
         return false;
     }
     return true;
