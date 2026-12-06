@@ -61,19 +61,28 @@ static void mi_reset(void) {
     g_mountinfo_open_count = 0;
 }
 
-static void mi_add(const char* dev, const char* mount_point) {
+static void mi_add_fs(const char* dev, const char* mount_point, const char* fstype,
+                       const char* source) {
     char line[512];
-    int n = snprintf(line, sizeof line, "600 599 %s / %s rw,nosuid shared:9 - fuse fuse_daemon rw\n",
-                     dev, mount_point);
+    int n = snprintf(line, sizeof line, "600 599 %s / %s rw,nosuid shared:9 - %s %s rw\n",
+                     dev, mount_point, fstype, source);
     if (n <= 0 || g_mountinfo_len + (size_t)n >= sizeof g_mountinfo) return;
     memcpy(g_mountinfo + g_mountinfo_len, line, (size_t)n);
     g_mountinfo_len += (size_t)n;
     g_mountinfo[g_mountinfo_len] = '\0';
 }
+static void mi_add(const char* dev, const char* mount_point) {
+    mi_add_fs(dev, mount_point, "fuse", "fuse_daemon");
+}
 
 /* ══════════════ 实际源码 ══════════════ */
 
-#include "mount_manager.c"
+/* 默认编仓库里的实现；MOUNT_MANAGER_SRC=<旧副本绝对路径> 时编旧副本，
+   用来证明新增契约在旧实现上必红（判别性）。 */
+#ifndef MOUNT_MANAGER_SRC
+#define MOUNT_MANAGER_SRC "mount_manager.c"
+#endif
+#include MOUNT_MANAGER_SRC
 
 /* ══════════════ 外部依赖的最小桩 ══════════════ */
 
@@ -345,7 +354,8 @@ int main(void) {
                                         (st.backup_has_fuse || st.backup_has_fuse_daemon),
           detail);
 
-    /* E3：超长行整行丢弃，不影响其后的目标行（畸形条目绝不能被当成挂载点） */
+    /* E3：丢过超长行 ⇒ 结论未知（返回 false），不能当成「没挂载」——被丢掉的那行
+       有可能正是目标行，交回「确定没挂」会让调用方在活着的视图上再挂一层 */
     mi_reset();
     mi_add("0:364", "/mnt/nsp_global");
     {
@@ -359,7 +369,31 @@ int main(void) {
     mi_add("0:364", TARGET);
     ok = read_mount_state((int)getpid(), TARGET, "", &st);
     snprintf(detail, sizeof detail, "ok=%d mounted=%d", ok ? 1 : 0, st.target_is_mounted ? 1 : 0);
-    check("E3_overlong_line_dropped_target_still_found", ok && st.target_is_mounted, detail);
+    check("E3_truncated_line_makes_result_unknown", !ok, detail);
+
+    /* E4：同一 mount_point 有多行 = 叠加挂载，只有**最上层（最后一条）**算数。
+       下层是我们的视图（dev 与源一致）、上层被原生挂载盖住时，路径解析到的不是
+       项目视图——判成「视图还在」会跳过挂载，规则随之被绕过。 */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add_fs("0:364", TARGET, "tmpfs", "tmpfs"); /* 下层：dev 指纹像我们的视图 */
+    mi_add_fs("0:999", TARGET, "tmpfs", "tmpfs"); /* 上层：原生，遮住下层 */
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E4_shadowed_view_is_not_ours", ok && st.target_is_mounted && !st.target_has_fuse, detail);
+
+    /* E4b：反序——项目视图在最上层（mountinfo 按创建顺序，后来者在上） */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add_fs("0:999", TARGET, "tmpfs", "tmpfs");
+    mi_add_fs("0:364", TARGET, "tmpfs", "tmpfs");
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d unverified=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0,
+             st.target_fuse_unverified ? 1 : 0);
+    check("E4b_topmost_dev_fingerprint_wins",
+          ok && st.target_is_mounted && st.target_has_fuse && st.target_fuse_unverified, detail);
 
     printf(g_fail == 0 ? "===== mount state read driver: all cases passed =====\n"
                        : "===== mount state read driver: %d case(s) failed =====\n",

@@ -60,6 +60,9 @@ def run_driver():
             "-I", str(ROOT / "include"),
             "-I", str(ROOT / "src" / "core"),
             "-I", str(ROOT / "src" / "injector"),
+            # 驱动整体 #include 这份源码：不给这个宏它就退回默认的相对路径，
+            # MOUNT_MANAGER_SRC 只影响文本契约、行为用例仍跑新实现（假绿）
+            f'-DMOUNT_MANAGER_SRC="{MOUNT_MANAGER}"',
             str(DRIVER),
             str(ROOT / "src" / "core" / "nsp_util.c"),
             "-o", str(exe),
@@ -108,7 +111,14 @@ def run_contracts():
     # 指纹，不再像旧实现那样先扫一遍找全局源的 dev、再扫第二遍找目标
     failures += check("Q1_state_read_uses_public_scanner",
                       state.count("nsp_mountinfo_scan(") == 1)
-    failures += check("Q2_read_failure_is_unknown", "< 0) return false;" in state)
+    # 读取失败与「丢过超长行」都必须是未知：前者 <0，后者 stats.truncated，
+    # 两者都落到同一处 return false（当成「没挂载」会让调用方在活视图上再挂一层）
+    scan_at = state.find("nsp_mountinfo_scan(")
+    fail_at = state.find("return false;", scan_at) if scan_at >= 0 else -1
+    guarded = state[scan_at:fail_at] if scan_at >= 0 and fail_at > scan_at else ""
+    failures += check("Q2_read_failure_is_unknown",
+                      scan_at >= 0 and fail_at > scan_at and "< 0" in guarded and
+                      "truncated" in guarded)
     # 只扫代码：注释里为了说明历史会提到被删掉的写法，别把它判成复活
     state_code = re.sub(r"/\*.*?\*/", "", state, flags=re.S)
     state_code = re.sub(r"//[^\n]*", "", state_code)
@@ -116,7 +126,6 @@ def run_contracts():
                       "sscanf(" not in state_code and "read_file_dynamic" not in state_code and
                       "fast_strstr(" not in state_code)
     memset_at = state.find("memset(st, 0, sizeof(*st));")
-    fail_at = state.find("< 0) return false;")
     failures += check("Q3_state_is_cleared_before_any_failure", 0 <= memset_at < fail_at)
     failures += check("Q4_state_read_has_no_fixed_capacity",
                       "NS_MOUNTINFO_MAX" not in mm)

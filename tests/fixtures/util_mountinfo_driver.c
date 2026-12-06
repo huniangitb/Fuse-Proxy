@@ -96,7 +96,7 @@ int main(int argc, char** argv) {
     const char* pre1[1] = {"/data/media"};
     memset(&c, 0, sizeof c);
     c.stop_at = -1;
-    n = nsp_mountinfo_scan_file(path, pre1, 1, collect_cb, &c, NULL);
+    n = nsp_mountinfo_scan_file(path, pre1, 1, collect_cb, &c, &st);
     check("A5_prefilter_subtree", n == 2 && c.n == 2, "父路径命中两行");
     /* 预筛挡掉的行仍计入 lines，只不进 candidates——诊断输出靠这个区分
        「命名空间条目多」与「预筛失效」 */

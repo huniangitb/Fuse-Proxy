@@ -32,8 +32,9 @@ def main():
         command = cc + shlex.split(os.environ.get("CFLAGS", "")) + [
             "-std=c23", "-O1", "-Wall", "-Wextra", "-D_GNU_SOURCE",
             "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections", "-pthread",
-            # 回退扫描走公共扫描器（自己 fopen mountinfo）：读取缝用 --wrap=fopen
-            "-Wl,--wrap=fopen",
+            # 回退扫描走公共扫描器（自己 fopen mountinfo）：读取缝用 --wrap=fopen；
+            # 旧实现经 read_file_dynamic 走 open(2)，故同时 --wrap=open 让新旧同数据
+            "-Wl,--wrap=fopen", "-Wl,--wrap=open",
             "-I", str(ROOT / "include"), "-I", str(ROOT / "src/core"),
             "-I", str(ROOT / "src/injector"),
             f'-DMOUNT_MANAGER_SRC="{SOURCE}"', f"-DSUBMOUNT_LEGACY_HELPER={int(legacy)}",

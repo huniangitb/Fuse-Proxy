@@ -137,14 +137,19 @@ bool is_project_fuse_cached(int pid, const char* target_path) {
     return mnt.target_has_fuse || mnt.target_has_fuse_daemon;
 }
 
-/* 整文件回退扫描的收集状态（见 read_mount_state 里的注释）。 */
+/* 整文件回退扫描的收集状态（见 read_mount_state 里的注释）。
+   target/backup 的结论**只保留最后一条匹配行**：mountinfo 按挂载创建顺序排列，
+   同一 mount_point 出现多行就是叠加挂载，后来者在上——路径解析到的是最上层那条，
+   也正是 statx 快路径看到的那个 dev。所以这里逐行覆盖而不是逐行 OR：旧实现把
+   被上层遮住的挂载也算成「项目视图」，结果在「先 bind 后被别的挂载盖住」的路径上
+   会把原生视图当成自己的视图而跳过挂载（规则被绕过）。 */
 struct MntProbeCtx {
     const char* target;
     const char* backup; /* 可为 NULL / ""：表示不关心备份点 */
     const char* src;    /* 全局 FUSE 源挂载点，可为 NULL */
     char src_dev[64];
     bool src_seen;
-    char t_dev[64]; /* target 首个匹配行的 dev，供扫描后与源指纹比对 */
+    char t_dev[64]; /* target 最上层（最后一条）匹配行的 dev，扫描后与源指纹比对 */
     bool t_seen, t_fuse, t_fuse_daemon;
     bool b_seen, b_fuse, b_fuse_daemon;
 };
@@ -163,20 +168,20 @@ static int mnt_probe_cb(const NspMountLine* ln, void* vctx) {
     const bool fuse = strstr(ln->fstype, "fuse.fuse_daemon") != nullptr;
     const bool fuse_daemon = fuse || strstr(ln->fstype, "fuse_daemon") != nullptr ||
                              strstr(ln->source, "fuse_daemon") != nullptr;
+    /* 覆盖而不是 OR：后面的行是更上层的挂载（见结构体注释）。这里不能提前收工，
+       否则第一条匹配行会被当成最上层那条。 */
     if (is_target) {
-        if (!c->t_seen) snprintf(c->t_dev, sizeof c->t_dev, "%s", ln->dev);
+        snprintf(c->t_dev, sizeof c->t_dev, "%s", ln->dev);
         c->t_seen = true;
-        c->t_fuse = c->t_fuse || fuse;
-        c->t_fuse_daemon = c->t_fuse_daemon || fuse_daemon;
+        c->t_fuse = fuse;
+        c->t_fuse_daemon = fuse_daemon;
     }
     if (is_backup) {
         c->b_seen = true;
-        c->b_fuse = c->b_fuse || fuse;
-        c->b_fuse_daemon = c->b_fuse_daemon || fuse_daemon;
+        c->b_fuse = fuse;
+        c->b_fuse_daemon = fuse_daemon;
     }
-    /* 两处结论都定了、且源指纹不可能再改变结论时才提前收工（省掉剩下的解析） */
-    const bool src_done = c->src_seen || !c->src || !c->src[0];
-    return (c->t_seen && c->b_seen && src_done) ? 1 : 0;
+    return 0;
 }
 static bool read_mount_state(int pid, const char* target, const char* backup, MountState* st) {
     memset(st, 0, sizeof(*st));
@@ -233,11 +238,14 @@ static bool read_mount_state(int pid, const char* target, const char* backup, Mo
     prefixes[npre++] = target;
     if (backup && backup[0]) prefixes[npre++] = backup;
     if (src && src[0]) prefixes[npre++] = src;
-    /* 打开失败 = 结论未知：调用方据返回值决定要不要动手，绝不能当成「没挂载」 */
-    if (nsp_mountinfo_scan(pid, prefixes, npre, mnt_probe_cb, &c, nullptr) < 0) return false;
+    /* 打开失败或丢过超长行 = 结论未知：调用方据返回值决定要不要动手，绝不能当成
+       「没挂载」（见 include/nsp_util.h 的 NspMountStats 契约） */
+    NspMountStats raw;
+    if (nsp_mountinfo_scan(pid, prefixes, npre, mnt_probe_cb, &c, &raw) < 0 || raw.truncated)
+        return false;
     /* dev 指纹比对：全局替换的共享传播视图 fstype 不含 fuse_daemon，只有 dev
-       （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。mountinfo
-       按挂载创建顺序排列，源一般排在目标之前；万一排在后面，这里补比一次 */
+       （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。t_dev 是
+       target 最上层那条的 dev，src_dev 在整份文件扫完后才保证就位，故放在这里比 */
     const bool dev_ours = c.src_seen && c.src_dev[0] && strcmp(c.t_dev, c.src_dev) == 0;
     if (c.t_seen) {
         st->target_is_mounted = true;
