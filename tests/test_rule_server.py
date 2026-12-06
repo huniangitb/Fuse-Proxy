@@ -9,6 +9,7 @@
 - REMOVE 按 (类型, 索引) 删除
 - SET 设置开关 ON/OFF
 - STATUS / QUIT
+- 读循环总预算：drip 客户端（每 400ms 一字节、不发换行）不得独占事件循环
 
 前置：GNU 构建产物 build_gnu/rule_server（可用 RULE_SERVER 环境变量覆盖路径）。
 测试使用 --config-dir 指向临时目录，抽象套接字名带 PID 后缀避免与真实服务冲突。
@@ -25,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -1508,6 +1510,52 @@ def check(proc, sock_name, conf_dir):
     else:
         print("  (跳过 SERVICE 启停控制：bin 目录无 log_monitor)")
         GAPS.append("SERVICE 启停控制（bin 目录无 log_monitor）")
+
+    # ---- D：读循环总预算（drip 客户端不得独占唯一事件循环） ----
+    # 判别点：旧实现只靠单次 read 的 500ms 超时。客户端每 400ms 发一个字节、始终
+    # 不发换行，就能把唯一的事件循环按在 handle_client 里——别的连接（log_ctl 与
+    # 规则编辑）全在排队。这里要求同期的 PING 在预算内被受理，且 drip 连接被收掉。
+    drip_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    drip_sock.settimeout(5.0)
+    drip_sock.connect(abstract_sockaddr(sock_name))
+    stop_drip = threading.Event()
+
+    def drip():
+        while not stop_drip.is_set():
+            try:
+                drip_sock.sendall(b" ")
+            except OSError:
+                return
+            stop_drip.wait(0.4)
+
+    th = threading.Thread(target=drip, daemon=True)
+    th.start()
+    time.sleep(0.5)
+    t0 = time.time()
+    rd = {}
+    try:
+        rd = send_cmd(proc, sock_name, {"cmd": "PING"}, timeout=3.0)
+        served = rd.get("status") == "ok" and (rd.get("data") or {}).get("pong") is True
+    except (OSError, socket.timeout, ValueError):
+        served = False
+    latency = time.time() - t0
+    stop_drip.set()
+    th.join(timeout=1.0)
+    expect("D1 drip 期间其它连接仍在预算内被受理", served and latency < 3.0,
+           f"latency={latency:.2f}s resp={rd}")
+    drip_sock.settimeout(3.0)
+    closed = False
+    try:
+        while True:
+            if drip_sock.recv(4096) == b"":
+                closed = True
+                break
+    except socket.timeout:
+        closed = False
+    except OSError:
+        closed = True
+    drip_sock.close()
+    expect("D2 超预算的 drip 连接被收掉", closed, "连接仍开着")
 
     # ---- B2：对端鉴权（高危命令白名单） ----
     # 另起一个**未配置 NSP_TRUSTED_UIDS** 的实例：本测试进程（非 root）对它的

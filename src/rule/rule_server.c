@@ -49,6 +49,11 @@
 #define RULE_VERSION "1.0.0"
 #define MAX_REQ_LEN  8192
 #define MAX_LINE     2048
+/* 单次读写超时与整条请求的总预算。正常请求是一行 JSON、一次 read 就够，2000ms
+   已远超任何正常客户端；只靠「单次 500ms」挡不住 drip 客户端——每 400ms 发一
+   字节就能把唯一的事件循环拖上几十分钟，期间的 log_ctl 与规则编辑全在排队。 */
+#define REQ_IO_TIMEOUT_MS   500
+#define REQ_TOTAL_BUDGET_MS 2000
 
 /* 可被命令行覆盖的运行参数（--config-dir / --socket） */
 static char g_config_dir[PATH_MAX] = CONFIG_DIR;
@@ -3675,17 +3680,33 @@ static void handle_client(int client_fd) {
     uid_t peer_uid = (uid_t)-1;
     if (nsp_peer_cred(client_fd, NULL, &peer_uid, NULL) != 0) peer_uid = (uid_t)-1;
 
-    /* 500ms 读写超时，防止异常客户端挂起 */
-    struct timeval tv = {.tv_sec = 0, .tv_usec = 500000};
-    setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    /* 写超时 500ms；读的每次超时在循环里按剩余预算动态收紧 */
+    struct timeval tv = {.tv_sec = 0, .tv_usec = REQ_IO_TIMEOUT_MS * 1000};
     setsockopt(client_fd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     /* 循环读取完整请求行（至换行 / EOF / 缓冲上限），防止单次 read 截断；
-       请求超过 MAX_REQ_LEN 仍未结束 → 明确拒绝，不截断后误解析 */
+       请求超过 MAX_REQ_LEN 仍未结束 → 明确拒绝，不截断后误解析。
+       读完与否都受总预算约束：超预算即按超时收尾，不把半截请求交给 dispatch。 */
     char buf[MAX_REQ_LEN + 1] = {0};
     size_t total = 0;
     bool too_long = false;
+    bool timed_out = false;
+    struct timespec t0;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
     while (total < MAX_REQ_LEN) {
+        struct timespec now;
+        clock_gettime(CLOCK_MONOTONIC, &now);
+        long long used = (long long)(now.tv_sec - t0.tv_sec) * 1000 +
+                         (now.tv_nsec - t0.tv_nsec) / 1000000;
+        long long left = REQ_TOTAL_BUDGET_MS - used;
+        if (left <= 0) {
+            timed_out = true;
+            break;
+        }
+        struct timeval rtv = {
+            .tv_sec = 0,
+            .tv_usec = (suseconds_t)((left < REQ_IO_TIMEOUT_MS ? left : REQ_IO_TIMEOUT_MS) * 1000)};
+        setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &rtv, sizeof(rtv));
         ssize_t n = read(client_fd, buf + total, MAX_REQ_LEN - total);
         if (n < 0) {
             if (errno == EINTR) continue;
@@ -3694,6 +3715,12 @@ static void handle_client(int client_fd) {
         if (n == 0) break; /* EOF（客户端 shutdown 写端） */
         total += (size_t)n;
         if (memchr(buf + total - (size_t)n, '\n', (size_t)n) != NULL) break; /* 已含行尾 */
+    }
+    if (timed_out) {
+        LOG_WRN("请求读取超时: peer_uid=%u 预算=%dms 已读=%zu", (unsigned)peer_uid,
+                REQ_TOTAL_BUDGET_MS, total);
+        close(client_fd);
+        return;
     }
     if (total == 0) {
         close(client_fd);
