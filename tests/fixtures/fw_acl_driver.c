@@ -395,6 +395,9 @@ int main(void) {
     expect_cls("/0/Android/data/com.other.app/files/a.db", NSP_PATH_OWNED, "com.other.app");
     expect_cls("/0/Android/obb/com.other.app", NSP_PATH_OWNED, "com.other.app");
     expect_cls("/0/Android/media/com.other.app", NSP_PATH_ANDROID_MEDIA, "com.other.app");
+    /* 包目录里的条目归应用自己管：改名限制只到包目录这一层 */
+    expect_cls("/0/Android/media/com.other.app/a.mp3", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/media/com.other.app/sub/x.m4a", NSP_PATH_NORMAL, "");
     expect_cls("/0/Android/data/.nomedia", NSP_PATH_NORMAL, "");
 
     /* ---- A2. 折叠分类：内核对 /data/media 整棵树做 casefold（UTF8_NFDICF：
@@ -627,6 +630,15 @@ int main(void) {
              mkdecide("/0/Android/media", NSP_ACL_OP_RENAME_SRC, "com.mine", false, true, true, 0,
                       true),
              NSP_ACL_DENY_EPERM);
+    expect_v("media 包目录 rename → EPERM",
+             mkdecide("/0/Android/media/com.other.app", NSP_ACL_OP_RENAME_SRC, "com.mine", false,
+                      true, true, 0, true),
+             NSP_ACL_DENY_EPERM);
+    /* 应用自己 tmp→rename 落盘：包目录里的条目改名必须过 */
+    expect_v("media 包目录内条目 rename → ALLOW",
+             mkdecide("/0/Android/media/com.other.app/a.mp3", NSP_ACL_OP_RENAME_SRC, "com.mine",
+                      false, true, true, 0, false),
+             NSP_ACL_ALLOW);
 
     /* ---- F. 顶层条目结构规则（AOSP isDirAccessAllowedForFuse）---- */
     expect_v("建默认目录（/DCIM）→ ALLOW",
