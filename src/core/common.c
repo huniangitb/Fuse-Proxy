@@ -298,9 +298,7 @@ static const char* const k_private_trees[] = {"/Android/data", "/Android/obb",
 /* sub 是否正好落在根层三棵私有树之一（相等或以 '/' 接续）。同名深层目录不算。 */
 static bool private_tree_prefix(const char* sub) {
     for (size_t i = 0; i < sizeof(k_private_trees) / sizeof(k_private_trees[0]); i++) {
-        size_t tlen = strlen(k_private_trees[i]);
-        if (strncmp(sub, k_private_trees[i], tlen) == 0 && (sub[tlen] == '\0' || sub[tlen] == '/'))
-            return true;
+        if (nsp_path_under_or_eq(sub, k_private_trees[i])) return true;
     }
     return false;
 }

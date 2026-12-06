@@ -95,6 +95,15 @@ void nsp_set_thread_name(const char* name);
 void nsp_app_rule_dir(const char* config_dir, int uid, char* out, size_t sz);
 void nsp_app_rule_path(const char* config_dir, int uid, const char* pkg, char* out, size_t sz);
 
+/* ---- 路径前缀判定（唯一实现）----
+ *
+ * path 是否落在 prefix 之下（含相等；prefix == "/" 覆盖一切）。边界必须是
+ * '/' 或串尾：收敛前这类手写副本散在 10 处、口径已经漂移——log_monitor 的
+ * 监控忽略规则只比 strlen 前缀，于是 /x/Documents2 也命中 /x/Documents
+ * （真把该记的 IO 事件吃掉了）；mount_manager 的 overlap 版、fw_rules 的
+ * backing 版、path_vars 的 root 版则各自带边界。统一后一律带边界。 */
+bool nsp_path_under_or_eq(const char* path, const char* prefix);
+
 /* 目录名是否属于 App-rules 家族（"App-rules" 或 "App-rules-<uid>"）：
  * 各目录扫描点（log_ctl/rule_server/config_publisher）共用，避免字面量漂移 */
 bool nsp_is_app_rules_dirname(const char* name);

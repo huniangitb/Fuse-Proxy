@@ -71,6 +71,17 @@ SUITE_MAP = [
      ("nsp_proc_pid_name", "nsp_proc_status_int"),
      "/proc 名字与 status 字段解析(nsp_util) / 口径 + 旧口径判别性对照"),
 
+    # ── 路径前缀判定（nsp_path_under_or_eq）──
+    # 收敛前约 10 份手写副本，口径已漂移：log_monitor 的 IO 忽略规则只比 strlen
+    # 前缀（忽略 /x/Documents 会把 /x/Documents2 的事件一起吃掉），ns_mountinfo
+    # 自己缓存 blen 让 base=="/" 判成「不匹配任何子路径」。改动点分散在 config/
+    # core/injector/daemon/log/rule，所以只挂源码名会让改哪个文件都漏跑。
+    (("test_util_path.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/log/log_monitor.c",
+      "src/injector/mount_manager.c", "src/injector/ns_mountinfo.c"),
+     ("nsp_path_under_or_eq",),
+     "路径前缀判定(nsp_util) / 口径 + 旧口径判别性对照"),
+
     # ── AGENTS.md 映射表 ──
     # ── 访问控制判定表（fw_acl.c）：AOSP 语义的唯一执行点 ──
     # 直编 fw_acl.c + 纯逻辑驱动（桩掉 uid→包名/特权/隔离开关三个事实源），
@@ -701,6 +712,7 @@ LAYERS = {
         (
             "test_docs_sync.py",
             "test_util_proc.py",
+            "test_util_path.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -956,6 +968,7 @@ def layer_suites(layers):
 PARALLEL_SAFE = frozenset({
     "test_docs_sync.py",          # 纯静态读文件（文档/台账一致性），无子进程/无挂载
     "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
+    "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

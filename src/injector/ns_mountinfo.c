@@ -174,7 +174,6 @@ int ns_scan_mountinfo_prefixed(int pid, const char* const* prefixes, int nprefix
    「不含自身 / 严格子路径 / 容量触顶拒截断 / 超长跳过」判定完全同源。 */
 struct NsCollectCtx {
     const char* base;
-    size_t blen;
     char (*out)[NS_MOUNT_PATH_MAX];
     int max;
     int n;
@@ -186,7 +185,9 @@ struct NsCollectCtx {
 static int ns_collect_apply(struct NsCollectCtx* c, const char* mp) {
     if (c->full) return 1;
     if (strcmp(mp, c->base) == 0) return 0; /* 不含自身 */
-    if (strncmp(mp, c->base, c->blen) != 0 || mp[c->blen] != '/') return 0;
+    /* 严格子路径判定走公共出口：旧写法把 base=="/" 判成"不匹配任何子路径"，
+       与 mount_manager 的 overlap 版口径不一致 */
+    if (!nsp_path_under_or_eq(mp, c->base)) return 0;
     if (c->n >= c->max) {
         LOG_WRN("%s: %s 下匹配挂载点达到 %d 上限，拒绝静默截断", c->who, c->base, c->max);
         c->full = true;
@@ -210,7 +211,6 @@ int ns_collect_mounts_under_pid(int pid, const char* base, char (*out)[NS_MOUNT_
                                 int max, const char* who) {
     if (!base || !out || max <= 0) return 0;
     struct NsCollectCtx c = {.base = base,
-                             .blen = strlen(base),
                              .out = out,
                              .max = max,
                              .who = who ? who : "收集挂载点"};
@@ -255,7 +255,6 @@ int ns_collect_mounts_multi(int pid, NsCollectTarget* targets, int ntargets) {
             continue;
         }
         ctx[i] = (struct NsCollectCtx){.base = g->base,
-                                       .blen = strlen(g->base),
                                        .out = g->out,
                                        .max = g->max,
                                        .who = g->who ? g->who : "收集挂载点"};

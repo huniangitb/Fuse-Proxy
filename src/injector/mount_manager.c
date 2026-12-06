@@ -4,6 +4,7 @@
 #include "mount_manager.h"
 #include "ns_utils.h"
 #include "config_parser.h"
+#include "nsp_util.h" /* nsp_path_under_or_eq */
 #include "inject_target.h"
 #include "injector.h"
 #include "data_gate.h"
@@ -261,11 +262,9 @@ static bool read_mount_state(int pid, const char* target, const char* backup, Mo
     return true;
 }
 
+/* 两条前缀是否互为祖先（含相等、含 "/" 覆盖一切）：一个方向落在另一个之下即可 */
 static bool path_prefix_overlap(const char* a, const char* b) {
-    if ((strcmp(a, "/") == 0 && b[0] == '/') || (strcmp(b, "/") == 0 && a[0] == '/')) return true;
-    size_t alen = strlen(a), blen = strlen(b), minlen = alen < blen ? alen : blen;
-    if (strncmp(a, b, minlen) != 0) return false;
-    return (a[minlen] == '/' || a[minlen] == '\0') && (b[minlen] == '/' || b[minlen] == '\0');
+    return nsp_path_under_or_eq(a, b) || nsp_path_under_or_eq(b, a);
 }
 
 static bool submount_conflicts_with_rules_locked(const AppConfig* cfg, const AppConfig* category,

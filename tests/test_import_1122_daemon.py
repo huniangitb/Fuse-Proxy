@@ -59,6 +59,7 @@ def main():
     with tempfile.TemporaryDirectory(prefix="nsp_import_1122_") as tmp:
         tmp = Path(tmp)
         driver, common, exe = tmp / "driver.c", tmp / "common.o", tmp / "driver"
+        util = tmp / "nsp_util.o"
         driver.write_text(fixture.replace("/* ACTUAL_FUNCTIONS */", source))
         flags = ["-std=c23", "-O1", "-Wall", "-Wextra", "-Werror", "-ffunction-sections",
                  "-fdata-sections", "-I" + str(ROOT / "include")]
@@ -68,7 +69,12 @@ def main():
                  str(ROOT / "src/core/common.c"), "-o", str(common)], 30)
         if rc:
             return rc
-        rc = run(cc + flags + [str(driver), str(common), "-pthread", "-Wl,--gc-sections",
+        # common.c 的路径前缀判定已收敛到 nsp_util.c（private_tree_prefix 调
+        # nsp_path_under_or_eq），缺这个 TU 就链接失败。
+        rc = run(cc + flags + ["-c", str(ROOT / "src/core/nsp_util.c"), "-o", str(util)], 30)
+        if rc:
+            return rc
+        rc = run(cc + flags + [str(driver), str(common), str(util), "-pthread", "-Wl,--gc-sections",
                  "-Wl,--wrap=common_mkdir_within_storage", "-Wl,--wrap=access",
                  "-Wl,--wrap=open", "-Wl,--wrap=openat", "-Wl,--wrap=mkdirat",
                  "-Wl,--wrap=fchown", "-Wl,--wrap=fchmod", "-o", str(exe)], 30)

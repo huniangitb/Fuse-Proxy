@@ -1657,9 +1657,7 @@ static bool path_within_config_dir(const char* path) {
     char real_dir[PATH_MAX], real_base[PATH_MAX];
     if (!realpath(dir, real_dir)) return true; /* 父目录不存在：无可穿越链接 */
     if (!realpath(g_config_dir, real_base)) return true;
-    size_t rlen = strlen(real_base);
-    if (strncmp(real_dir, real_base, rlen) != 0) return false;
-    return real_dir[rlen] == '\0' || real_dir[rlen] == '/';
+    return nsp_path_under_or_eq(real_dir, real_base);
 }
 
 /* 解析目标文件与作用域；返回 false 表示拼接结果越出配置根（拒绝操作）。

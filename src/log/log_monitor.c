@@ -1292,7 +1292,9 @@ static bool should_ignore_io(const char* line) {
                     break;
                 }
             } else {
-                if (strncmp(path_buf, rule->path_prefix, strlen(rule->path_prefix)) == 0) {
+                /* 前缀必须带边界（旧写法只比 strlen 前缀：忽略 /x/Documents 会把
+                   /x/Documents2 下的事件一起吃掉） */
+                if (nsp_path_under_or_eq(path_buf, rule->path_prefix)) {
                     ignore = true;
                     break;
                 }

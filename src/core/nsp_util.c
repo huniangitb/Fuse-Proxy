@@ -228,6 +228,14 @@ bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out) {
     return true;
 }
 
+bool nsp_path_under_or_eq(const char* path, const char* prefix) {
+    if (!path || !prefix || !path[0] || !prefix[0]) return false;
+    if (strcmp(prefix, "/") == 0) return true;
+    const size_t plen = strlen(prefix);
+    if (strncmp(path, prefix, plen) != 0) return false;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
 bool nsp_app_rules_dir_uid(const char* name, int* uid) {
     if (!name) return false;
     if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {

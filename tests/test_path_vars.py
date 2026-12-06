@@ -63,6 +63,12 @@ def main():
         if not os.path.exists(os.path.join(GPR, obj)):
             print(f"缺少构建对象 {obj}，请先 ninja -C build_gnu", file=sys.stderr)
             return 1
+    # nsp_util.c 编成静态库（不是 global_replace_ctl 的直接对象）：
+    # path_vars.c 的根前缀判定走 nsp_path_under_or_eq，缺它链接失败。
+    util_obj = os.path.join(BUILD, "libnsp_util.a.p", "src_core_nsp_util.c.o")
+    if not os.path.exists(util_obj):
+        print(f"缺少构建对象 {util_obj}，请先 ninja -C build_gnu", file=sys.stderr)
+        return 1
     tmpdir = tempfile.mkdtemp(prefix="pv_test_")
     src = os.path.join(tmpdir, "pv_test.c")
     exe = os.path.join(tmpdir, "pv_test")
@@ -70,7 +76,7 @@ def main():
         f.write(C_SRC)
     objs = " ".join(os.path.join(GPR, o) for o in
                     ("src_config_path_vars.c.o", "src_config_config_parser.c.o",
-                     "src_core_common.c.o", "src_core_path_trie.c.o"))
+                     "src_core_common.c.o", "src_core_path_trie.c.o")) + " " + util_obj
     cc = subprocess.run(
         f"cc -o {exe} {src} -I {ROOT}/include -I {ROOT}/src {objs} -pthread",
         shell=True, capture_output=True, text=True)
