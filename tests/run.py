@@ -264,6 +264,31 @@ SUITE_MAP = [
       "NS_BACKUP_UNKNOWN", "ns_family_root_quick_replaced"),
      "mountinfo 读取容量语义 / 未知态不降级为未挂载"),
 
+    # ── 全局替换对账的判定表（include/grepl_gate.h + src/injector/grepl_gate.c）──
+    # 对账每秒 tick 一次，但「这一轮该做什么」只是几个观测事实的函数：源在不在、族根
+    # 在不在、系统视图还在不在、备份能不能用。旧实现只有两条出路（能替换就替换，其余
+    # 一律退避重试），于是「视图丢了」与「开机早期 vold 还没建卷」同一条处置：安静地
+    # 等，等到进程重启为止。现在源不可用单独一档（重建 FUSE），族根为零时按「有没有
+    # 曾经存在的痕迹」区分「还没建」与「丢了」，丢了且备份可用就按备份重建族根。
+    (("test_grepl_gate.py",),
+     ("src/injector/grepl_gate.c", "include/grepl_gate.h",
+      "tests/fixtures/grepl_gate_driver.c", "tests/fixtures/grepl_gate_legacy.c"),
+     ("grepl_decide", "grepl_reason_name", "GREPL_ACT_RESTORE", "GREPL_ACT_REBUILD_FUSE",
+      "NS_GREPL_RC_SRC_GONE"),
+     "全局替换对账判定表 / 视图丢失自愈与启动早期区分"),
+
+    # ── 存储就绪门（include/data_gate.h + src/injector/data_gate.c）──
+    # injector 在开机早期就接管应用存储视图，而 /data 的解密与挂载属于 vold 的另一条
+    # 时间线。两条线错开时替上去的视图背后是打不开的树：应用看到「存储里什么都没有」，
+    # 也没有任何报错让它自己重试。判据要求「读不到不当锁」——把读不到当成未就绪，会让
+    # 属性名与预期不符的 ROM 上的 injector 永久停摆，比空视图更糟。
+    (("test_data_gate.py",),
+     ("src/injector/data_gate.c", "include/data_gate.h",
+      "tests/fixtures/data_gate_driver.c", "tests/fixtures/data_gate_legacy.c"),
+     ("nsp_data_gate_decide", "nsp_data_why_name", "NSP_DATA_FACT_UNKNOWN",
+      "NSP_DATA_WHY_VOLD", "nsp_data_gate_ready"),
+     "存储就绪判定表（vold/CE/存储根/启动完成，未知不当锁）与四处接线契约"),
+
     # ── 事件通道归属（fw_events.c + fuse_daemon.c + nsp_events_status.c + log_ctl.c）──
     # nsp_fs_events / nsp_fs_query 是抽象 UDS，名字唯一：全局实例与媒体实例都曾尝试
     # bind，归属由启动竞态决定，输的那条实例的应用事件一条也发不出去，外部只表现为
@@ -719,6 +744,8 @@ LAYERS = {
             "test_ns_mnt_wait.py",
             "test_ns_timeout_reap.py",
             "test_grepl_status_fast.py",
+            "test_grepl_gate.py",
+            "test_data_gate.py",
             "test_events_owner.py",
             "test_crash_tail.py",
             "test_log_ctl_rules.py",
@@ -935,6 +962,7 @@ PARALLEL_SAFE = frozenset({
     "test_zygisk_post_wait.py",   # cc 直编 post_wait.h + 静态读源码，无挂载/无 daemon
     "test_grepl_status_fast.py",  # cc 直编 ns_mountinfo.c/ns_global_replace.c + --wrap 桩
                                   # stat/opendir/readdir/fopen，合成族目录，无挂载/无 daemon
+    "test_grepl_gate.py",         # cc 直编 grepl_gate.c 纯判定表 + 静态读源码，无挂载/无 daemon
     "test_events_owner.py",       # cc 直编 nsp_events_status.c + 只读 /proc 快照，不起 daemon
     "test_crash_tail.py",         # cc 直编 crash_tail.c 纯函数，无文件/无 daemon
     "test_crash_log.py",          # --crash-test 挂载前退出，日志只写 mkstemp 临时文件

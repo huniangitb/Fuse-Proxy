@@ -10,6 +10,9 @@
 #include "ns_utils.h"
 #include "ns_mnt_watch.h"
 #include "ns_mnt_wait.h"
+#include "ns_global_replace.h"
+#include "grepl_gate.h"
+#include "data_gate.h"
 #include "fast_pid.h"
 #include "inject_target.h"
 #include "reaped_managed.h"
@@ -74,6 +77,11 @@ static bool g_global_replace_scanned_once = false;
 #define GREPL_STEADY_EVENT  (-1) /* 稳态：等挂载表变化事件 */
 #define GREPL_RETRY_MIN_SEC 1
 #define GREPL_RETRY_MAX_SEC 30
+/* FUSE 未就绪时的复探节奏：此时不动任何挂载，但要维持一个自己会走的时钟，
+   让「就绪通知没到」这类情况仍然有下一次机会。 */
+#define GREPL_NOT_READY_SEC 5
+/* 视图不可用（源不在 / 族根丢了）时重建动作的最小间隔 */
+#define GREPL_HEAL_GAP_MS 30000
 /* 连续动挂载的观察窗口：替换自身也改挂载表，事件源会立刻回报自己的动作。
    只有「窗口内反复动挂载」才把最小间隔加倍——健康的单次替换（开机一次、
    vold 重挂一次、新用户出现一次）不该把间隔越推越大，否则紧随其后出现的
@@ -94,6 +102,22 @@ static int g_grepl_watch_fd = -1;
    复位时清掉，于是一次不可用只留一条 WRN + 一条回落 INFO。 */
 static bool g_grepl_watch_warned;
 static bool g_grepl_fallback_logged;
+/* 对账目标命名空间：默认 init（pid 1）。挂载表读出来才有族根，所以这个值跟着
+ * 观测走——pid 1 的挂载表里看不到族根时改用真能看到的那一个（见
+ * grepl_pick_ns_pid）。动手仍在 fork+setns 之后，读表不进命名空间。 */
+static int g_grepl_ns_pid = 1;
+/* 视图不可用时自愈的限频水位：重建 FUSE 会 kill 旧实例并重挂全部追踪应用，
+ * 比单次替换重得多，观测与执行之间的抖动不能把它变成循环。 */
+static int64_t g_grepl_heal_ms;
+/* 「这一轮为什么不动挂载」只报一次：持续状态按秒刷同一条是没有用的噪音，
+ * 换了理由（startup → no-backup 之类）才值得再报一条。 */
+static int g_grepl_why_logged = -1;
+/* 存储就绪门的理由水位，同一个理由只报一次（理由 = data_gate.h 的 NspDataWhy）。
+ * -1 表示门是开的：只有它从关到开的那一次值得在 INFO 里留一行。 */
+static int g_data_why_logged = -1;
+/* 第一次判定总会留一行，哪怕门当场就是开的：现场要能区分「这道门根本没接上」
+ * 与「接上了、当场就放行」——两者的日志在别的线索上看起来一模一样。 */
+static bool g_data_gate_logged_once;
 struct GlobalFuseInfo g_global_fuse = {.pid = 1,
                                        .fuse_pid = 0,
                                        .mnt_path = "/mnt/nsp_global",
@@ -1836,8 +1860,39 @@ static bool retry_mount_ns_ready(int pid, RetryMountIdentity* identity) {
     return true;
 }
 
+/* 存储就绪门：替换与重试都先问一句「存储能读了吗」。四个事实一起留在日志里——
+ * 现场只有这一行能区分「门没开」与「门开了但替换失败」。 */
+static bool data_gate_check(void) {
+    NspDataFacts facts;
+    nsp_data_gate_probe(0, &facts);
+    const NspDataDecision dec = nsp_data_gate_decide(&facts);
+    const int why = (int)dec.why;
+    if (!g_data_gate_logged_once) {
+        g_data_gate_logged_once = true;
+        LOG("存储就绪门: %s（boot=%d vold=%d ce=%d root=%d）", nsp_data_why_name(dec.why),
+            facts.boot_completed, facts.post_fs_data_done, facts.ce_unlocked,
+            facts.storage_root_readable);
+    }
+    if (!dec.ready) {
+        if (why != g_data_why_logged) {
+            g_data_why_logged = why;
+            LOG_DBG("存储就绪门: 未就绪（%s），推迟替换与挂载重试", nsp_data_why_name(dec.why));
+        }
+        return false;
+    }
+    if (g_data_why_logged >= 0) {
+        g_data_why_logged = -1;
+        LOG("存储就绪门: 已就绪（%s），恢复替换与挂载重试", nsp_data_why_name(dec.why));
+    }
+    return true;
+}
+
 static void retry_pending_mounts(void) {
     if (!g_fuse_ready) return;
+    /* 存储未就绪时连条目都不取：nsp_retry_next 会给取出的条目累加尝试次数，
+       门关着的这段时间空转会把 NSP_RETRY_MAX_ATTEMPTS 次预算耗光，等门放开时
+       应用已经处在「重试耗尽、保持原生视图」的收尾状态，再也不会被挂上。 */
+    if (!data_gate_check()) return;
     if (g_retry_defer_ms > 0) {
         if (nsp_retry_now_ms() < g_retry_defer_ms) return;
         g_retry_defer_ms = 0;
@@ -1942,7 +1997,7 @@ static void retry_pending_mounts(void) {
    取不到只告警一次，g_grepl_watch_fd 保持 -1（对账退回 GREPL_STEADY_SEC 周期）。 */
 static void grepl_watch_arm(void) {
     if (g_grepl_watch_fd >= 0 || g_epoll_fd < 0) return;
-    int fd = ns_mnt_watch_open(g_global_fuse.pid);
+    int fd = ns_mnt_watch_open(g_grepl_ns_pid);
     if (fd < 0) {
         if (!g_grepl_watch_warned) {
             g_grepl_watch_warned = true;
@@ -1966,7 +2021,7 @@ static void grepl_watch_arm(void) {
     g_grepl_watch_fd = fd;
     g_grepl_watch_warned = false;  /* 事件源回来了：下次再坏值得重新报一条 */
     g_grepl_fallback_logged = false;
-    LOG_DBG("全局替换对账: 挂载表变化事件源就绪(/proc/%d/mountinfo)", g_global_fuse.pid);
+    LOG_DBG("全局替换对账: 挂载表变化事件源就绪(/proc/%d/mountinfo)", g_grepl_ns_pid);
 }
 
 /* 记账复位：FUSE 重建或注入方法切换后按「什么都没做过」重新开始，别让上一轮攒下的
@@ -1978,18 +2033,117 @@ static void grepl_reconcile_reset(void) {
     g_grepl_last_replace_ms = 0;
     g_grepl_churn_n = 0;
     g_grepl_churn_pos = 0;
+    g_grepl_ns_pid = g_global_fuse.pid;
+    g_grepl_heal_ms = 0;
+    g_grepl_why_logged = -1;
 }
+
+/* ==================== 对账观测 ====================
+ * 对账要判断的不只是「替换成没成」，还有「现在还能不能替换」：源还在不在、族根还在
+ * 不在、系统视图是不是已经丢了。这些事实一次 mountinfo 就能全部读出来，判定本身
+ * 交给 grepl_decide()（纯逻辑，见 include/grepl_gate.h）。 */
+
+/* 备份点可用性：<backup_root>/user_<id>/emulated 且未被项目视图污染。判据与
+   ns_backup_point_state 一致，这里只是复用手里已经读出来的这份挂载表。 */
+static bool grepl_backup_mount_ok(const NsMountEntry* e) {
+    const size_t blen = strlen(GLOBAL_BACKUP_ROOT);
+    const char* p = e->mount_point;
+    if (strncmp(p, GLOBAL_BACKUP_ROOT, blen) != 0) return false;
+    p += blen;
+    if (strncmp(p, "/user_", 6) != 0) return false;
+    p += 6;
+    if (!ns_is_digit_char(*p)) return false;
+    while (ns_is_digit_char(*p)) p++;
+    if (strcmp(p, "/emulated") != 0) return false;
+    /* 系统视图备份的 source 是 /dev/fuse（fstype=fuse），那是正常特征；
+       只有 source/fstype 带 fuse_daemon 时才是项目视图叠上去的污染。 */
+    return strstr(e->source, "fuse_daemon") == nullptr &&
+           strstr(e->fstype, "fuse_daemon") == nullptr;
+}
+
+/* 读 pid 的挂载表并归纳成本轮观测。返回 false = 表读不到（结论未知），此时
+   backup 置 UNKNOWN，调用方不得据此动挂载。 */
+static bool grepl_observe_ns(int ns_pid, GreplView* v) {
+    memset(v, 0, sizeof *v);
+    v->fuse_ready = g_fuse_ready != 0;
+    v->fuse_alive = g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, 0) == 0;
+    v->replaced_once = g_grepl_replaced_once;
+    v->backup = GREPL_BACKUP_ABSENT;
+    NsMountEntry* all = nullptr;
+    const int n = ns_read_mountinfo_pid(ns_pid, &all);
+    if (n < 0) {
+        free(all);
+        v->backup = GREPL_BACKUP_UNKNOWN;
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        const NsMountEntry* e = &all[i];
+        if (strcmp(e->mount_point, g_global_fuse.mnt_path) == 0) {
+            v->src_mounted = true;
+        } else if (ns_is_family_root(e->mount_point)) {
+            v->root_count++;
+        } else if (grepl_backup_mount_ok(e)) {
+            v->backup = GREPL_BACKUP_VALID;
+        } else if (strncmp(e->mount_point, "/storage/emulated", 17) == 0 ||
+                   strncmp(e->mount_point, "/mnt/pass_through/", 18) == 0) {
+            /* vold 建卷时族根与这两类系统视图同时出现：它们还在而族根没了，
+               说明族根是被卸掉的，不是还没建。 */
+            v->storage_view = true;
+        }
+    }
+    free(all);
+    return true;
+}
+
+/* 换一个对账目标命名空间。挂载表变化事件源跟着目标走，旧 fd 必须关掉
+   （close 即从 epoll 摘除），下一次 grepl_watch_arm() 按新 pid 重开。 */
+static void grepl_set_ns_pid(int pid) {
+    if (pid <= 0 || pid == g_grepl_ns_pid) return;
+    g_grepl_ns_pid = pid;
+    if (g_grepl_watch_fd >= 0) {
+        close(g_grepl_watch_fd);
+        g_grepl_watch_fd = -1;
+    }
+    g_grepl_watch_warned = false;
+    g_grepl_fallback_logged = false;
+}
+
+/* 自愈动作的最小间隔闸：重建 FUSE 会 kill 旧实例并重挂全部追踪应用，比单次替换
+   重得多，观测与执行之间的抖动不能把它变成循环。闸门在放行时顺手记水位。 */
+static bool grepl_heal_allowed(void) {
+    const int64_t now = nsp_retry_now_ms();
+    if (g_grepl_heal_ms > 0 && now - g_grepl_heal_ms < GREPL_HEAL_GAP_MS) return false;
+    g_grepl_heal_ms = now;
+    return true;
+}
+
 
 static void maybe_reconcile_global_replace(void) {
     if (!inject_is_global_replace()) return;
-    if (g_global_fuse.disabled || g_global_fuse.pid <= 0 || !g_fuse_ready) return;
+    if (g_global_fuse.disabled || g_global_fuse.pid <= 0) return;
     grepl_watch_arm();
+    /* 倒计时先走，再问就绪。就绪是别的线程置的一个内存布尔：把时钟压在它就后面，
+       「等 FUSE 回来继续对账」就退化成「等那个布尔被再次置真」——它未必有第二次，
+       对账会就此停摆（进程还在跑、日志一片安静，只能靠整组重启救回来）。 */
     if (g_grepl_next_sec > 0) { /* 退避/自检倒计时（1s tick 递减） */
         g_grepl_next_sec--;
         return;
     }
+    if (!g_fuse_ready) {
+        /* 未就绪不动挂载（此时替换只会把空目录 bind 进族根），但保留短节奏复探：
+           稳态（next_sec<0）等事件时就绪丢了，也得能把表重新开起来。 */
+        g_grepl_next_sec = GREPL_NOT_READY_SEC;
+        return;
+    }
+    /* 存储还没解到可读时同样不动：此时替换上去的族根指向的是一棵打不开的树，
+       系统视图随即变成「空」。与就绪门一样保留短节奏复探——这道门由外部状态
+       （vold 与用户解锁）决定，只有轮询才看得到它放开。 */
+    if (!data_gate_check()) {
+        g_grepl_next_sec = GREPL_NOT_READY_SEC;
+        return;
+    }
     if (g_grepl_next_sec < 0) return; /* 稳态：等挂载表变化事件 */
-    int st = ns_global_status(g_global_fuse.pid, g_global_fuse.mnt_path);
+    int st = ns_global_status(g_grepl_ns_pid, g_global_fuse.mnt_path);
     if (st == NSP_GLOBAL_STATUS_REPLACED) {
         g_grepl_next_sec = (g_grepl_watch_fd >= 0) ? GREPL_STEADY_EVENT : GREPL_STEADY_SEC;
         if (g_grepl_watch_fd < 0 && !g_grepl_fallback_logged) {
@@ -2004,6 +2158,81 @@ static void maybe_reconcile_global_replace(void) {
         g_grepl_backoff = GREPL_RETRY_MIN_SEC;
         g_grepl_replace_gap = GREPL_RETRY_MIN_SEC;
         g_grepl_churn_n = 0; /* 收敛了：间隔闸的观察窗口清零 */
+        g_grepl_heal_ms = 0;  /* 视图健康：下一次故障可以立刻处置 */
+        g_grepl_why_logged = -1;
+        return;
+    }
+    /* 不是「已替换」。先取一份观测再决定这一轮该等、该重建视图，还是该替换。
+       当前目标命名空间看不到族根时换一个能看到的：读 /proc/<pid>/mountinfo 不需要
+       进命名空间，换个 pid 试一遍几乎不花钱，而「对账目标不是持有族根的那个进程」
+       会让下面每个分支永远等下去。 */
+    GreplView view;
+    bool obs_ok = grepl_observe_ns(g_grepl_ns_pid, &view);
+    if (!obs_ok || view.root_count == 0) {
+        const int cand[3] = {1, (int)getpid(), g_global_fuse.fuse_pid};
+        for (int i = 0; i < 3; i++) {
+            if (cand[i] <= 0 || cand[i] == g_grepl_ns_pid) continue;
+            GreplView alt;
+            if (!grepl_observe_ns(cand[i], &alt) || alt.root_count <= 0) continue;
+            LOG("全局替换对账: pid %d 的挂载表里没有 emulated 族根，改按 pid %d 的命名空间对账",
+                g_grepl_ns_pid, cand[i]);
+            grepl_set_ns_pid(cand[i]);
+            view = alt;
+            obs_ok = true;
+            break;
+        }
+    }
+    if (!obs_ok) {
+        /* 表读不到（读失败/超长行被整行丢弃）是「不知道」，不是「源不在」：
+           按未知退避复查，不动任何挂载。 */
+        const int delay = g_grepl_backoff;
+        g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+        g_grepl_next_sec = delay;
+        LOG_DBG("全局替换对账: 挂载表读不到，本轮不动挂载，%ds 后复查", delay);
+        return;
+    }
+    const GreplDecision dec = grepl_decide(&view);
+    if (dec.action == GREPL_ACT_REBUILD_FUSE) {
+        if (!grepl_heal_allowed()) {
+            g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+            return;
+        }
+        LOG_WRN("全局替换对账: 源 %s 在 pid %d 的命名空间里不是挂载点（%s），重建全局 FUSE 视图",
+                g_global_fuse.mnt_path, g_grepl_ns_pid, grepl_reason_name(dec.why));
+        request_fuse_jobs(NSP_FUSE_JOB_RECOVER);
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+        return;
+    }
+    if (dec.action == GREPL_ACT_RESTORE) {
+        if (!grepl_heal_allowed()) {
+            g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+            return;
+        }
+        LOG_WRN("全局替换对账: 族根全部不见（%s），系统视图备份仍可用，按备份重建三族族根",
+                grepl_reason_name(dec.why));
+        if (ns_global_restore_system(g_grepl_ns_pid, GLOBAL_BACKUP_ROOT) != 0) {
+            const int delay = g_grepl_backoff;
+            g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+            g_grepl_next_sec = delay;
+            return;
+        }
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC; /* 下一轮按重建出来的族根重新替换 */
+        return;
+    }
+    if (dec.action == GREPL_ACT_WAIT) {
+        /* 等。开机早期 vold 还没建族根是正常路径，稳定运行中视图丢了则值得一条告警；
+           理由变化才报一次，持续状态不按秒刷同一个句子。 */
+        if (dec.why != GREPL_WHY_STARTUP && (int)dec.why != g_grepl_why_logged) {
+            g_grepl_why_logged = (int)dec.why;
+            LOG_WRN("全局替换对账: 本轮不动挂载，等条件自行恢复（%s）",
+                    grepl_reason_name(dec.why));
+        } else if (dec.why == GREPL_WHY_STARTUP) {
+            g_grepl_why_logged = -1;
+        }
+        const int delay = g_grepl_backoff;
+        g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+        g_grepl_next_sec = delay;
+        LOG_DBG("全局替换对账: 本轮不动挂载（%s），%ds 后复查", grepl_reason_name(dec.why), delay);
         return;
     }
     /* 不是「已替换」：要动挂载，先过最小间隔闸（见函数头注释） */
@@ -2013,8 +2242,18 @@ static void maybe_reconcile_global_replace(void) {
         g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
         return;
     }
-    int ret =
-        ns_global_replace_system(g_global_fuse.pid, g_global_fuse.mnt_path, GLOBAL_BACKUP_ROOT);
+    int ret = ns_global_replace_system(g_grepl_ns_pid, g_global_fuse.mnt_path, GLOBAL_BACKUP_ROOT);
+    if (ret == NS_GREPL_RC_SRC_GONE) {
+        /* 观测之后、执行之前源没了：与「源不在」同一条处置（整条重挂），
+           不当作「族根还没建」去退避——等下去不会把源等回来。 */
+        if (grepl_heal_allowed()) {
+            LOG_WRN("全局替换对账: 源 %s 在执行期间消失，重建全局 FUSE 视图",
+                    g_global_fuse.mnt_path);
+            request_fuse_jobs(NSP_FUSE_JOB_RECOVER);
+        }
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+        return;
+    }
     if (ret > 0) {
         int delay = g_grepl_backoff;
         g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;

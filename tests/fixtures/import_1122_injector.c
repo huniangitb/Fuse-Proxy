@@ -51,6 +51,8 @@ void arm_due_timer(void) { armed++; }
 void add_tracked(int pid) { (void)pid; tracked++; }
 void remove_tracked(int pid) { (void)pid; removed++; }
 void schedule_retry_mount(const char* pkg, int pid) { queued++; nsp_retry_schedule(pkg, pid); }
+/* 恒放行：本套件只验重试队列语义，存储就绪门不参与。 */
+static bool data_gate_check(void) { return true; }
 void retry_mount_succeeded(int pid) { nsp_retry_done(pid); }
 void mark_injected(int pid) { (void)pid; }
 void print_active_rules(const char* pkg, int pid, uid_t value, const char* why) {

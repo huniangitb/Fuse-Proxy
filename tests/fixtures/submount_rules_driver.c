@@ -161,6 +161,10 @@ void get_target_storage_path(uid_t uid, char* path, size_t size) {
 }
 void update_uid_map(uid_t uid, const char* pkg) { (void)uid; (void)pkg; }
 void add_tracked(int pid) { (void)pid; }
+void schedule_retry_mount(const char* pkg, int pid) {
+    (void)pkg;
+    (void)pid;
+}
 void mark_injected(int pid) { (void)pid; }
 void print_active_rules(const char* pkg, int pid, uid_t uid, const char* trigger) {
     (void)pkg; (void)pid; (void)uid; (void)trigger;
