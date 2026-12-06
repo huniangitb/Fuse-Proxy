@@ -150,6 +150,18 @@ static void expect_cls(const char* path, NspPathClass want, const char* want_own
     }
 }
 
+static void expect_container(const char* sub, bool want_hit, bool want_obb) {
+    bool obb = false;
+    bool hit = fw_acl_is_android_container(sub, &obb);
+    if (hit == want_hit && obb == want_obb) {
+        g_pass++;
+    } else {
+        g_fail++;
+        printf("❌ 容器判据 %s: 期望 hit=%d obb=%d 实际 hit=%d obb=%d\n", sub, (int)want_hit,
+               (int)want_obb, (int)hit, (int)obb);
+    }
+}
+
 static NspAclVerdict mkdecide_manage(const char* path, NspAclOp op, const char* pkg, bool priv,
                                     bool manage, bool isolated, bool known, int mask, bool is_dir) {
     NspAclIdentity id;
@@ -385,6 +397,51 @@ int main(void) {
     expect_cls("/0/Android/media/com.other.app", NSP_PATH_ANDROID_MEDIA, "com.other.app");
     expect_cls("/0/Android/data/.nomedia", NSP_PATH_NORMAL, "");
 
+    /* ---- A2. 折叠分类：内核对 /data/media 整棵树做 casefold（UTF8_NFDICF：
+       NFD + 删 Default_Ignorable_Code_Point + 全量 casefold），所以带可忽略
+       码点或大小写变体的写法在内核里就是同一个目录。分类必须同口径，否则
+       同一路径会被判成普通目录而放行。 ---- */
+    expect_cls("/0/Android/data\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\u200B/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/Android/obb\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/obb\u200B/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/Android/media\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/media\u200B/com.other.app", NSP_PATH_ANDROID_MEDIA, "com.other.app");
+    expect_cls("/0/\u00ADAndroid/d\u034Fata", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\uFE0F", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\u2060/com.other.app/files/a.db", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/aNdRoId/DAta/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    /* U+180F 是唯一在本机上不折叠的候选码点：它在内核眼里是另一个名字，
+       按普通路径处理，不得被折叠成 data。 */
+    expect_cls("/0/Android/data\u180F", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/data\u180F/com.other.app", NSP_PATH_NORMAL, "");
+    /* 顶层目录同样折叠：内核里 /DC\u200BIM 就是 /DCIM，结构规则照旧生效 */
+    expect_cls("/0/DC\u200BIM", NSP_PATH_TOPLEVEL, "");
+    expect_cls("/0/DCIM/a\u200B.jpg", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/data\u200B/.nomedia", NSP_PATH_NORMAL, "");
+    /* 非折叠的普通名字不受影响：emoji ZWJ 序列里的 U+200D 只是名字的一部分 */
+    expect_cls("/0/DCIM/\U0001F468\u200D\U0001F469\u200D\U0001F467.jpg", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Pictures/\U0001F468\u200D\U0001F469\u200D\U0001F467", NSP_PATH_NORMAL, "");
+    /* user 层同样折叠："/<U+200B>0/..." 清理后就是 "/0/..."，首段不认出来
+       就会漏掉容器判定，直接落到真实目录 */
+    expect_cls("/\u200B0", NSP_PATH_USER_ROOT, "");
+    expect_cls("/\u200B0/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/0\u200B/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/obb", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/\u200B0/Download", NSP_PATH_TOPLEVEL, "");
+    expect_cls("/11\u2060/Android/data", NSP_PATH_SKELETON, "");
+    /* 列举过滤判据与分类共用同一口径 */
+    expect_container("/Android/data", true, false);
+    expect_container("/Android/data/", true, false);
+    expect_container("/Android/obb", true, true);
+    expect_container("/Android/obb/", true, true);
+    expect_container("/Android/data\u200B", true, false);
+    expect_container("/Android/obb\u034F", true, true);
+    expect_container("/Android/data\u200B/com.other.app", false, false);
+    expect_container("/Android/media\u200B", false, false);
+
     /* ---- B. 系统身份（uid < 10000）全放行：AOSP 同口径 ---- */
     {
         NspAclIdentity id;
@@ -499,6 +556,62 @@ int main(void) {
     expect_v("骨架目录 getattr → ALLOW",
              mkdecide("/0/Android/data", NSP_ACL_OP_GENERIC_READ, "com.mine", false, true, true, 0,
                       true),
+             NSP_ACL_ALLOW);
+
+    /* ---- D2. 折叠写法走同一条判定：分类认得出，判定就必须照样拦或放 ---- */
+    expect_v("data\u200B opendir → EACCES",
+             mkdecide("/0/Android/data\u200B", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("obb\u200B readdir → EACCES",
+             mkdecide("/0/Android/obb\u200B", NSP_ACL_OP_READDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("data\u200B 下他包子树 → ENOENT",
+             mkdecide("/0/Android/data\u200B/com.other.app/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("data\u200B 下自己包 → ALLOW",
+             mkdecide("/0/Android/data\u200B/com.mine/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    expect_v("能装包（INSTALLER 档）读他包 obb\u200B → ALLOW",
+             mkdecide_installer("/0/Android/obb\u200B/com.other.app/x", NSP_ACL_OP_GENERIC_READ,
+                                "com.installer.app"),
+             NSP_ACL_ALLOW);
+    expect_v("能装包（INSTALLER 档）读他包 data\u200B → ENOENT",
+             mkdecide_installer("/0/Android/data\u200B/com.other.app/x", NSP_ACL_OP_GENERIC_READ,
+                                "com.installer.app"),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的 data 列举 → EACCES",
+             mkdecide("/\u200B0/Android/data", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true,
+                      0, true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的 obb 列举 → EACCES",
+             mkdecide("/\u200B0/Android/obb", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的他包子树 → ENOENT",
+             mkdecide("/\u200B0/Android/data/com.other.app/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的自己包 → ALLOW",
+             mkdecide("/\u200B0/Android/data/com.mine/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    /* 内核不折叠 U+180F：这条路在真机上落不到 Android/data，按普通路径处理 */
+    expect_v("data\u180F opendir → ALLOW（内核不折叠）",
+             mkdecide("/0/Android/data\u180F", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_ALLOW);
+    /* 含可忽略码点的普通文件名不因折叠被拦 */
+    expect_v("emoji ZWJ 文件读 → ALLOW",
+             mkdecide("/0/DCIM/\U0001F468\u200D\U0001F469\u200D\U0001F467.jpg",
+                      NSP_ACL_OP_GENERIC_READ, "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    expect_v("emoji ZWJ 目录列举 → ALLOW",
+             mkdecide("/0/Pictures/\U0001F468\u200D\U0001F469\u200D\U0001F467",
+                      NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0, true),
              NSP_ACL_ALLOW);
 
     /* ---- E. Android/media：不是私有目录（读放行），但该目录本身不可改名 ---- */
