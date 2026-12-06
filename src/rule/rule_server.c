@@ -43,6 +43,7 @@
 #include <stddef.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <dirent.h>
 #include <poll.h>
 
@@ -293,6 +294,50 @@ static RuleType classify_line(const char* line) {
 /* 解析一行 .rules 声明："<TYPE> <FORMAT>"，追加进类型表（去重）。
    FORMAT: path|pair|switch|tokens，缺省为 path。
    builtin：声明来源是否内建（内嵌声明为 true，模块 .rules 为 false） */
+/* 解析 argc 约束 `N` / `N:M` / `N:*`（* 表示不限上界，内部用 -1 表示）。
+   成功返回 true，写回 min/max 与 `*consumed`（消耗的字节数，调用方据此推进游标）；
+   畸形返回 false，`*consumed` 是该 token 到空白/串尾的长度，调用方据此整段跳过——
+   `argc=2:abc` 的畸形上界必须让**整个属性**被跳过，不能退化成注册 `2:∞` 的错误约束。
+   负值与超出 int 的数字一律判畸形：旧实现直接 (int)v1 截断，会得到
+   `argc=-1` 这种没有意义的约束（文档里没有这种写法）。 */
+static bool parse_argc_spec(const char* s, int* min_out, int* max_out, size_t* consumed) {
+    const char* tok_end = s;
+    while (*tok_end && !isspace((unsigned char)*tok_end)) tok_end++;
+    const size_t token_len = (size_t)(tok_end - s);
+    const char* p = s;
+    char* end = nullptr;
+    errno = 0;
+    long v1 = strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || v1 < 0 || v1 > INT_MAX) {
+        *consumed = token_len;
+        return false;
+    }
+    int new_min = (int)v1;
+    int new_max = new_min;
+    p = end;
+    if (*p == ':') {
+        p++;
+        if (*p == '*' || *p == '\0' || isspace((unsigned char)*p)) {
+            new_max = -1; /* 不限上界 */
+            if (*p == '*') p++;
+        } else {
+            char* end2 = nullptr;
+            errno = 0;
+            long v2 = strtol(p, &end2, 10);
+            if (end2 == p || errno == ERANGE || v2 < 0 || v2 > INT_MAX) {
+                *consumed = token_len;
+                return false;
+            }
+            new_max = (int)v2;
+            p = end2;
+        }
+    }
+    *consumed = (size_t)(p - s);
+    if (min_out) *min_out = new_min;
+    if (max_out) *max_out = new_max;
+    return true;
+}
+
 static void rule_types_parse_line(char* line, const char* module, bool builtin) {
     char* p = line;
     while (isspace((unsigned char)*p)) p++;
@@ -340,37 +385,16 @@ static void rule_types_parse_line(char* line, const char* module, bool builtin) 
                使该类型所有 ADD 被拒且错误信息误导调用方。
                畸形时跳过该属性（保持向前兼容），不注册错误约束 */
             p += 5;
-            char* end = nullptr;
-            errno = 0;
-            long v1 = strtol(p, &end, 10);
-            if (end == p || errno == ERANGE) { /* 非数字：跳过属性 */
-                while (*p && !isspace((unsigned char)*p)) p++;
+            int new_min = 0;
+            int new_max = 0;
+            size_t used = 0;
+            if (!parse_argc_spec(p, &new_min, &new_max, &used)) {
+                p += used; /* 畸形：整段跳过属性 */
                 continue;
-            }
-            /* 先完整解析 N 或 N:M（含畸形上界），全部成功后才提交：
-               argc=2:abc 的畸形上界使整个属性被跳过，不注册 2:∞ */
-            int new_min = (int)v1;
-            int new_max = new_min;
-            p = end;
-            if (*p == ':') {
-                p++;
-                if (*p == '*' || *p == '\0' || isspace((unsigned char)*p)) {
-                    new_max = -1; /* 不限上界 */
-                    if (*p == '*') p++;
-                } else {
-                    char* end2 = nullptr;
-                    errno = 0;
-                    long v2 = strtol(p, &end2, 10);
-                    if (end2 == p || errno == ERANGE) { /* 畸形上界：整体跳过属性 */
-                        while (*p && !isspace((unsigned char)*p)) p++;
-                        continue;
-                    }
-                    new_max = (int)v2;
-                    p = end2;
-                }
             }
             argc_min = new_min;
             argc_max = new_max;
+            p += used;
             continue;
         }
         if (strncasecmp(p, "global-only", 11) == 0) {
@@ -633,24 +657,10 @@ static void conf_section_apply_key(ConfSection* cs, const char* key, const char*
         /* 先完整解析 N 或 N:M（含畸形上界），全部成功后才提交到段状态：
            argc=2:abc 的畸形上界会使整个属性被跳过，而不是注册 2:∞
            错误约束（与文档"畸形声明被跳过"语义一致） */
-        char* end = nullptr;
-        errno = 0;
-        long v1 = strtol(val, &end, 10);
-        if (end == val || errno == ERANGE) return; /* 畸形：跳过 */
-        int new_min = (int)v1;
-        int new_max = new_min;
-        if (*end == ':') {
-            const char* up = end + 1;
-            if (*up == '*' || *up == '\0' || isspace((unsigned char)*up)) {
-                new_max = -1; /* 不限上界 */
-            } else {
-                char* end2 = nullptr;
-                errno = 0;
-                long v2 = strtol(up, &end2, 10);
-                if (end2 == up || errno == ERANGE) return; /* 畸形上界：整体跳过 */
-                new_max = (int)v2;
-            }
-        }
+        int new_min = 0;
+        int new_max = 0;
+        size_t used = 0;
+        if (!parse_argc_spec(val, &new_min, &new_max, &used)) return; /* 畸形：跳过 */
         cs->argc_min = new_min;
         cs->argc_max = new_max;
         cs->argc_set = true;
