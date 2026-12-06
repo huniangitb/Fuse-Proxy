@@ -17,6 +17,9 @@ uid（私有树里的文件本就归应用），属主一致却正是来源树 m
   B5. 属主/属组与目标父目录一致的搬移 → 仍按树补齐 0660（旧实现按属主早退得 0600）
   C6. 搬进应用私有树（/Android/data/<包>）→ 属性原样不动
   D7. 符号链接搬进共享目录 → 仍是链接，链接自身 mode 不动、不改到目标文件
+  E8. 整目录搬进共享目录 → 顶层与子目录、子文件同口径重挂（子树条目在旧实现下
+      保持来源树的 0600/来源属组，等于搬移即丢数据）
+  E9. 子树里的符号链接不跟随：整棵树搬过去不改树外目标的属性（防递归走歪）
 
 前置：build_gnu/ 产物、/dev/fuse、fusermount3。跨用户（uid）搬移需要 root，本套件
 用「同 uid、不同属组」构造跨树，普通用户即可跑。
@@ -241,6 +244,39 @@ def main():
             expect_attrs("D7′ 链接自身属性不动", 0o777, os.getgid(), moved_link)
             expect_attrs("D7″ 目标文件属性不动（chmod 未穿透）", 0o600, os.getgid(),
                          STORAGE / "0" / "Staging" / "target.bin")
+        print("\n── E. 整目录搬移：子树条目同口径收尾 ──")
+        # rename 只换顶层名字，子树里每个条目都还带着来源树的属主与 mode：只重挂
+        # 顶层等于让子文件继续「除写入者谁也读不了」。E8 在旧实现下必然失败。
+        tree = staging / "tree700"
+        (tree / "sub" / "subsub").mkdir(parents=True)
+        inner = tree / "sub" / "inner.bin"
+        open(inner, "w").close()
+        os.chmod(tree, 0o700)
+        os.chmod(tree / "sub", 0o700)
+        os.chmod(tree / "sub" / "subsub", 0o700)
+        os.chmod(inner, 0o600)
+        os.rename(str(tree), str(dl / "tree700"))
+        moved = dl_backing / "tree700"
+        expect_attrs("E8 整目录搬进共享目录：顶层", 0o2770, share_gid, moved)
+        expect_attrs("E8′ 子目录随顶层收敛", 0o2770, share_gid, moved / "sub")
+        expect_attrs("E8″ 孙目录随顶层收敛", 0o2770, share_gid, moved / "sub" / "subsub")
+        expect_attrs("E8‴ 子文件 0600 → 0660", 0o660, share_gid, moved / "sub" / "inner.bin")
+
+        # 子树里的符号链接既不跟随也不递归：整棵树搬过去时若递归走歪，就会把树外
+        # 目标文件的属性一起改掉（本条是防走歪的正对照，不是判别性用例）
+        ext = staging / "outside.bin"
+        open(ext, "w").close()
+        os.chmod(ext, 0o600)
+        tree2 = staging / "tree_link"
+        tree2.mkdir()
+        os.symlink(str(ext), str(tree2 / "link-to-outside"))
+        os.rename(str(tree2), str(dl / "tree_link"))
+        moved2 = dl_backing / "tree_link"
+        if not os.path.islink(moved2 / "link-to-outside"):
+            fail("E9 子树符号链接仍是链接", "落位条目不是符号链接")
+        else:
+            ok("E9 子树符号链接仍是链接")
+            expect_attrs("E9′ 树外目标属性不动（递归未跟随链接）", 0o600, os.getgid(), ext)
     finally:
         stop(p)
 
