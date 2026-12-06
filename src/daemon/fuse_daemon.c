@@ -2861,7 +2861,6 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
 }
 
 static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
-    (void)fi;
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     /* 后端分派：truncate 由模块方法截断 */
     const NspModuleOps* bops = NULL;
@@ -2881,9 +2880,33 @@ static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi)
             VFS_RETURN(0);
         }
     }
-    int ret = truncate(p, size);
-    if (ret == -1) {
+    /* 与 vfs_write/vfs_fallocate 同一口径：本地打开句柄就放在 fi->fh。已经
+       open-unlink 的文件 backing 名字已被删掉，按名 truncate 拿到 ENOENT，而句柄
+       仍指向那个 inode——编辑器/下载器「先删后截」的顺序全靠这条。 */
+    bool own_fd = false;
+    int fd = -1;
+    if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
+        fd = (int)fi->fh;
+    } else {
+        fd = open(p, O_WRONLY);
+        own_fd = true;
+    }
+    if (fd == -1) {
         int err = errno;
+        log_fuse_err("TRUNCATE", path, err);
+        VFS_RETURN(-err);
+    }
+    int ret = ftruncate(fd, size);
+    int err = errno; /* ftruncate 成功时 errno 可能被改写，先存 */
+    if (ret == -1 && !own_fd && (err == EBADF || err == EINVAL)) {
+        /* 调用方的句柄是只读打开的：内核会先判写权限，正常到不了这里，但真到了
+           就按名截断，别把本来能过的请求变成失败 */
+        ret = truncate(p, size);
+        err = errno;
+    }
+    if (ret == 0) hidden_stat_refresh(path, fd); /* 截断改了 size/mtime：刷新删除快照 */
+    if (own_fd) close(fd);
+    if (ret == -1) {
         log_fuse_err("TRUNCATE", path, err);
         VFS_RETURN(-err);
     }
