@@ -407,6 +407,9 @@ else
     ['src/injector/global_replace_ctl.c', 'src/injector/ns_utils.c', 'src/injector/ns_global_replace.c',
      'src/injector/ns_mountinfo.c', 'src/injector/ns_mount_health.c',
      'src/injector/inject_target.c', 'src/injector/mount_manager.c',
+      # mount_manager 挂载前要问存储门：控制工具也链真实 TU，否则
+      # nsp_data_gate_ready / nsp_data_why_name 无定义。
+      'src/injector/data_gate.c',
       # inject_target 的 uid 表写回走后台落盘线程：控制工具也要链真实 TU，
       # 否则 update_uid_map_locked 的 uid_cache_write_request 无定义。
       'src/injector/uid_cache_writer.c',
