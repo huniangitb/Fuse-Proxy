@@ -165,11 +165,15 @@ static int resolve_fuse_pid(void) {
 }
 
 /* 全局视图（nsp_global）是否已挂进本进程的挂载表：只做挂载存在性判断。 */
+/* 全局视图是否**有挂载记录**（不是"视图还健康"——那是 fuse.alive 的语义，
+   守护进程死后挂载记录与 fstype 都不变，只看这里会把死视图报成正常）。
+   行缓冲取 4096：mountinfo 的 overlay 行长可以到数百字节，512 会截断后半段的
+   source 字段，于是 nsp_global 落在被截掉的部分 → 明明挂着却报未挂。 */
 static bool global_view_mounted(void) {
     FILE* fp = fopen("/proc/self/mountinfo", "r");
     if (!fp) return false;
     bool mounted = false;
-    char line[512];
+    char line[4096];
     while (fgets(line, sizeof(line), fp)) {
         if (strstr(line, "fuse") && strstr(line, "nsp_global")) {
             mounted = true;
