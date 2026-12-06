@@ -501,7 +501,7 @@ static int do_cross_bind(void* raw_args) {
 int ns_find_family_root(int pid, uid_t app_uid, char* out, size_t outsz) {
     if (!out || outsz == 0) return EINVAL;
     out[0] = '\0';
-    int user_id = (int)(app_uid / 100000u);
+    int user_id = (int)(app_uid / (uid_t)NSP_PER_USER_UID_STRIDE);
     NsMountEntry* all = NULL;
     int n = ns_read_mountinfo_pid(pid, &all);
     if (n < 0) {
@@ -1344,7 +1344,7 @@ void handle_async_mount_event(void* ptr) {
          */
         bool alive = (kill(ctx->target_pid, 0) == 0);
         uid_t uid = alive ? get_app_uid(ctx->target_pid) : 0;
-        bool retryable_uid = uid != 0 && uid != (uid_t)-1 && !is_isolated_uid(uid);
+        bool retryable_uid = !nsp_uid_is_skipped(uid);
         bool already_mounted = false;
         if (alive && retryable_uid) {
             char tgt[128];

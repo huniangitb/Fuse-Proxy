@@ -1355,7 +1355,7 @@ int scan_zygote_children() {
                 line = nl + 1;
             }
             if (!is_parent_zygote(ppid)) continue;
-            if (is_isolated_uid(uid)) continue;
+            if (nsp_uid_is_isolated(uid)) continue;
             /* 全量应用 PID 缓存：无条件记录所有 zygote 子进程（含已停用/
                未追踪应用），规则变化时可快速定位 pid 立即挂载 */
             all_apps_upsert(pid, uid, cmdline);
@@ -1951,7 +1951,7 @@ static void retry_pending_mounts(void) {
             continue;
         }
         uid_t uid = get_app_uid(e.pid);
-        if (uid == 0 || uid == (uid_t)-1 || is_isolated_uid(uid)) {
+        if (nsp_uid_is_skipped(uid)) {
             nsp_retry_done(e.pid);
             remove_tracked(e.pid);
             continue;
@@ -1965,7 +1965,7 @@ static void retry_pending_mounts(void) {
         }
         /* UID 可在 specialize 中变化；配置裁决后再验证，禁止用 pre 的旧 UID 挂。 */
         uid_t current_uid = get_app_uid(e.pid);
-        if (current_uid == 0 || current_uid == (uid_t)-1 || is_isolated_uid(current_uid)) {
+        if (nsp_uid_is_skipped(current_uid)) {
             nsp_retry_done(e.pid);
             remove_tracked(e.pid);
             continue;

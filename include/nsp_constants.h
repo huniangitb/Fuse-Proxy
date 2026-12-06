@@ -22,6 +22,14 @@
 #define NSP_SYSTEM_APP_UID_MIN  10000
 #define NSP_PER_USER_UID_STRIDE 100000
 
+/* isolated 区（app_id 90000–99999）：zygote 派生的一次性沙箱进程，没有应用
+ * 身份（webview renderer、usap 池等）。injector 必丢弃这类进程，zygisk 侧提前
+ * 过滤只为省一次 IPC 往返——两处判据必须同源，否则模块上报的 uid 与框架的
+ * 裁决对不上（框架丢弃、模块白跑，或反之）。唯一实现见 nsp_util.h 的
+ * nsp_uid_is_isolated()。 */
+#define NSP_ISOLATED_APP_ID_MIN 90000
+#define NSP_ISOLATED_APP_ID_MAX 99999
+
 /* App-rules-<uid> 目录名与活跃用户扫描接受的 uid 上界（不含）：Android 单机
  * 用户数远小于此，超出的目录名按垃圾处理。framework 的 config 扫描与不链接
  * common.c 的 rule_server 用户/应用列表共用这一条（唯一出处；rule_server 曾

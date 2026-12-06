@@ -475,8 +475,7 @@ static void* ipc_post_mount_thread(void* raw) {
            每个应用继承且无法清理。应用先用原生视图跑，视图交后台重试队列补。 */
         remove_tracked(arg->pid);
         uid_t current_uid = get_app_uid(arg->pid);
-        if (kill(arg->pid, 0) == 0 && current_uid != 0 && current_uid != (uid_t)-1 &&
-            !is_isolated_uid(current_uid)) {
+        if (kill(arg->pid, 0) == 0 && !nsp_uid_is_skipped(current_uid)) {
             schedule_retry_mount(arg->pkg, arg->pid);
         } else {
             nsp_retry_done(arg->pid); /* 取消而非成功：清掉 specialize 前已有的条目 */
@@ -764,7 +763,7 @@ void handle_ipc_client_readable(int client_fd) {
             last_stale_cleanup = now_ts;
             cleanup_stale_tracked();
         }
-        if (is_isolated_uid(uid) || strstr(pkg, "_zygote") != nullptr) {
+        if (nsp_uid_is_isolated(uid) || strstr(pkg, "_zygote") != nullptr) {
             ipc_ack_and_close(client_fd, true);
             return;
         }

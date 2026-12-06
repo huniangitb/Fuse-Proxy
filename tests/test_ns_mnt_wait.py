@@ -283,8 +283,8 @@ def check_contracts():
             ok("超时未证明私有命名空间时不直接挂载")
         else:
             fail("超时分支直接挂载", "存储条目存在不能证明不是 zygote ns")
-        if "get_app_uid(" in timeout and "is_isolated_uid(" in timeout:
-            ok("超时入队核对当前 UID，过滤 isolated")
+        if "get_app_uid(" in timeout and "nsp_uid_is_skipped(" in timeout:
+            ok("超时入队核对当前 UID，跳过 root/未知/isolated")
         else:
             fail("超时入队没有当前 UID / isolated 判定")
 

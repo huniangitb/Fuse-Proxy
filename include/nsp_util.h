@@ -116,6 +116,17 @@ bool nsp_is_app_rules_dirname(const char* name);
  * uid 0，与裸 App-rules 重复），且上界各写一份（100000 vs 1000）。 */
 bool nsp_app_rules_dir_uid(const char* name, int* uid);
 
+/* uid 的 app_id 落在 isolated 区（NSP_ISOLATED_APP_ID_MIN..MAX）：zygote 派生的
+   一次性沙箱进程，没有应用身份。多用户下同样成立（uid % NSP_PER_USER_UID_STRIDE
+   才是 app_id）。收敛前 inject_target.c 私刻 90000/99999，zygisk 模块另写一份
+   100000/90000——判据必须同源。 */
+bool nsp_uid_is_isolated(uid_t uid);
+
+/* 完全没有应用身份、一律不该进任何挂载/重试路径的 uid：root（0）、查不到的
+   (uid_t)-1、isolated 区。收敛前这串三元判定在 injector 与 ns_utils 逐字重复三份
+   （一份取反写），任一处漏项就是「给 root 进程排挂载」这类事故。 */
+bool nsp_uid_is_skipped(uid_t uid);
+
 /* ---- 通用动态扩充（低内存快道 + 堆溢出）----
  *
  * 动机：散落的固定栈缓冲 + fgets/snprintf 截断是本仓最多的静默丢数据来源

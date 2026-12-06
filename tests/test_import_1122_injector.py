@@ -74,7 +74,7 @@ def main():
         target_text = (ROOT / "src/injector/inject_target.c").read_text()
         # Snapshot layout is extracted too: never duplicate a production struct in the fixture.
         identity = re.search(r"typedef struct \{[^{}]*\} RetryMountIdentity;", inj_text, re.S)
-        funcs = ([identity.group()] if identity else []) + [function(target_text, "is_isolated_uid")]
+        funcs = [identity.group()] if identity else []
         funcs += [function(inj_text, n, optional=True) for n in
                   ("retry_proc_identity", "retry_mount_ns_ready")]
         funcs += [function(inj_text, "retry_pending_mounts"), arg.group(),
@@ -88,12 +88,14 @@ def main():
                  "-ffunction-sections", "-fdata-sections", "-Wl,--gc-sections"]
         exe = tmp / "import_injector"
         rc = run(cc + flags + [str(FIXTURES / "import_1122_injector.c"),
-                               str(ROOT / "src/injector/retry_queue.c"), "-o", str(exe)], 30)
+                               str(ROOT / "src/injector/retry_queue.c"),
+                               str(ROOT / "src/core/nsp_util.c"), "-o", str(exe)], 30)
         failures += bool(rc)
         if rc == 0:
             failures += bool(run([str(exe)], 10))
         exe = tmp / "async_reaped"
-        rc = run(cc + flags + [str(FIXTURES / "async_reaped.c"), str(ns), "-o", str(exe)], 30)
+        rc = run(cc + flags + [str(FIXTURES / "async_reaped.c"), str(ns),
+                               str(ROOT / "src/core/nsp_util.c"), "-o", str(exe)], 30)
         failures += bool(rc)
         if rc == 0:
             failures += bool(run([str(exe)], 20))

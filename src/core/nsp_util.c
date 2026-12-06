@@ -505,6 +505,15 @@ int64_t nsp_mono_us(void) {
     return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
 }
 
+bool nsp_uid_is_isolated(uid_t uid) {
+    const uid_t app_id = uid % NSP_PER_USER_UID_STRIDE;
+    return app_id >= NSP_ISOLATED_APP_ID_MIN && app_id <= NSP_ISOLATED_APP_ID_MAX;
+}
+
+bool nsp_uid_is_skipped(uid_t uid) {
+    return uid == 0 || uid == (uid_t)-1 || nsp_uid_is_isolated(uid);
+}
+
 bool nsp_proc_pid_name(const char* name, int* out) {
     int pid;
     if (!nsp_str_parse_uint_range(name, 1, INT_MAX, &pid)) return false;

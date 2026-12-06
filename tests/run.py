@@ -82,6 +82,17 @@ SUITE_MAP = [
      ("nsp_path_under_or_eq",),
      "路径前缀判定(nsp_util) / 口径 + 旧口径判别性对照"),
 
+    # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
+    # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
+    # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
+    # 判据分叉会让模块上报框架必丢的进程。改动点横跨 injector/zygisk/core。
+    (("test_uid_predicates.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "include/nsp_constants.h",
+      "src/injector/inject_target.c", "src/injector/ipc_server.c",
+      "src/injector/ns_utils.c", "src/zygisk/zygisk_module.cpp"),
+     ("nsp_uid_is_isolated", "nsp_uid_is_skipped"),
+     "uid 判据 isolated/skipped(nsp_util) / 口径 + 合成旧树判别性自检"),
+
     # ── AGENTS.md 映射表 ──
     # ── 访问控制判定表（fw_acl.c）：AOSP 语义的唯一执行点 ──
     # 直编 fw_acl.c + 纯逻辑驱动（桩掉 uid→包名/特权/隔离开关三个事实源），
@@ -713,6 +724,7 @@ LAYERS = {
             "test_docs_sync.py",
             "test_util_proc.py",
             "test_util_path.py",
+            "test_uid_predicates.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -969,6 +981,7 @@ PARALLEL_SAFE = frozenset({
     "test_docs_sync.py",          # 纯静态读文件（文档/台账一致性），无子进程/无挂载
     "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
     "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
+    "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

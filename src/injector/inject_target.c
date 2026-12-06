@@ -435,11 +435,6 @@ void init_uid_map_persist(void) {
     uid_cache_write_init(uid_map_snapshot);
 }
 
-bool is_isolated_uid(uid_t uid) {
-    uid_t app_id = uid % NSP_PER_USER_UID_STRIDE;
-    return (app_id >= 90000 && app_id <= 99999);
-}
-
 bool is_system_app(uid_t uid) {
     return (uid < NSP_SYSTEM_APP_UID_MIN);
 }
@@ -489,7 +484,7 @@ bool is_zygote_child(pid_t pid) {
    在到达这里之前就已经返回，不受这两个全局键影响。 */
 static bool global_scope_covers_locked(const char* cmdline, uid_t uid) {
     if (!(g_inject_method == INJECT_METHOD_V3) && !g_global_cfg.global_inject) return false;
-    if (is_isolated_uid(uid)) return false;
+    if (nsp_uid_is_isolated(uid)) return false;
     if (strstr(cmdline, "zygote")) return false;
     if (g_inject_method != INJECT_METHOD_V3 && g_global_cfg.skip_system_apps &&
         is_system_app_by_pkg(cmdline, uid))
@@ -547,7 +542,7 @@ void get_target_storage_path(uid_t uid, char* path, size_t size) {
  * 落盘请求在持 g_uid_map_mutex 时发出是安全的：uid_cache_write_request 只置位 +
  * 唤醒（不取表锁、不等待），快照由落盘线程自己取锁拷贝。 */
 static void update_uid_map_locked(uid_t uid, const char* pkg) {
-    if (uid < NSP_SYSTEM_APP_UID_MIN || is_isolated_uid(uid)) return;
+    if (uid < NSP_SYSTEM_APP_UID_MIN || nsp_uid_is_isolated(uid)) return;
     char clean_pkg[128];
     strncpy(clean_pkg, pkg, sizeof(clean_pkg) - 1);
     clean_pkg[sizeof(clean_pkg) - 1] = '\0';

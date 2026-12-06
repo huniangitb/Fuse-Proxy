@@ -16,6 +16,7 @@
 #include <time.h>
 #include "retry_queue.h"
 #include "nsp_constants.h"
+#include "nsp_util.h"
 #include "ns_mnt_wait.h"
 #include "fuse_recover.h"
 static void fixture_log(const char* format, ...) __attribute__((format(printf, 1, 2)));
@@ -42,7 +43,7 @@ uid_t get_app_uid(int pid) {
     if (attempts > observed_attempts) observed_attempts = attempts;
     return ++uid_reads > 1 ? uid_after : uid;
 }
-bool is_isolated_uid(uid_t value); /* 实现从当前 inject_target.c 原样抽取。 */
+/* isolated/skip 判据来自 nsp_util.c（真实实现，夹具不复制） */
 bool is_target_app(const char* pkg, uid_t value, int pid, bool quiet) {
     (void)pkg; (void)value; (void)pid; (void)quiet; return target;
 }
@@ -58,7 +59,6 @@ void mark_injected(int pid) { (void)pid; }
 void print_active_rules(const char* pkg, int pid, uid_t value, const char* why) {
     (void)pkg; (void)pid; (void)value; (void)why;
 }
-void nsp_set_thread_name(const char* name) { (void)name; }
 int perform_app_mount(const char* pkg, int pid, uid_t value, const char* category, const char* why) {
     (void)pkg; (void)pid; (void)value; (void)category; (void)why; mounts++; return 0;
 }
