@@ -58,7 +58,8 @@ typedef enum {
     NSP_PATH_USER_ROOT,      /* 用户根（/0 = /sdcard 本体）：**可列举**，与卷根不同 */
     NSP_PATH_SKELETON,       /* /Android/data、/Android/obb、/Android/media 本身 */
     NSP_PATH_OWNED,          /* /Android/data/<pkg>[/...]、/Android/obb/<pkg>[/...] */
-    NSP_PATH_ANDROID_MEDIA,  /* /Android/media/<pkg>[/...]（AOSP 明确「不是私有目录」） */
+    NSP_PATH_ANDROID_MEDIA,  /* /Android/media/<pkg> 本身（AOSP 明确「不是私有目录」；
+                                其下条目按 NORMAL 裁决） */
     NSP_PATH_TOPLEVEL,       /* 用户根下的一级条目 /Download、/DCIM… */
     NSP_PATH_NORMAL,         /* 其余 */
 } NspPathClass;
