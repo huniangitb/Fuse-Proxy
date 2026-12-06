@@ -185,4 +185,16 @@ bool nsp_proc_pid_name(const char* name, int* out);
    其后的其它列忽略。收敛前 3 处各写一份 strncmp + atoi。 */
 bool nsp_proc_status_int(const char* line, const char* key, int* out);
 
+/* /proc/<pid>/stat 的第 4 字段 PPid（父进程 pid）；读不到/解析不出返回 -1。
+   comm 可含空格与 ')'，只能从**最后一个** ')' 往后数，不能按空白拆整行。
+   收敛前 4 处各写一份：三处 sscanf(" %*c %d") 不做任何校验，
+   inject_target 的 is_zygote_child 更脆——从 ')' 往后盲推两个字符再 atoi，
+   comm 里出现空格就取到状态字符后的垃圾。 */
+int nsp_proc_ppid(int pid);
+
+/* /proc/<pid>/comm 是否等于 name（内核写死的任务名，pid 被回收后必然对不上，
+   比仅凭 kill(pid,0) 判活更可靠）。收敛前 6 处各写一份
+   fopen+trim('\n'/' ')+strcmp。 */
+bool nsp_proc_comm_is(int pid, const char* name);
+
 #endif

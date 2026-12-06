@@ -11,6 +11,7 @@
 #include "uid_map.h"
 #include "fast_pid.h"
 #include "sys_pkg.h"
+#include "nsp_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -467,20 +468,9 @@ bool is_process_safe_to_inject(const char* cmdline) {
 }
 
 bool is_zygote_child(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    char buf[512] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    char* close_paren = strrchr(buf, ')');
-    if (!close_paren) return false;
-    char* p = close_paren + 2;
-    if (*p) p++;
-    if (*p) p++;
-    int ppid = atoi(p);
+    /* PPid 从公共实现取：旧写法从最后一个 ')' 往后盲推两个字符再 atoi，
+       只要 stat 的空白排版与内核惯例不同就会取到状态字符后的垃圾 */
+    const int ppid = nsp_proc_ppid(pid);
     if (ppid <= 1) return false;
     char pcmd[64] = {0};
     if (!proc_get_cmdline(ppid, pcmd, sizeof(pcmd))) return false;

@@ -1811,79 +1811,24 @@ static int find_proc_pid(const char* name);
 static int find_injector_pid(void) {
     int pid = find_proc_pid("injector");
     if (pid <= 0) return pid;
-    char stat_path[64];
-    char buf[512];
-    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", pid);
-    FILE* fp = fopen(stat_path, "r");
-    if (!fp) return pid;
-    int ppid = -1;
-    if (fgets(buf, sizeof(buf), fp)) {
-        char* rp = strrchr(buf, ')');
-        int field = 0;
-        if (rp && sscanf(rp + 1, " %*c %d", &field) == 1) ppid = field;
-    }
-    fclose(fp);
-    if (ppid <= 1) return pid;
-    char comm_path[64];
-    char comm[64] = {0};
-    snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", ppid);
-    fp = fopen(comm_path, "r");
-    if (!fp) return pid;
-    if (fgets(comm, sizeof(comm), fp)) {
-        size_t n = strlen(comm);
-        while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == ' ')) comm[--n] = '\0';
-    }
-    fclose(fp);
-    if (strcmp(comm, "injector") != 0) return pid;
-    /* 命中子实例：扫描全部注入器，挑父进程不是注入器的那个 */
+    const int ppid = nsp_proc_ppid(pid);
+    if (ppid <= 1 || !nsp_proc_comm_is(ppid, "injector")) return pid;
+    /* 命中子实例：扫描全部注入器，挑父进程不是注入器的那个。
+       父进程 comm 读不到（已退出）也按「不是注入器」处理——那正是主实例该有的样子，
+       旧实现会跳过该候选，等于把主实例漏掉。 */
     DIR* d = opendir("/proc");
     if (!d) return pid;
     struct dirent* de;
     int top = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int cand = atoi(de->d_name);
-        if (cand <= 0 || cand == (int)getpid()) continue;
-        char cp[64];
-        snprintf(cp, sizeof(cp), "/proc/%d/comm", cand);
-        FILE* cf = fopen(cp, "r");
-        if (!cf) continue;
-        char cb[64] = {0};
-        bool is_inj = false;
-        if (fgets(cb, sizeof(cb), cf)) {
-            size_t n = strlen(cb);
-            while (n > 0 && (cb[n - 1] == '\n' || cb[n - 1] == ' ')) cb[--n] = '\0';
-            is_inj = (strcmp(cb, "injector") == 0);
-        }
-        fclose(cf);
-        if (!is_inj) continue;
-        char sp[64];
-        snprintf(sp, sizeof(sp), "/proc/%d/stat", cand);
-        FILE* sf = fopen(sp, "r");
-        if (!sf) continue;
-        char sb[512];
-        int cppid = -1;
-        if (fgets(sb, sizeof(sb), sf)) {
-            char* rp = strrchr(sb, ')');
-            int field = 0;
-            if (rp && sscanf(rp + 1, " %*c %d", &field) == 1) cppid = field;
-        }
-        fclose(sf);
-        if (cppid > 1) {
-            char pc[64];
-            snprintf(pc, sizeof(pc), "/proc/%d/comm", cppid);
-            FILE* pf = fopen(pc, "r");
-            if (pf) {
-                char pb[64] = {0};
-                bool par_inj = false;
-                if (fgets(pb, sizeof(pb), pf)) {
-                    size_t n = strlen(pb);
-                    while (n > 0 && (pb[n - 1] == '\n' || pb[n - 1] == ' ')) pb[--n] = '\0';
-                    par_inj = (strcmp(pb, "injector") == 0);
-                }
-                fclose(pf);
-                if (!par_inj) { top = cand; break; }
-            }
+        int cand;
+        if (!nsp_proc_pid_name(de->d_name, &cand)) continue;
+        if (cand == (int)getpid()) continue;
+        if (!nsp_proc_comm_is(cand, "injector")) continue;
+        const int cppid = nsp_proc_ppid(cand);
+        if (cppid > 1 && !nsp_proc_comm_is(cppid, "injector")) {
+            top = cand;
+            break;
         }
     }
     closedir(d);
@@ -1940,26 +1885,14 @@ static int find_proc_pid(const char* name) {
     struct dirent* de;
     int found = 0;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || pid == (int)getpid()) continue; /* 排除自身 */
-        char comm_path[64];
-        snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
-        FILE* fp = fopen(comm_path, "r");
-        if (!fp) continue;
-        char buf[64] = {0};
-        if (fgets(buf, sizeof(buf), fp)) {
-            buf[strcspn(buf, "\n")] = '\0';
-            if (strcmp(buf, name) == 0) {
-                fclose(fp);
-                if (proc_alive(pid)) {
-                    found = pid;
-                    break;
-                } /* 跳过僵尸，取存活实例 */
-                continue;
-            }
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (pid == (int)getpid()) continue; /* 排除自身 */
+        if (!nsp_proc_comm_is(pid, name)) continue;
+        if (proc_alive(pid)) { /* 跳过僵尸，取存活实例 */
+            found = pid;
+            break;
         }
-        fclose(fp);
     }
     closedir(d);
     return found;

@@ -529,3 +529,57 @@ bool nsp_proc_status_int(const char* line, const char* key, int* out) {
     return true;
 }
 
+int nsp_proc_ppid(int pid) {
+    if (pid <= 0) return -1;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return -1;
+    char buf[512];
+    int ppid = -1;
+    if (fgets(buf, sizeof buf, fp)) {
+        /* 格式：pid (comm) state ppid ...；comm 可含空格与 ')'，从最后一个 ')' 往后数。
+           state 是单个字符，其后一个空格，再往后才是 PPid——逐字符校验，不做
+           无校验的 sscanf/atoi（那是收敛前 4 份副本的共同缺陷）。 */
+        const char* close = strrchr(buf, ')');
+        if (close && close[1] == ' ') {
+            const char* p = close + 2;
+            if (p[0] != '\0' && p[1] == ' ') {
+                p += 2;
+                if (*p >= '0' && *p <= '9') {
+                    int val = 0;
+                    bool ok = true;
+                    while (*p >= '0' && *p <= '9') {
+                        if (val > (INT_MAX - (*p - '0')) / 10) {
+                            ok = false; /* 溢出即判否，不折回负数 */
+                            break;
+                        }
+                        val = val * 10 + (*p - '0');
+                        p++;
+                    }
+                    if (ok && (*p == '\0' || *p == ' ' || *p == '\n')) ppid = val;
+                }
+            }
+        }
+    }
+    fclose(fp);
+    return ppid;
+}
+
+bool nsp_proc_comm_is(int pid, const char* name) {
+    if (pid <= 0 || !name) return false;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return false;
+    char buf[64];
+    bool match = false;
+    if (fgets(buf, sizeof buf, fp)) {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
+        match = (strcmp(buf, name) == 0);
+    }
+    fclose(fp);
+    return match;
+}
+

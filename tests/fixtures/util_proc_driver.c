@@ -15,6 +15,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/prctl.h>
 #include <unistd.h>
 
 #include "nsp_constants.h"
@@ -49,6 +50,43 @@ static bool nsp_app_rules_dir_uid(const char* name, int* uid) {
     if (uid) *uid = atoi(name + plen);
     return true;
 }
+
+/* 旧口径（log_ctl.c / rule_server.c 各写一份）：strrchr 找最后一个 ')' 后交给
+   无校验的 sscanf/atoi——PPid 不是数字时拿到 0 也算成功。 */
+static int nsp_proc_ppid(int pid) {
+    char path[64];
+    char buf[512];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return -1;
+    int ppid = -1;
+    if (fgets(buf, sizeof buf, fp)) {
+        char* rp = strrchr(buf, ')');
+        int field = 0;
+        if (rp && sscanf(rp + 1, " %*c %d", &field) == 1) ppid = field;
+    }
+    fclose(fp);
+    return ppid;
+}
+
+/* 旧口径：fopen + trim + strcmp（旧调用点都传字面量，故这里保留 NULL 判空，
+   否则对照模式会直接段错误而不是报错）。 */
+static bool nsp_proc_comm_is(int pid, const char* name) {
+    if (!name) return false;
+    char path[64];
+    char buf[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return false;
+    bool match = false;
+    if (fgets(buf, sizeof buf, fp)) {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
+        match = (strcmp(buf, name) == 0);
+    }
+    fclose(fp);
+    return match;
+}
 #else
 #include "nsp_util.h"
 #endif
@@ -78,6 +116,17 @@ static void check_rules_dir(const char* name, const char* input, bool want_ok, i
     int got = -12345;
     const bool got_ok = nsp_app_rules_dir_uid(input, &got);
     report(name, got_ok, got_ok ? got : 0, want_ok, want);
+}
+
+static void check_ppid(const char* name, int pid, bool want_ok, int want) {
+    const int got = nsp_proc_ppid(pid);
+    const bool got_ok = got >= 0;
+    report(name, got_ok, got_ok ? got : 0, want_ok, want);
+}
+
+static void check_comm(const char* name, int pid, const char* want_name, bool want) {
+    const bool got = nsp_proc_comm_is(pid, want_name);
+    report(name, got, got ? 1 : 0, want, 1);
 }
 
 int main(void) {
@@ -126,6 +175,27 @@ int main(void) {
     check_rules_dir("C21_rules_leading_zero", "App-rules-007", true, 7);
     check_rules_dir("C22_rules_lowercase", "app-rules-10", false, 0);
     check_rules_dir("C23_rules_not_family", "App-rulesx", false, 0);
+
+
+    /* /proc/<pid>/stat 的 PPid：公共实现要求字段真的是数字且后面紧跟空白/换行，
+       读不到或解析不出返回 -1。 */
+    check_ppid("P1_ppid_self", (int)getpid(), true, (int)getppid());
+    check_ppid("P2_ppid_init", 1, true, 0);
+    check_ppid("P3_ppid_missing", 999999, false, 0);
+    check_ppid("P4_ppid_zero", 0, false, 0);
+    check_ppid("P5_ppid_negative", -5, false, 0);
+
+    /* /proc/<pid>/comm：内核任务名，pid 被回收后必然对不上。自身 comm 用
+       prctl 改名后比对，避免依赖可执行文件名（超过 15 字符会被截断）。 */
+    if (prctl(PR_SET_NAME, "utilprobe", 0, 0, 0) == 0) {
+        check_comm("M1_comm_self_named", (int)getpid(), "utilprobe", true);
+        check_comm("M2_comm_self_wrong", (int)getpid(), "utilprobe2", false);
+    } else {
+        report("M1_comm_self_named", false, 0, true, 1);
+        report("M2_comm_self_wrong", false, 0, false, 0);
+    }
+    check_comm("M3_comm_missing_pid", 999999, "injector", false);
+    check_comm("M4_comm_null_name", (int)getpid(), NULL, false);
 
     printf("total_fails=%d\n", g_fails);
     return g_fails;
