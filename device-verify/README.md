@@ -196,6 +196,14 @@ zygisk post-specialize 重试」→ `Companion: POST ... → OK`。
 | OPD2404（OnePlus，KernelSU） | Android 16 / SDK 36 | **135 通过 / 0 失败 / 0 跳过**，退出码 0 | 事件通道订阅者 12s 内登记（MPM 在位），走 `--wait-subscriber 25000` 时「相册可见」为真断言 |
 | xaga（Redmi 22041216C，KernelSU） | Android 15 / SDK 35 | **134 通过 / 0 失败 / 1 跳过**，退出码 0 | 25s 内无订阅者（该机未激活 MPM）→「相册可见」记为 `⏭` 环境不具备，不再假红 |
 
+收尾复跑（验证二进制按 `HEAD 7d5b76a` 重建，即带上顶层目录告警折叠，且**不传**
+`--wait-subscriber`、用新默认 25000）：OPD2404 **135 通过 / 0 失败 / 0 跳过**，
+退出码 0，墙钟 59.9s；`sys.log` 354 行 = DEBUG 277 / INFO 62 / WARN 15 / ERROR 0
+（同机上一轮 WARN 34 条，差值正是折叠掉的 19 条）。折叠现场：
+`12 个 → 3 条带路径 + 「另有 9 个」`、`15 个 → 3 条 + 「另有 12 个」`，
+两次启动共 8 行，旧实现同样场景是 27 行逐条。订阅者在起验证实例后 12s 登记
+（`07:58:44` vs 启动 `07:58:32`），故新默认等得住，「相册可见」走真断言通过。
+
 - 两次的探针侧全绿：ftp/sftp 的 write+read+list+canary 与宿主后端内容一致、真实存储零侧漏；
   iso 十步（沙盒共享目录 + /Android 整树 + 私有 obb/media + ALLOW 豁免）；hide 两阶段
   （B 阶段 stat 与写均 ENOENT、列举只剩夹具）；unlink 七步（`new_hidden=0`、
