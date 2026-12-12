@@ -5,16 +5,19 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
-#define read_file_dynamic submount_test_read_file_dynamic
 #define log_internal submount_test_log_internal
 #define kill submount_test_kill
 #ifndef MOUNT_MANAGER_SRC
 #define MOUNT_MANAGER_SRC "mount_manager.c"
 #endif
 #include MOUNT_MANAGER_SRC
-#undef read_file_dynamic
 #undef log_internal
 #undef kill
+
+#include <fcntl.h>
+#include <stdarg.h>
+#include <sys/mman.h>
+#include <unistd.h>
 
 static const char* const test_pkg = "com.test.app";
 static AppConfig app, category;
@@ -72,13 +75,40 @@ static void set_rule(AppConfig* cfg, int type, const char* path) {
     }
 }
 
-/* Synthetic mountinfo forces the production mount-state parser fallback. */
-char* submount_test_read_file_dynamic(const char* path, size_t* out_size, size_t max_size) {
-    (void)path;
-    (void)max_size;
-    const char* text = "100 99 0:1 / /storage/emulated rw - sdcardfs sdcardfs rw\n";
-    if (out_size) *out_size = strlen(text);
-    return strdup(text);
+/* Synthetic mountinfo forces the production mount-state parser fallback: the read
+ * path is the public scanner (nsp_mountinfo_scan → fopen("/proc/<pid>/mountinfo")),
+ * so the seam is --wrap=fopen rather than a read_file_dynamic stub. */
+static const char kSyntheticMountinfo[] =
+    "100 99 0:1 / /storage/emulated rw - sdcardfs sdcardfs rw\n";
+FILE* __real_fopen(const char* path, const char* mode);
+FILE* __wrap_fopen(const char* path, const char* mode) {
+    if (path && strstr(path, "mountinfo"))
+        return fmemopen((void*)kSyntheticMountinfo, sizeof kSyntheticMountinfo - 1, "r");
+    return __real_fopen(path, mode);
+}
+/* 旧实现从 read_file_dynamic 读 mountinfo，而它用的是 open(2) 不是 fopen(3)：
+   只 wrap fopen 的话旧源复验读的是测试进程真实的 /proc/<pid>/mountinfo，
+   「新旧同数据」不成立。这里再 wrap open，用 memfd 喂同一份合成内容。 */
+int __real_open(const char* path, int flags, ...);
+int __wrap_open(const char* path, int flags, ...) {
+    if (path && strstr(path, "mountinfo")) {
+        int fd = memfd_create("synthetic_mountinfo", 0);
+        if (fd < 0) return -1;
+        ssize_t w = write(fd, kSyntheticMountinfo, sizeof kSyntheticMountinfo - 1);
+        if (w != (ssize_t)(sizeof kSyntheticMountinfo - 1) || lseek(fd, 0, SEEK_SET) < 0) {
+            close(fd);
+            return -1;
+        }
+        return fd;
+    }
+    if (flags & (O_CREAT | O_TMPFILE)) {
+        va_list ap;
+        va_start(ap, flags);
+        mode_t mode = (mode_t)va_arg(ap, int);
+        va_end(ap);
+        return __real_open(path, flags, mode);
+    }
+    return __real_open(path, flags);
 }
 int submount_test_kill(pid_t pid, int sig) {
     (void)pid;

@@ -110,42 +110,9 @@ static void json_api_error(bool api_mode, const char* cmd, const char* error_msg
 }
 
 /* ========== 配置文件读写辅助 ========== */
-/* /proc/<pid>/comm 是内核写死的任务名，PID 被回收后必然对不上，
-   比仅凭 kill(pid,0) 判活更可靠 */
-static bool proc_comm_is(int pid, const char* name) {
-    char path[64];
-    char buf[64];
-    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-    FILE* fp = fopen(path, "r");
-    if (!fp) return false;
-    bool match = false;
-    if (fgets(buf, sizeof(buf), fp)) {
-        size_t n = strlen(buf);
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
-        match = (strcmp(buf, name) == 0);
-    }
-    fclose(fp);
-    return match;
-}
-
-static int read_proc_ppid(int pid) {
-    char path[64];
-    char buf[512];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    FILE* fp = fopen(path, "r");
-    if (!fp) return -1;
-    int ppid = -1;
-    if (fgets(buf, sizeof(buf), fp)) {
-        /* pid (comm) state ppid ...：comm 可能含空格与括号，从最后一个 ')' 往后数 */
-        char* rp = strrchr(buf, ')');
-        if (rp) {
-            int ppid_field = 0;
-            if (sscanf(rp + 1, " %*c %d", &ppid_field) == 1) ppid = ppid_field;
-        }
-    }
-    fclose(fp);
-    return ppid;
-}
+/* 进程身份（comm / PPid）一律走 nsp_util.h 的公共实现：收敛前这两件事在
+   log_ctl / rule_server / inject_target 各有手写副本（6 份 comm 读、4 份 stat
+   解析），有的不做任何校验就 atoi。 */
 
 /* 注入器 PID 一律从 /proc 现查：进程名由内核维护，进程退出即消失，
    不会像落盘的 PID 文件那样留下指向已回收进程的死号。
@@ -158,12 +125,12 @@ static int resolve_injector_pid(void) {
     int top = -1;
     int any = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || !proc_comm_is(pid, "injector")) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (!nsp_proc_comm_is(pid, "injector")) continue;
         if (any < 0) any = pid;
-        int ppid = read_proc_ppid(pid);
-        if (ppid > 0 && !proc_comm_is(ppid, "injector")) {
+        int ppid = nsp_proc_ppid(pid);
+        if (ppid > 0 && !nsp_proc_comm_is(ppid, "injector")) {
             top = pid;
             break;
         }
@@ -183,12 +150,12 @@ static int resolve_fuse_pid(void) {
     int top = -1;
     int any = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || !proc_comm_is(pid, "fuse_daemon")) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (!nsp_proc_comm_is(pid, "fuse_daemon")) continue;
         if (any < 0) any = pid;
-        int ppid = read_proc_ppid(pid);
-        if (ppid > 0 && !proc_comm_is(ppid, "fuse_daemon")) {
+        int ppid = nsp_proc_ppid(pid);
+        if (ppid > 0 && !nsp_proc_comm_is(ppid, "fuse_daemon")) {
             top = pid;
             break;
         }
@@ -198,18 +165,27 @@ static int resolve_fuse_pid(void) {
 }
 
 /* 全局视图（nsp_global）是否已挂进本进程的挂载表：只做挂载存在性判断。 */
+/* 全局视图是否**有挂载记录**（不是"视图还健康"——那是 fuse.alive 的语义，
+   守护进程死后挂载记录与 fstype 都不变，只看这里会把死视图报成正常）。
+   行缓冲取 4096：mountinfo 的 overlay 行长可以到数百字节，512 会截断后半段的
+   source 字段，于是 nsp_global 落在被截掉的部分 → 明明挂着却报未挂。 */
+static int global_view_cb(const NspMountLine* ln, void* vctx) {
+    /* 收敛前是「整行同时含 fuse 与 nsp_global」的子串判定，路径里带这两个词就能
+       骗过它；现在只在 fstype/source 字段上判。这里只做状态上报，不参与「已替换」
+       对账——视图健康看 fuse.alive。 */
+    const bool fuse = strstr(ln->fstype, "fuse") || strstr(ln->source, "fuse");
+    const bool ours = strstr(ln->fstype, "nsp_global") || strstr(ln->source, "nsp_global");
+    if (!fuse || !ours) return 0;
+    *(bool*)vctx = true;
+    return 1; /* 命中即停 */
+}
+
 static bool global_view_mounted(void) {
-    FILE* fp = fopen("/proc/self/mountinfo", "r");
-    if (!fp) return false;
     bool mounted = false;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "fuse") && strstr(line, "nsp_global")) {
-            mounted = true;
-            break;
-        }
-    }
-    fclose(fp);
+    /* 读取与字段解析走 nsp_util 的唯一实现（旧实现自带一份 fgets 循环，
+       行缓冲 512 → 4096 的修补也就一起消失了） */
+    if (nsp_mountinfo_scan((int)getpid(), nullptr, 0, global_view_cb, &mounted, nullptr) < 0)
+        return false;
     return mounted;
 }
 

@@ -54,6 +54,7 @@ def run_driver():
             "-std=c23", "-O1", "-g", "-D_GNU_SOURCE",
             "-I", str(ROOT / "include"),
             str(DRIVER), str(SRC),
+            str(ROOT / "src" / "core" / "nsp_util.c"),  # nsp_proc_pid_name
             "-o", str(exe),
         ]
         build = subprocess.run(cmd, capture_output=True, text=True)

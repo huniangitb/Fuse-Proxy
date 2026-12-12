@@ -467,6 +467,13 @@ def main():
         if lines:
             ok("ban 原因标注 ABI 不匹配") if "ABI mismatch" in lines[0] else fail(
                 "ban 原因", lines[0])
+        # 拒绝路径本身也要先把内存副本收干净：daemon 是「读进 memfd → dlopen → 校验
+        # ABI → 不匹配就 dlclose + 关 fd」，落 ban 之后 dlclose 可能仍在途，maps 里
+        # 那 4~5 段短暂还在——瞬时读一次就会把「正在卸载」误判成「加载了 5 个 memfd」
+        # （全套并发跑时实测偶发）。等卸载落定再判，也让后面的 fd0 拿到稳定基线。
+        deadline = time.time() + 10
+        while time.time() < deadline and memfd_count(p, "backend_abi") != 0:
+            time.sleep(0.2)
         ok("旧 ABI 模块未加载") if memfd_count(p, "backend_abi") == 0 else fail(
             "旧 ABI 模块被加载了", f"maps 含 {memfd_count(p,'backend_abi')} 个 memfd")
 

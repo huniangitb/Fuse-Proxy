@@ -42,7 +42,7 @@ env -u PYTHONPATH -u BASH_ENV PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin
 
 - 自动按「改动文件 + 改动行符号」匹配套件；`--list` 预览、`--all` 全量（不含 `ON_DEMAND`）、`--layer L0|L1|L2`、`--base <ref>`、`--jobs N`（仅 `PARALLEL_SAFE`）、`--strict`（跳过计失败）。
 - 退出码：`0` 通过、`1` 失败、`77` 整套跳过、`78` 部分跳过、`127` 套件不存在（计失败）。**跳过不算通过**，验收用 `--strict`。
-- 分层：L0 静态/契约（可并行）、L1 GNU 真 FUSE（串行）、L2 Android 拓扑仿真（须核宿主 `mountinfo` 零变化）、L3 真机内核/权限（未做）、L4 设备验收（仅授权后经 `scripts/adb-sh.sh`）。层归属唯一出处是 `tests/run.py` 的 `LAYERS`。
+- 分层：L0 静态/契约（可并行）、L1 GNU 真 FUSE（串行）、L2 Android 拓扑仿真（须核宿主 `mountinfo` 零变化）、L3 真机内核/权限（未做）、L4 设备验收（仅授权后在真机执行，纪律见「设备操作」）。层归属唯一出处是 `tests/run.py` 的 `LAYERS`。
 - **环境坑**：宿主 CLI 会注入 `PYTHONPATH`（`sitecustomize` 把 unlink/rmtree 重定向到回收站）与 `BASH_ENV`（safe-bin 垫 PATH），导致 `test_module_circuit`/`test_inject_mount_env` 假失败——必须像上面那样 `env -u` 剥掉。
 - 失败处理：残留挂载点用 `fusermount3 -u` 清；测试规则文件在 `/tmp/Namespace-Proxy/injector.conf`。
 - **判别性**：新增回归用例必须在旧实现上失败（旧源码副本或 `<X>_SRC=`/`FUSE_DAEMON=<旧二进制>` 复验）。
@@ -50,10 +50,10 @@ env -u PYTHONPATH -u BASH_ENV PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin
 
 ## 设备操作（生产级隔离）
 
-- 真机视为生产：一切设备命令经 `scripts/adb-sh.sh`（PATH 垫片 + `adb-safe.sh` + `set -u` + 变更/生产路径文本预检）；禁止裸 `adb shell` 做变更。
-- 测试 I/O 一律 `su shell` 降权（实测 uid=gid=2000、CapEff=0），root 只建/卸挂载；backing 只用 `SAFE_ROOT` 合成 fixture，生产 backing 永不进测试挂载。
-- 设备侧脚本 source harness 后危险命令（rm/umount/mv/cp/dd/chmod/chown/kill…）被影子化，绕过须 `command`/绝对路径（评审可见）；预检有**子串误报**：「arm64」「hidden」「nearme」「watermark」分别命中 rm/dd/rm/rm——换词或拆写，别加 `--unsafe-ok` 了事。
-- 全链路功能验证见 `device-verify/README.md`（隔离配置根 + 探针 APK；生产配置只读并前后比对 sha256）。
+- 真机视为生产：设备命令一律 `adb shell 'su -c …'`，**禁止裸 `adb shell` 做变更**；变更前先核对目标路径。
+- 测试 I/O 一律 `su shell` 降权（实测 uid=gid=2000、CapEff=0），root 只建/卸挂载；backing 只用 `/data/local/tmp/nsp_safe` 下的合成 fixture，生产 backing 永不进测试挂载。
+- 四条文字约束（原 `adb-sh`/`adb-safe` 垫片已删，改由评审把关，逐条对应事故，见 `CONTRIBUTING.md` §6）：① 写/删/卸载只落在 scratch 根（`/data/local/tmp/nsp_safe`、`/data/local/tmp/nsp_verify`）之下，路径用字面量拼，不经可能展开成空的变量；② 卸载循环到 `/proc/mounts` 消失，失败即 die，**错误禁止 `2>/dev/null` 吞掉**（事故就是这样把「一个都没卸掉」当成成功，随后的 `rm -rf` 走进活 FUSE 镜像，删掉真实 backing）；③ `set -u` 常开；④ 生产配置 `/data/Namespace-Proxy` 只读，验证前后比对 sha256。
+- 全链路功能验证见 `device-verify/README.md`（隔离配置根 + 探针 APK；入口 `device-verify/host/run-verify.py`）。设备侧的提权写操作只经 `device-verify/device/verify-device.sh`（宿主只经 `su -c` 启动它的指定动作，提权动作集中在它内部），宿主自己只用 adb 的非提权原语（push / install / reverse / logcat）并清掉自己 push 的引导件——这一对是上面四条规则的唯一授权例外，边界与两个 opt-in 开关见 `CONTRIBUTING.md` §6。
 
 ## 架构要点（只留陷阱型事实）
 

@@ -6,6 +6,7 @@
 #include "ns_mnt_wait.h"
 
 #include "ns_mnt_watch.h"
+#include "nsp_util.h"
 
 #include <errno.h>
 #include <poll.h>
@@ -22,10 +23,6 @@
 #define NS_MNT_WAIT_FAST_WINDOW_US (16 * 1000L)
 #define NS_MNT_WAIT_ARM_FAST_US 200L
 #define NS_MNT_WAIT_ARM_US 2000L
-
-static long mono_elapsed_us(const struct timespec* from, const struct timespec* to) {
-    return (to->tv_sec - from->tv_sec) * 1000000L + (to->tv_nsec - from->tv_nsec) / 1000L;
-}
 
 static void arm_to_timespec(struct timespec* ts, long us) {
     if (us < 0) us = 0;
@@ -66,7 +63,7 @@ long ns_mnt_wait_switch(int pid, dev_t ns_dev, ino_t ns_ino, long budget_ms, boo
             break;
         }
         clock_gettime(CLOCK_MONOTONIC, &tn);
-        long waited_us = mono_elapsed_us(&t0, &tn);
+        long waited_us = (long)nsp_timespec_delta_us(&t0, &tn);
         long left_us = budget_us - waited_us;
         if (left_us <= 0) break;
         long base_us = (watch_fd >= 0 && waited_us < NS_MNT_WAIT_FAST_WINDOW_US)
@@ -100,5 +97,5 @@ long ns_mnt_wait_switch(int pid, dev_t ns_dev, ino_t ns_ino, long budget_ms, boo
     }
     if (watch_fd >= 0) close(watch_fd);
     clock_gettime(CLOCK_MONOTONIC, &tn);
-    return mono_elapsed_us(&t0, &tn);
+    return (long)nsp_timespec_delta_us(&t0, &tn);
 }

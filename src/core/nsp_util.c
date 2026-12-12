@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
 #include <signal.h>
 #include <pthread.h>
 #include <stddef.h>
@@ -20,6 +21,7 @@
 #include <sys/stat.h>
 #include <sys/types.h>
 #include <sys/un.h>
+#include <time.h>
 #include <unistd.h>
 
 char* nsp_str_trim(char* s) {
@@ -210,6 +212,41 @@ void nsp_app_rule_path(const char* config_dir, int uid, const char* pkg, char* o
 }
 
 bool nsp_switch_on(const char* val) { return val && (strcmp(val, "ON") == 0 || strcmp(val, "1") == 0); }
+
+bool nsp_str_parse_uint_range(const char* s, int lo, int hi, int* out) {
+    if (!s || !*s) return false;
+    long v = 0;
+    for (const char* p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+        v = v * 10 + (*p - '0');
+        /* 先按 hi 截断再继续累加：溢出 UB 会把 /4294967296 变成 0（见
+           common_parse_user_layer 的事故记录），这里一律判非法 */
+        if (v > hi) return false;
+    }
+    if (v < lo) return false;
+    if (out) *out = (int)v;
+    return true;
+}
+
+bool nsp_path_under_or_eq(const char* path, const char* prefix) {
+    if (!path || !prefix || !path[0] || !prefix[0]) return false;
+    if (strcmp(prefix, "/") == 0) return true;
+    const size_t plen = strlen(prefix);
+    if (strncmp(path, prefix, plen) != 0) return false;
+    return path[plen] == '\0' || path[plen] == '/';
+}
+
+bool nsp_app_rules_dir_uid(const char* name, int* uid) {
+    if (!name) return false;
+    if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
+        if (uid) *uid = 0;
+        return true;
+    }
+    /* "-" 后缀形态长度 = "App-rules-" 字面量长度（sizeof-1 = 10） */
+    const size_t plen = sizeof(NSP_APP_RULES_DIRNAME "-") - 1;
+    if (strncmp(name, NSP_APP_RULES_DIRNAME "-", plen) != 0) return false;
+    return nsp_str_parse_uint_range(name + plen, 0, MAX_REASONABLE_UID - 1, uid);
+}
 
 bool nsp_is_app_rules_dirname(const char* name) {
     /* "-" 后缀形态长度 = "App-rules-" 字面量长度（sizeof-1 = 10） */
@@ -454,5 +491,252 @@ int nsp_getline_capped(FILE* fp, char** buf, size_t* cap, size_t max, size_t* ou
         *buf = nb;
         *cap = ncap;
     }
+}
+
+uint64_t nsp_mono_ms(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+}
+
+int64_t nsp_mono_us(void) {
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
+    return (int64_t)ts.tv_sec * 1000000 + (int64_t)(ts.tv_nsec / 1000);
+}
+
+int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec* to) {
+    if (!from || !to) return 0;
+    return (int64_t)(to->tv_sec - from->tv_sec) * 1000000 +
+           (int64_t)(to->tv_nsec - from->tv_nsec) / 1000;
+}
+
+void nsp_timespec_add_ms(struct timespec* ts, int64_t ms) {
+    if (!ts) return;
+    /* C 的 % 对负数向零截断，故余数落在 (-1000, 1000)：下面的循环归一化能覆盖。 */
+    ts->tv_sec += (time_t)(ms / 1000);
+    ts->tv_nsec += (long)((ms % 1000) * 1000000L);
+    while (ts->tv_nsec >= 1000000000L) {
+        ts->tv_nsec -= 1000000000L;
+        ts->tv_sec += 1;
+    }
+    while (ts->tv_nsec < 0) {
+        ts->tv_nsec += 1000000000L;
+        ts->tv_sec -= 1;
+    }
+}
+
+bool nsp_deadline_after_ms(int clockid, int64_t ms, struct timespec* out) {
+    if (!out) return false;
+    struct timespec now;
+    if (clock_gettime((clockid_t)clockid, &now) != 0) return false;
+    nsp_timespec_add_ms(&now, ms);
+    *out = now;
+    return true;
+}
+
+int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to) {
+    if (!from || !to) return 0;
+    /* 毫秒按「秒差 ×1000 + 纳秒差 / 1e6」算，不走微秒中转：两次截断（ns→µs→ms）
+       在跨秒且纳秒差不是整毫秒时会比朴素表达式少 1ms（{1,900000000} →
+       {2,100000001} 是 201ms，经微秒中转得 200ms），预算边界因此可能多等一轮。
+       两个表达式对整毫秒输入同值，故这是纯等价重构。 */
+    return (int64_t)(to->tv_sec - from->tv_sec) * 1000 +
+           (int64_t)(to->tv_nsec - from->tv_nsec) / 1000000;
+}
+
+bool nsp_uid_is_isolated(uid_t uid) {
+    const uid_t app_id = uid % NSP_PER_USER_UID_STRIDE;
+    return app_id >= NSP_ISOLATED_APP_ID_MIN && app_id <= NSP_ISOLATED_APP_ID_MAX;
+}
+
+bool nsp_uid_is_skipped(uid_t uid) {
+    return uid == 0 || uid == (uid_t)-1 || nsp_uid_is_isolated(uid);
+}
+
+bool nsp_proc_pid_name(const char* name, int* out) {
+    int pid;
+    if (!nsp_str_parse_uint_range(name, 1, INT_MAX, &pid)) return false;
+    if (out) *out = pid;
+    return true;
+}
+
+bool nsp_proc_status_int(const char* line, const char* key, int* out) {
+    if (!line || !key || !out) return false;
+    const size_t klen = strlen(key);
+    if (klen == 0 || strncmp(line, key, klen) != 0) return false;
+    const char* p = line + klen;
+    while (*p == ' ' || *p == '\t') p++;
+    if (*p < '0' || *p > '9') return false;
+    int val = 0;
+    while (*p >= '0' && *p <= '9') {
+        if (val > (INT_MAX - (*p - '0')) / 10) return false; /* 溢出即判否，不折回负数 */
+        val = val * 10 + (*p - '0');
+        p++;
+    }
+    *out = val;
+    return true;
+}
+
+int nsp_proc_ppid(int pid) {
+    if (pid <= 0) return -1;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/stat", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return -1;
+    char buf[512];
+    int ppid = -1;
+    if (fgets(buf, sizeof buf, fp)) {
+        /* 格式：pid (comm) state ppid ...；comm 可含空格与 ')'，从最后一个 ')' 往后数。
+           state 是单个字符，其后一个空格，再往后才是 PPid——逐字符校验，不做
+           无校验的 sscanf/atoi（那是收敛前 4 份副本的共同缺陷）。 */
+        const char* close = strrchr(buf, ')');
+        if (close && close[1] == ' ') {
+            const char* p = close + 2;
+            if (p[0] != '\0' && p[1] == ' ') {
+                p += 2;
+                if (*p >= '0' && *p <= '9') {
+                    int val = 0;
+                    bool ok = true;
+                    while (*p >= '0' && *p <= '9') {
+                        if (val > (INT_MAX - (*p - '0')) / 10) {
+                            ok = false; /* 溢出即判否，不折回负数 */
+                            break;
+                        }
+                        val = val * 10 + (*p - '0');
+                        p++;
+                    }
+                    if (ok && (*p == '\0' || *p == ' ' || *p == '\n')) ppid = val;
+                }
+            }
+        }
+    }
+    fclose(fp);
+    return ppid;
+}
+
+/* 预筛：nprefixes == 0 时全放行。只做 strstr，不做边界判定——边界由调用方
+   按 mount_point 精确比对（这里挡掉的是绝大多数无关行，省掉字段级解析）。 */
+static bool mi_prefilter(const char* line, const char* const* prefixes, int nprefixes) {
+    if (nprefixes <= 0 || !prefixes) return true;
+    for (int i = 0; i < nprefixes; i++) {
+        if (prefixes[i] && prefixes[i][0] && strstr(line, prefixes[i])) return true;
+    }
+    return false;
+}
+
+int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int nprefixes,
+                            NspMountLineFn cb, void* ctx, NspMountStats* out_stats) {
+    if (!path || !cb) return -1;
+    NspMountStats st = {0};
+    FILE* fp = fopen(path, "re");
+    if (!fp) return -1;
+    /* seq_file 每次 read 都从头重放挂载表（按字节偏移重放到当前位置），缓冲越小
+       越亏：默认 4KB 时真机 2.6MB 的挂载表要 ~640 次 read，等价 O(n²)。
+       堆缓冲而非 static：后台线程与主循环可能并发扫描。 */
+    char* iobuf = malloc(1u << 18);
+    if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
+    int count = 0;
+    int read_err = 0; /* 非 0 = 没读完：结论未知，绝不冒充完整挂载表 */
+    char line[4096];
+    for (;;) {
+        if (!fgets(line, sizeof line, fp)) {
+            /* 读失败与读到末尾必须分开：把「只读到半张表」当成「表里没有」，
+               上层就会在活着的视图上再挂一层（路由规则随即失效）。
+               EINTR 同样算失败、不重试：stdio 在 read 出错时已经把攒下的半行
+               丢掉了，重试只能从下一行的中间续读，会静默漏掉一条记录还回报
+               「读完了」——挂载表判断最怕的就是这种"看起来成功"的残缺。
+               调用方拿到 -1 会保持原状，下一轮再看。errno 在出错这一刻就地保存：
+               fclose 等后续调用会覆盖它，而 ferror 置位却没写 errno 时容易拿到
+               上一次的残留值。 */
+            if (!ferror(fp)) break;
+            read_err = errno ? errno : EIO;
+            break;
+        }
+        /* 超长行（填满缓冲且没遇换行）：整行丢弃并吃掉残段，绝不把一行裂成两条
+           畸形条目——碎片化的挂载点会让上层 umount 到错误位置。
+           这里不告警：本文件必须能脱离 common.c（log_internal）单独链接。 */
+        const size_t llen = strlen(line);
+        if (llen == sizeof line - 1 && line[llen - 1] != '\n') {
+            int c;
+            while ((c = fgetc(fp)) != EOF && c != '\n') {
+            }
+            /* 丢残段时也可能读错：这条路径不走 fgets，不在这里留住错误就再没有
+               地方会看见它（回调提前收工时更是如此），整份扫描会带着"读完了"的
+               结论返回。 */
+            if (c == EOF && ferror(fp)) {
+                read_err = errno ? errno : EIO;
+                break;
+            }
+            st.truncated = true;
+            continue;
+        }
+        st.lines++;
+        st.bytes += (long)llen;
+        if (!mi_prefilter(line, prefixes, nprefixes)) continue;
+        st.candidates++;
+        char mp[PATH_MAX] = {0};
+        char dev[64] = {0};
+        /* mount ID 与 parent ID 也解析出来：同一 mount_point 出现多行时，"哪一行
+           在最上面"只能从父子关系得出（见 mount_manager.c 的 mnt_probe_cb）。 */
+        int mount_id = 0;
+        int parent_id = 0;
+        if (sscanf(line, "%d %d %63s %*s %4095s", &mount_id, &parent_id, dev, mp) != 4) continue;
+        char fstype[64] = {0};
+        char src[PATH_MAX] = {0};
+        const char* sep = strstr(line, " - ");
+        if (sep && sscanf(sep + 3, "%63s %4095s", fstype, src) < 1) src[0] = '\0';
+        int depth = 0;
+        for (const char* p = mp; *p; p++)
+            if (*p == '/') depth++;
+        const NspMountLine ln = {.mount_point = mp,
+                                 .source = src,
+                                 .fstype = fstype,
+                                 .dev = dev,
+                                 .depth = depth,
+                                 .mount_id = mount_id,
+                                 .parent_id = parent_id};
+        count++;
+        if (cb(&ln, ctx) != 0) break;
+    }
+    /* 早退（回调说不用看了）时不进错误分支，不会误报。 */
+    fclose(fp);
+    free(iobuf);
+    if (out_stats) *out_stats = st;
+    if (read_err) {
+        errno = read_err;
+        return -1;
+    }
+    return count;
+}
+
+int nsp_mountinfo_scan(int pid, const char* const* prefixes, int nprefixes, NspMountLineFn cb,
+                       void* ctx, NspMountStats* out_stats) {
+    if (pid <= 0) return -1;
+    char path[64];
+    /* 自身进程走 /proc/self：省一次 pid 复用竞态窗口，也是既有实现与测试桩
+       （--wrap=fopen 匹配 "/proc/self/mountinfo"）依赖的字面形态。 */
+    if (pid == (int)getpid())
+        snprintf(path, sizeof path, "/proc/self/mountinfo");
+    else
+        snprintf(path, sizeof path, "/proc/%d/mountinfo", pid);
+    return nsp_mountinfo_scan_file(path, prefixes, nprefixes, cb, ctx, out_stats);
+}
+
+bool nsp_proc_comm_is(int pid, const char* name) {
+    if (pid <= 0 || !name) return false;
+    char path[64];
+    snprintf(path, sizeof path, "/proc/%d/comm", pid);
+    FILE* fp = fopen(path, "r");
+    if (!fp) return false;
+    char buf[64];
+    bool match = false;
+    if (fgets(buf, sizeof buf, fp)) {
+        size_t n = strlen(buf);
+        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
+        match = (strcmp(buf, name) == 0);
+    }
+    fclose(fp);
+    return match;
 }
 

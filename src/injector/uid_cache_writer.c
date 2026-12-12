@@ -4,6 +4,7 @@
 #include "uid_cache_writer.h"
 
 #include "nsp_log.h"
+#include "nsp_util.h"
 
 #include <errno.h>
 #include <pthread.h>
@@ -28,12 +29,11 @@ static bool g_ucw_stop;
 
 static struct timespec ucw_realtime_deadline(int ms) {
     struct timespec t;
-    clock_gettime(CLOCK_REALTIME, &t);
-    t.tv_sec += ms / 1000;
-    t.tv_nsec += (long)(ms % 1000) * 1000000L;
-    if (t.tv_nsec >= 1000000000L) {
-        t.tv_sec++;
-        t.tv_nsec -= 1000000000L;
+    if (!nsp_deadline_after_ms(CLOCK_REALTIME, ms, &t)) {
+        /* 时钟读不到：给一个立即到期的 deadline，等价于「本次等待不阻塞」，
+           比拿未初始化的 timespec 去 timedwait 安全。 */
+        t.tv_sec = 0;
+        t.tv_nsec = 0;
     }
     return t;
 }

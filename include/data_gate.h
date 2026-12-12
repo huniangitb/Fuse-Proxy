@@ -34,7 +34,7 @@ typedef enum NspDataWhy {
     NSP_DATA_WHY_BOOT,    /* 系统还没报 boot_completed：用户空间尚在半途 */
     NSP_DATA_WHY_VOLD,    /* vold 还没跑完 post-fs-data：/data 尚未就位 */
     NSP_DATA_WHY_CE,      /* 该用户的 CE 还没解锁 */
-    NSP_DATA_WHY_ROOT,    /* 存储根打不开（还没建，或当前上下文读不到） */
+    NSP_DATA_WHY_ROOT,    /* 存储根还没建（opendir 给 ENOENT/ENOTDIR）；读不到按未知处理 */
     NSP_DATA_WHY_UNKNOWN, /* 没有任何观测可依（调用方没给事实） */
 } NspDataWhy;
 

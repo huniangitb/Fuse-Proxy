@@ -237,9 +237,14 @@ static void log_open_unlink_direct(const char* path) {
     LOG_DBG("open-unlink 本地直删（累计 %lu 次，此后只报目录）: %s/", n, dir);
 }
 
+/* 这些 errno 是内核/框架对**合法调用**给出的普通答案，不是故障：应用（尤其文件
+   管理器遍历目录）每秒钟能触发上千次。ENOENT/EEXIST/EROFS 之外补 ENOTEMPTY——
+   vfs_rmdir 对非空目录故意回 -ENOTEMPTY（POSIX 语义，见该函数注释），逐条记
+   ERROR 等于把"探测空目录"变成刷 fuse_crash.log 的开关。EACCES/EPERM 不在此列：
+   那是真的权限拒绝，值得看见。 */
 static void log_fuse_err(const char* op, const char* path, int err_code) {
     int err = err_code < 0 ? -err_code : err_code;
-    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS) {
+    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS && err != ENOTEMPTY) {
         char current_pkg[128] = "unknown";
         struct fuse_context* ctx = fuse_get_context();
         if (ctx) {
@@ -359,12 +364,10 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
 
     /* 子项轻量探测：只判 hidden/redirect_target，不构建真实路径、不触发
        sandbox 目录创建（无规则时直通不过滤） */
-    bool uid_dir = false;
-    if (item_sub_out[0] == '/' && isdigit((unsigned char)item_sub_out[1])) {
-        const char* dg = item_sub_out + 1;
-        while (isdigit((unsigned char)*dg)) dg++;
-        uid_dir = (*dg == '\0' || *dg == '/');
-    }
+    /* 用户层判定走唯一出口：手写 isdigit 循环把 /999999999999 也当 uid 目录，
+       而 common_parse_user_layer 对超出 int 的数字串 fail-closed（atoi 溢出是 UB，
+       实测 /4294967296/x 会被别名成 /0/x——把别人的存储当成本用户）。 */
+    const bool uid_dir = (common_parse_user_layer(item_sub_out, NULL, NULL) == 1);
     struct fuse_context* c = fuse_get_context();
     NspQueryCtx q = {
         .uid = uid, .pid = c ? c->pid : 0, .gid = c ? c->gid : 0, .path = item_fuse_out};
@@ -1877,7 +1880,11 @@ static int vfs_rmdir(const char* path) {
                monitor_on);
     if (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET) {
         if (!fw_virtual_dir_empty(path, sub_path, p, current_pkg, path_user_id, ctx->uid)) {
-            log_fuse_err("RMDIR_NOT_EMPTY", path, ENOTEMPTY);
+            /* 这是我方主动拒绝（虚拟目录里的结构条目非空），不是内核答案：不走
+               log_fuse_err——它的静默集含 ENOTEMPTY（内核 rmdir 非空的普通答案），
+               套到这里会让"拒绝删除结构条目"变成零记录。降级为 DEBUG：逐事件 ERROR
+               会被应用探测刷爆，但现场仍需能看见是谁在试。 */
+            LOG_DBG("rmdir 拒绝：虚拟目录里的结构条目非空，不改动存储根 %s", path);
             VFS_RETURN(-ENOTEMPTY);
         }
         int ret = rmdir(p);
@@ -2712,7 +2719,9 @@ static int vfs_fallocate(const char* path, int mode, off_t offset, off_t length,
     if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
         fd = (int)fi->fh;
     } else {
-        fd = open(p, O_WRONLY);
+        /* 与 vfs_truncate 同一口径：O_CLOEXEC 防被 fork+exec 的子进程继承成长期写句柄，
+           O_NONBLOCK 防 backing 里的 FIFO 把 worker 线程阻塞在只写打开上。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
         own_fd = true;
     }
     if (fd == -1) {
@@ -2803,11 +2812,25 @@ static int vfs_fsyncdir(const char* path, int datasync, struct fuse_file_info* f
     VFS_RETURN(0);
 }
 
-/* ACL chmod 的丢弃结果不变，观测沿用框架首个/每 1024 次的有界计数。 */
+/* 属性丢弃（chmod/chown 对结构条目、chmod 对带 ACL 条目）的结果恒定：操作
+   静默成功、mode/属主不变。逐事件记一条等于给应用一个刷日志的开关——文件管理器
+   遍历目录会连打成百上千次，故统一走"首个 + 每 1024 次"的有界计数。
+   **三种原因各自一条序列**：合并成一个计数器时，高频的一类（结构条目 chown）会把
+   另外两类（结构条目 chmod、带 ACL 的 chmod）的"首个"与 1024 序列整体吃掉，日志
+   里就再也分不清到底是谁在丢属性。返回 true 表示这次该打，*out_n 给该原因的累计值
+   （首条 n=1）。why 只能取下面枚举值，调用方是固定字面量，无需范围检查。 */
+enum { DROP_STRUCT_CHMOD = 0, DROP_STRUCT_CHOWN = 1, DROP_ACL_CHMOD = 2, DROP_CAUSE_N };
+
+static bool setattr_drop_due(int why, unsigned long* out_n) {
+    static atomic_ulong seq[DROP_CAUSE_N];
+    unsigned long n = atomic_fetch_add_explicit(&seq[why], 1, memory_order_relaxed) + 1;
+    if (out_n) *out_n = n;
+    return n == 1 || (n & 1023u) == 0;
+}
+
 static void chmod_acl_drop_note(const char* path, mode_t mode) {
-    static atomic_ulong seq;
-    unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
-    if (n == 1 || (n & 1023u) == 0)
+    unsigned long n = 0;
+    if (setattr_drop_due(DROP_ACL_CHMOD, &n))
         LOG_WRN("丢弃带 ACL 条目的 chmod: path=%s mode=%04o（累计 %lu 次）",
                 path, (unsigned)(mode & 07777), n);
 }
@@ -2823,7 +2846,10 @@ static int vfs_chmod(const char* path, mode_t mode, struct fuse_file_info* fi) {
        没有任何调用栈可看）。 */
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o", path, (unsigned)(mode & 07777));
+        unsigned long n = 0;
+        if (setattr_drop_due(DROP_STRUCT_CHMOD, &n))
+            LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o（累计 %lu 次）", path,
+                    (unsigned)(mode & 07777), n);
         VFS_RETURN(0);
     }
     /* 带 POSIX ACL 的条目同样丢弃：chmod(2) 会就地改写 ACL 的 mask 条目，把
@@ -2847,8 +2873,10 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     /* 结构条目同 chmod：属主由存储层决定，丢弃变更并静默成功（AOSP 口径）。 */
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u", path, (unsigned)uid,
-                (unsigned)gid);
+        unsigned long n = 0;
+        if (setattr_drop_due(DROP_STRUCT_CHOWN, &n))
+            LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u（累计 %lu 次）", path,
+                    (unsigned)uid, (unsigned)gid, n);
         VFS_RETURN(0);
     }
     int ret = lchown(p, uid, gid);
@@ -2888,7 +2916,11 @@ static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi)
     if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
         fd = (int)fi->fh;
     } else {
-        fd = open(p, O_WRONLY);
+        /* O_CLOEXEC：这个 fd 只在 ftruncate 期间短暂存在，daemon 随时可能 fork+exec
+           出 ns 操作/pm/logcat 子进程，继承下去会变成长期持有的写句柄（unlink 后
+           空间不回收）。O_NONBLOCK：backing 里若有 FIFO（root/MediaProvider 能建），
+           只写打开会一直阻塞 worker 线程；普通文件上 O_NONBLOCK 无副作用。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
         own_fd = true;
     }
     if (fd == -1) {
@@ -3290,10 +3322,16 @@ static bool is_fuse_bpf_supported(void) {
    条数与最近一条路径样本。
    注意：LOG_DBG 在 log_internal 里**不受级别过滤**（前身 LOG_MON 要求监控日志
    恒可见，见该函数注释），所以限频是这里唯一的抑制手段，别指望 --log-level。 */
-enum { BACKING_DECLINE_RULE = 0, BACKING_DECLINE_GLOBAL_DAC, BACKING_DECLINE_N };
+enum {
+    BACKING_DECLINE_RULE = 0,
+    BACKING_DECLINE_GLOBAL_DAC,
+    BACKING_DECLINE_OPEN,
+    BACKING_DECLINE_N
+};
 static const char* const g_backing_decline_what[BACKING_DECLINE_N] = {
     "规则需仲裁，放弃挂接",
     "全局实例按调用方凭证 DAC，不挂接（见 vfs_backing_setup 注释）",
+    "open backing 目录失败，回落仲裁",
 };
 /* nsp_log_gate 非线程安全：FUSE 多 worker 并发进 vfs_backing_setup，故加锁。
    该分支本就回退全量 mediation（内核不再走 backing），一把短锁的代价可忽略。 */
@@ -3369,8 +3407,18 @@ static int vfs_backing_setup(const char* path, struct fuse_entry_param* e) {
 
     int bfd = open(real, O_CLOEXEC | O_DIRECTORY | O_RDONLY);
     if (bfd < 0) {
-        LOG_DBG("FUSE backing: open(%s) = %s", real, strerror(errno));
-        return -errno;
+        /* 与上面两个 decline 同一类洪水：内核不缓存「这个 dentry 挂不上 backing」
+           的结论，热点子树每查一次就再问一次，同一个 EACCES/ENOENT 能刷满 sys.log
+           （线上 /0/MM1TT 就是这么被刷爆的）。errno 先存下来（限频闸里会动 errno），
+           再把路径与 errno 并进样本按原因限频。 */
+        const int open_errno = errno;
+        char why[NSP_LOG_GATE_SAMPLE_MAX + 64];
+        /* 路径显式截到样本一半宽：real 是 PATH_MAX，直接 %s 会被
+           -Wformat-truncation 判成可能截断（这条日志只要前缀就够定位） */
+        snprintf(why, sizeof why, "%.*s (errno=%d %s)", (int)(sizeof(why) / 2), real,
+                 open_errno, strerror(open_errno));
+        backing_decline_log(BACKING_DECLINE_OPEN, why);
+        return -open_errno;
     }
 
     /* 线程所有权建立失败则保持 mediation；尚未发布的 fd 可以直接关，不能

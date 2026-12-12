@@ -59,12 +59,6 @@ static int g_timerfd = -1;
 
 static void* nsp_comm_thread(void* arg);
 
-static uint64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static void ch_setup(void) {
     if (g_ch_init) return;
     for (int c = 0; c < NSP_CH__N; c++) {
@@ -205,10 +199,9 @@ static void arm_timer(uint64_t at_ms) {
         timerfd_settime(g_timerfd, 0, &ts, NULL); /* 撤防 */
         return;
     }
-    uint64_t now = now_ms();
+    uint64_t now = nsp_mono_ms();
     uint64_t delta = (at_ms > now) ? (at_ms - now) : 1;
-    ts.it_value.tv_sec = (time_t)(delta / 1000u);
-    ts.it_value.tv_nsec = (long)((delta % 1000u) * 1000000u);
+    nsp_timespec_add_ms(&ts.it_value, (int64_t)delta);
     timerfd_settime(g_timerfd, 0, &ts, NULL);
 }
 
@@ -235,7 +228,7 @@ static void drain_channel(nsp_ch_t ch_id, bool for_shutdown, uint64_t* earliest)
     channel_t* c = &g_ch[ch_id];
     if (!atomic_load(&c->has_be)) return;
     for (;;) {
-        uint64_t now = now_ms();
+        uint64_t now = nsp_mono_ms();
         uint64_t pending;
         pthread_mutex_lock(&c->lock);
         pending = c->head - c->tail;
@@ -269,7 +262,7 @@ static void drain_channel(nsp_ch_t ch_id, bool for_shutdown, uint64_t* earliest)
             if (r < 0) {
                 /* 链路断：本批剩余计 dropped（有界损失，替代旧 sender 的整环冻结） */
                 c->link_up = false;
-                c->retry_at_ms = now_ms() + c->backoff_ms;
+                c->retry_at_ms = nsp_mono_ms() + c->backoff_ms;
                 if (c->backoff_ms < BACKOFF_MAX_MS) c->backoff_ms *= 2;
                 if (!for_shutdown) {
                     if (*earliest == 0 || c->retry_at_ms < *earliest) *earliest = c->retry_at_ms;

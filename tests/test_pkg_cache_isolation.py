@@ -25,7 +25,8 @@ def run(directory):
     command = cc + ["-std=c23", "-DTARGET_GNU=1", "-Wall", "-Wextra", "-Werror",
                     "-ffunction-sections", "-fdata-sections", "-I" + str(ROOT / "include"),
                     "-I" + str(ROOT / "src/daemon"), str(source),
-                    str(ROOT / "tests/fixtures/pkg_cache_isolation.c"), "-pthread",
+                    str(ROOT / "tests/fixtures/pkg_cache_isolation.c"),
+                    str(ROOT / "src/core/nsp_util.c"), "-pthread",
                     "-Wl,--gc-sections", "-Wl,--wrap=fopen", "-Wl,--wrap=fgets", "-Wl,--wrap=fclose",
                     "-o", str(binary)]
     compiled = subprocess.run(command, cwd=ROOT, capture_output=True, text=True, timeout=30)

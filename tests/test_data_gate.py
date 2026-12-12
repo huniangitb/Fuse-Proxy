@@ -130,6 +130,12 @@ def section_a():
     return fails
 
 
+# 判别性复验用：DATA_GATE_INJECTOR_SRC 指向旧 injector.c 副本（git show <旧提交>:…），
+# 接线契约必须在那份源码上失败，否则断言证明不了任何回归。
+INJECTOR_SRC = Path(os.environ.get("DATA_GATE_INJECTOR_SRC") or
+                    (ROOT / "src" / "injector" / "injector.c"))
+
+
 def read_src(rel):
     return (ROOT / rel).read_text(encoding="utf-8")
 
@@ -164,11 +170,24 @@ def body_of(text, signature):
     return text[start:]
 
 
+def brace_block(text, open_at):
+    """从 open_at 处的 '{' 起按花括号配平取块（含两端花括号）。"""
+    depth = 0
+    for i in range(open_at, len(text)):
+        if text[i] == "{":
+            depth += 1
+        elif text[i] == "}":
+            depth -= 1
+            if depth == 0:
+                return text[open_at:i + 1]
+    return ""
+
+
 def section_b():
     fails = 0
-    injector = read_src("src/injector/injector.c")
+    injector = INJECTOR_SRC.read_text(encoding="utf-8")
     mount_mgr = read_src("src/injector/mount_manager.c")
-    gate_c = read_src("src/injector/data_gate.c")
+    gate_c = GATE_SRC.read_text(encoding="utf-8")  # DATA_GATE_SRC 可换成旧副本复验
     gate_h = read_src("include/data_gate.h")
 
     grepl = body_of(injector, "static void maybe_reconcile_global_replace(void)")
@@ -223,6 +242,46 @@ def section_b():
     fails += check("B13_first_verdict_logged",
                    "g_data_gate_logged_once" in injector,
                    "第一次判定留一行，现场能区分门没接上/门当场放行")
+
+    # B14/B15：门关着时的空转回归。门外不取条目是对的（不烧重试预算），但队首
+    # 条目在门关期间恒为「已到期」——nsp_retry_next_due_ms 给 0，arm_due_timer
+    # 一旦把 defer 当成"另一个更早的 deadline"取 min，定时器就被臂成 1ms：
+    # 主循环 1kHz 空转（每次唤醒还带 3 次属性读 + 一次 opendir），锁屏
+    # direct-boot 期间门不开就是无限空转。两处缺一不可。
+    m = re.search(r"if\s*\(!data_gate_check\(\)\)\s*\{", retry)
+    gate_block = brace_block(retry, m.end() - 1) if m else ""
+    fails += check("B14_gate_closed_defers_timer",
+                   "g_retry_defer_ms" in gate_block and "arm_due_timer()" in gate_block,
+                   "门外早退必须设 defer 并重臂定时器（旧写法直接 return）")
+    arm = body_of(injector, "static void arm_due_timer(void)")
+    fails += check("B15_defer_is_floor_not_min",
+                   "dw > retry_wait" in arm and "dw < wait" not in arm,
+                   "defer 必须把重试唤醒推到到期，而不是取 min（旧写法 = 1ms 空转）")
+
+    # B16：存储根 opendir 失败的 errno 分流。旧实现把任何失败都判成「未就绪」，
+    # 于是 injector 自身上下文被 SELinux 拒绝读 /data/media/<uid>（EACCES）时这道门
+    # 永久关死：不挂载任何应用、现场只有一行 DEBUG。ENOENT/ENOTDIR 才是「还没建」，
+    # 其它 errno 与属性读取同一口径按未知处理（未知不判未就绪，见 data_gate.h）。
+    # B17/B18：defer 的两处唤醒细节。defer 是个"推迟到某时刻再跑"的闸，谁设它谁
+    # 负责臂定时器——但本轮可能是被入队 eventfd / reload 窗口提前唤醒的，一次性
+    # 定时器已烧掉，早退不重臂就没人按 defer 再叫醒一次（首轮快档重试要等到下一个
+    # 1s tick）。反过来，队列空时设 defer 没有意义：arm_due_timer 空队列本来就把
+    # 定时器解除，而留下的过期 defer 会把门开后入队的第一轮重试再拖 100ms。
+    defer_block = brace_block(retry, retry.find("if (g_retry_defer_ms > 0)") + len("if (g_retry_defer_ms > 0)")) \
+        if "if (g_retry_defer_ms > 0)" in retry else ""
+    fails += check("B17_defer_early_return_rearms",
+                   "arm_due_timer()" in defer_block,
+                   "defer 未到期早退必须重臂定时器（旧写法直接 return，快档被拖到 1s tick）")
+    fails += check("B18_gate_defer_needs_pending",
+                   "nsp_retry_next_due_ms(" in gate_block,
+                   "门外设 defer 前必须确认队列非空（否则留下过期 defer 拖慢门开后的首轮重试）")
+
+    root_probe = gate_c[gate_c.find("static int storage_root_state"):]
+    root_probe = root_probe[:root_probe.find("\n}")] if root_probe else ""
+    fails += check("B16_root_probe_errno_split",
+                   "errno == ENOENT" in root_probe and "errno == ENOTDIR" in root_probe and
+                   "NSP_DATA_FACT_UNKNOWN" in root_probe,
+                   "只有 ENOENT/ENOTDIR 算未建；EACCES 等按未知（否则门永久关死）")
     return fails
 
 

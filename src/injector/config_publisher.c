@@ -296,7 +296,11 @@ static int cfgpub_emit(void* ctx, const void* data, size_t len) {
         LOG_WRN("配置广播 %zu 字节超过单帧上限 %d，本次不投递", jlen, CONFIG_REPLY_MAX);
         return 0;
     }
-    LOG_DBG("配置广播: %d 订阅者, JSON 大小 %zu 字节", g_subscriber_count, jlen);
+    /* 0 订阅者时不打：这条日志曾按每次广播刷一行，真机现场一秒 54 条
+       「配置广播: 0 订阅者, JSON 大小 72469 字节」——没有订阅者就没有投递，
+       一行信息量都没有，却把事件循环和日志文件一起占满。 */
+    if (g_subscriber_count > 0)
+        LOG_DBG("配置广播: %d 订阅者, JSON 大小 %zu 字节", g_subscriber_count, jlen);
     for (int i = 0; i < MAX_SUBSCRIBERS; i++) {
         if (!g_subscribers[i].active) continue;
         ssize_t ret = sendto(sock_fd, json, jlen, MSG_NOSIGNAL | MSG_DONTWAIT,

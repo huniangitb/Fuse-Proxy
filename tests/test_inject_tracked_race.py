@@ -60,6 +60,7 @@ def main():
             cmd += ["-I", inc]
         cmd += [
             DRIVER, SRC,
+            os.path.join(ROOT, "src", "core", "nsp_util.c"),  # nsp_proc_ppid（is_zygote_child）
             "-Wl,--wrap=kill",
             "-o", exe,
         ]

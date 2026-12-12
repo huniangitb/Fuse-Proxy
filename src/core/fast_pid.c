@@ -1,6 +1,7 @@
 #ifndef _GNU_SOURCE
 #define _GNU_SOURCE
 #endif
+#include "nsp_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,9 +146,8 @@ int fast_pid_find(const char* target_package) {
             struct linux_dirent64* d = (struct linux_dirent64*)(dirent_buf + bpos);
             if (d->d_reclen == 0) break;
             if (d->d_type == DT_DIR) {
-                char first = d->d_name[0];
-                if (first >= '1' && first <= '9') {
-                    int pid = atoi(d->d_name);
+                int pid;
+                if (nsp_proc_pid_name(d->d_name, &pid)) {
                     if (check_cmdline(pid, target_package)) {
                         found_pid = pid;
                         goto cleanup;
@@ -178,9 +178,8 @@ void fast_pid_each(pid_callback_t callback, void* data) {
             struct linux_dirent64* d = (struct linux_dirent64*)(dirent_buf + bpos);
             if (d->d_reclen == 0) break;
             if (d->d_type == DT_DIR) {
-                char first = d->d_name[0];
-                if (first >= '1' && first <= '9') {
-                    int pid = atoi(d->d_name);
+                int pid;
+                if (nsp_proc_pid_name(d->d_name, &pid)) {
                     if (is_pid_cached(pid)) {
                         bpos += d->d_reclen;
                         continue;

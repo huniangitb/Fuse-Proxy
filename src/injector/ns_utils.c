@@ -24,6 +24,7 @@
 #include <sys/statfs.h>
 #include <sys/sysmacros.h>
 #include "common.h"
+#include "nsp_util.h"
 #include "ns_utils.h"
 #include "ns_global_replace.h"
 #include "fast_search.h"
@@ -158,7 +159,7 @@ int run_in_mnt_ns_timeout(int target_pid, int (*func)(void*), void* args, int* c
         int poll_ret = poll(pfd, 2, timeout_ms);
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        elapsed = (now.tv_sec - t_start.tv_sec) * 1000 + (now.tv_nsec - t_start.tv_nsec) / 1000000;
+        elapsed = (long)nsp_timespec_delta_ms(&t_start, &now);
         if (poll_ret < 0) {
             ret_val = -1;
             break;
@@ -500,7 +501,7 @@ static int do_cross_bind(void* raw_args) {
 int ns_find_family_root(int pid, uid_t app_uid, char* out, size_t outsz) {
     if (!out || outsz == 0) return EINVAL;
     out[0] = '\0';
-    int user_id = (int)(app_uid / 100000u);
+    int user_id = (int)(app_uid / (uid_t)NSP_PER_USER_UID_STRIDE);
     NsMountEntry* all = NULL;
     int n = ns_read_mountinfo_pid(pid, &all);
     if (n < 0) {
@@ -630,12 +631,6 @@ struct NsMountSeg {
 #define NSP_SEG_SAMPLE 1024
 #define NSP_SEG_MAX_PER_SEC 20
 
-static int64_t ns_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
-
 /* 限速状态（多 IPC 挂载线程并发调用 → 用原子计数，不加锁） */
 static unsigned long g_seg_samples;
 static int64_t g_seg_window_ms;
@@ -648,7 +643,7 @@ static void ns_seg_log(const char* pkg, const struct NsMountSeg* seg, int64_t ou
     unsigned long n = __atomic_add_fetch(&g_seg_samples, 1, __ATOMIC_RELAXED);
     bool want = (total_us / 1000 >= NSP_SEG_LOG_MIN_MS) || (n % NSP_SEG_SAMPLE == 0);
     if (!want) return;
-    int64_t now_ms = ns_now_us() / 1000;
+    int64_t now_ms = nsp_mono_us() / 1000;
     if (now_ms - g_seg_window_ms >= 1000) {
         g_seg_window_ms = now_ms;
         g_seg_window_lines = 0;
@@ -712,20 +707,31 @@ struct CombinedMountArgs {
    一个普通空目录，bind 照样"成功"但视图全空）、挂载后校验**目标**（必须真的变成
    FUSE 视图，否则立即回滚，绝不把"挂载成功但空"的状态留给应用）、以及稳态对账的
    族根快查（族根与源都必须还是 FUSE 视图）。 */
-bool ns_path_is_fuse_mount(const char* path) {
+int ns_path_fs_probe(const char* path, int* err_out) {
+    if (err_out) *err_out = 0;
     struct statfs sfs;
-    if (statfs(path, &sfs) != 0) return false;
-    return (unsigned long)sfs.f_type == (unsigned long)FUSE_SUPER_MAGIC;
+    if (statfs(path, &sfs) != 0) {
+        const int err = errno;
+        if (err_out) *err_out = err;
+        return NS_FS_PROBE_FAILED;
+    }
+    return (unsigned long)sfs.f_type == (unsigned long)FUSE_SUPER_MAGIC ? NS_FS_FUSE : NS_FS_NONFUSE;
 }
+
+bool ns_path_is_fuse_mount(const char* path) { return ns_path_fs_probe(path, nullptr) == NS_FS_FUSE; }
 
 /* 合并挂载失败/校验失败后的唯一回滚出口：用应用 ns 内始终存活的族根（
    /mnt/{user,androidwritable,installer}/<uid>/emulated）重新 bind 出原生视图。
    回滚失败即 loud 报错——此时应用存储确实不可用，只能交重试队列按退避接管。 */
-static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_t app_uid) {
+static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_t app_uid,
+                                       bool quiet) {
     char fam_src[PATH_MAX];
     if (ns_find_family_root(getpid(), app_uid, fam_src, sizeof fam_src) == 0 &&
         mount(fam_src, target, nullptr, MS_BIND | MS_REC, nullptr) == 0) {
-        log_internal(LOG_WARN, "[ns_error] [%s] 合并挂载失败已回滚：%s 还原为族根视图 %s（uid=%u）", pkg,
+        /* 回滚成功=失败已被收拾干净：后台通道上这同样是每轮重试都会发生的事，
+           只记 DEBUG；回滚失败（下面那条）任何时候都 loud——那是应用存储真的不可用。 */
+        log_internal(quiet ? LOG_DEBUG : LOG_WARN,
+                     "[ns_error] [%s] 合并挂载失败已回滚：%s 还原为族根视图 %s（uid=%u）", pkg,
                      target, fam_src, (unsigned)app_uid);
     } else {
         log_ns_error(
@@ -741,6 +747,34 @@ static void ns_rollback_to_family_root(const char* pkg, const char* target, uid_
 /* NsMountEntry 类型、NS_MOUNTINFO_MAX、mountinfo 枚举与族根工具
    （ns_read_mountinfo_pid/ns_is_family_root/ns_parse_family_root 等）已拆至
    src/injector/ns_global_replace.c/.h（见头部 include） */
+/* 「缺失属常态」的两条通道：后台重试（readiness<0）与就地快试
+   （0 < readiness ≤ NSP_READINESS_INLINE_MAX_MS，POST 的 20ms）。真机 vold 装配
+   /storage/emulated 要 135–150ms，这两条通道上「目标还没出现 / 源还没传播到位 /
+   挂上了但目标还没变成 FUSE 视图」都是**预期瞬时态**，每次冷启动都会出现，且后台
+   通道还会按 20ms×10 → 100ms×5 → 1/2/4/8s 重试到 20 次。按权威尝试 loud 落
+   error.log 的后果实测过：旧实现 250ms 预算下 error.log 堆了 31 条「缺失(250ms
+   内未出现)」，改成 20ms 后这类噪声只会更多。故这些通道上的失败结论只记 DEBUG，
+   真正的 loud 交给重试耗尽那一次（injector.c 的「挂载重试耗尽」）。
+   就绪门控与失败出口共用这一处判定，避免两处口径漂移。 */
+static bool combined_mount_is_quiet(const struct CombinedMountArgs* args) {
+    return args->readiness_ms < 0 ||
+           (args->readiness_ms > 0 && args->readiness_ms <= NSP_READINESS_INLINE_MAX_MS);
+}
+
+/* 带 errno 的失败（bind）再加一道判据：只有**暂态**才随通道降级。
+   ENODEV/ENOENT＝源还没传播到本 ns；EBUSY＝目标正被别的挂载占着；ENOTCONN＝FUSE
+   连接还没建立；EAGAIN＝瞬时资源不足——这些重试能收敛。EPERM/EACCES（SELinux 拒绝、
+   unshare 后丢了挂载权）、EINVAL（参数问题）重试一万次也一样，任何通道都必须 loud
+   写 error.log：否则真机上「应用存储被 SELinux 挡住」只剩 injector 那条不带 errno 的
+   「挂载重试耗尽」WRN，取证能力比收敛前更差。 */
+static bool combined_mount_err_is_transient(int err) {
+    return err == ENODEV || err == ENOENT || err == EBUSY || err == ENOTCONN || err == EAGAIN;
+}
+
+static bool combined_mount_fail_is_quiet(const struct CombinedMountArgs* args, int err) {
+    return combined_mount_is_quiet(args) && combined_mount_err_is_transient(err);
+}
+
 /* 就绪门控（仅进程生命周期首次注入，先于任何 umount2）：ColorOS 等 ROM 的应用
    命名空间可能尚未建立 /storage/emulated 条目且 /storage tmpfs 只读——旧实现此处
    mkdir_recursive 触发 EROFS 降级。现改为等待 vold 完成装配：5ms 步进（旧实现
@@ -773,8 +807,7 @@ static int ns_wait_ready(const struct CombinedMountArgs* args) {
           未就绪，调用方 fail-open 交后台重试。若按权威尝试 loud 落 error.log，
           真机每次冷启动都会留一条"缺失(20ms 内未出现)"：旧实现 250ms 预算下
           error.log 已有 31 条这种噪声，改成 20ms 后会变成 202/322 次挂载各一条。 */
-    if (args->readiness_ms < 0 || (args->readiness_ms > 0 &&
-                                   args->readiness_ms <= NSP_READINESS_INLINE_MAX_MS)) {
+    if (combined_mount_is_quiet(args)) {
         LOG_DBG("[%s] %s 未就绪（%s，稍后补挂载）", pkg, target,
                 args->readiness_ms < 0 ? "后台通道" : "就地快试");
         return ENOENT;
@@ -802,7 +835,7 @@ static void ns_umount_detach(const char* path) {
 #define SEG_MARK(idx)                             \
     do {                                          \
         if (seg) {                                \
-            int64_t t_now = ns_now_us();          \
+            int64_t t_now = nsp_mono_us();          \
             seg->us[idx] += t_now - t_prev;       \
             t_prev = t_now;                       \
         }                                         \
@@ -817,7 +850,7 @@ static int do_combined_mount(void* raw_args) {
     char (*preserve_paths)[256] = args->preserve_paths;
     int preserve_count = args->preserve_count;
     struct NsMountSeg* seg = args->seg; /* 同步路径才有；NULL = 不计时（零成本） */
-    int64_t t_prev = seg ? ns_now_us() : 0;
+    int64_t t_prev = seg ? nsp_mono_us() : 0;
     /* 就绪门控（先于任何 umount2，见 ns_wait_ready）：预算由调用方给定——
          0（IPC pre-specialize 快速尝试）：只查一次，缺失立即 ENOENT；
          >0（POST / 异步首次注入）：5ms 步进等待 vold 装配完成；
@@ -828,16 +861,41 @@ static int do_combined_mount(void* raw_args) {
     /* 源预检（必须在任何卸载之前）：源要是本命名空间内真实的 FUSE 挂载。旧实现
        先卸载目标再 mount，源不可用就把应用的原生存储视图拆成空目录，回滚再失败
        就是"存储整个空了"。这里提前裁决，目标一点不动。 */
-    bool src_is_fuse = ns_path_is_fuse_mount(source);
+    int src_err = 0;
+    const int src_probe = ns_path_fs_probe(source, &src_err);
     SEG_MARK(NSP_SEG_PRE);
-    if (!src_is_fuse) {
-        log_ns_error(
-            "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载，保持原生视图\n", pkg,
-            source);
-        log_internal(LOG_WARN,
-                     "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载（未就绪或传播"
-                     "未到位），保持原生视图",
-                     pkg, source);
+    if (src_probe == NS_FS_PROBE_FAILED) {
+        /* 连类型都读不到：只有暂态 errno（源还没传播，ENOENT/ENOTCONN）才随通道
+           降级。EACCES/EPERM（SELinux 挡住 statfs）、EIO（底层读错）在任何通道上
+           都必须 loud——旧实现只看返回 false，这两类在后台通道上连 error.log 都
+           进不去，真机现场只剩"挂不上"而没有原因。 */
+        if (combined_mount_is_quiet(args) && combined_mount_err_is_transient(src_err)) {
+            LOG_DBG("[%s] 合并挂载暂缓: 源 %s statfs 失败 errno=%d (%s)，保持原生视图", pkg,
+                    source, src_err, strerror(src_err));
+        } else {
+            log_ns_error("[ns_error] [%s] 合并挂载放弃: 源 %s 探测失败 errno=%d (%s)，保持原生视图\n",
+                         pkg, source, src_err, strerror(src_err));
+            log_internal(LOG_ERROR,
+                         "[ns_error] [%s] 合并挂载放弃: 源 %s statfs 探测失败 errno=%d (%s)，"
+                         "保持原生视图",
+                         pkg, source, src_err, strerror(src_err));
+        }
+        return ENODEV;
+    }
+    if (src_probe == NS_FS_NONFUSE) {
+        if (combined_mount_is_quiet(args)) {
+            /* 后台/就地快试通道：源的传播本来就要等 vold，重试队列会自己再来 */
+            LOG_DBG("[%s] 合并挂载暂缓: 源 %s 在本命名空间还不是 FUSE 挂载，保持原生视图", pkg,
+                    source);
+        } else {
+            log_ns_error(
+                "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载，保持原生视图\n",
+                pkg, source);
+            log_internal(LOG_WARN,
+                         "[ns_error] [%s] 合并挂载放弃: 源 %s 在本命名空间不是 FUSE 挂载（未就绪或"
+                         "传播未到位），保持原生视图",
+                         pkg, source);
+        }
         return ENODEV;
     }
     /* 传播隔离：把目标子树置私有，使随后的 umount/mount 事件只在本命名空间生效。
@@ -921,34 +979,62 @@ static int do_combined_mount(void* raw_args) {
     if (mount(source, target, nullptr, MS_BIND | MS_REC, nullptr) != 0) {
         int err = errno;
         SEG_MARK(NSP_SEG_BIND);
-        log_ns_error(
-            "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)\n",
-            pkg, source, target, err, strerror(err));
-        log_internal(
-            LOG_ERROR,
-            "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)",
-            pkg, source, target, err, strerror(err));
+        /* 只有暂态 errno 才随通道降级：EPERM/EACCES 这类重试也收敛不了，必须 loud */
+        if (combined_mount_fail_is_quiet(args, err)) {
+            LOG_DBG("[%s] 合并挂载暂缓: mount(src=%s, tgt=%s) errno=%d (%s)", pkg, source, target,
+                    err, strerror(err));
+        } else {
+            log_ns_error(
+                "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)\n",
+                pkg, source, target, err, strerror(err));
+            log_internal(
+                LOG_ERROR,
+                "[ns_error] [%s] Combined mount FUSE source failed: mount(src=%s, tgt=%s) errno=%d (%s)",
+                pkg, source, target, err, strerror(err));
+        }
         /* 回滚：本函数前面已经卸载了 backup 与 target 下的子挂载以及 target 本身，
            挂载再失败就把应用留在"裸"状态（连 /storage/emulated 都没有，直到进程
            重启或重试成功）。用应用 ns 内始终存活的族根重新 bind 出原生视图。 */
-        ns_rollback_to_family_root(pkg, target, args->app_uid);
+        ns_rollback_to_family_root(pkg, target, args->app_uid,
+                                   combined_mount_fail_is_quiet(args, err));
         return err;
     }
     SEG_MARK(NSP_SEG_BIND);
     /* 挂载后校验：目标必须真的变成 FUSE 视图。某些 ROM 的 /mnt 传播设置会让源在
        应用 ns 里只是一个普通空目录——bind 照样"成功"，但 /storage/emulated/0 全空。
        这种"挂上了却什么都没有"比挂不上更难排查，故校验失败一律回滚原生视图。 */
-    bool target_is_fuse = ns_path_is_fuse_mount(target);
+    int tgt_err = 0;
+    const int tgt_probe = ns_path_fs_probe(target, &tgt_err);
     SEG_MARK(NSP_SEG_VERIFY);
-    if (!target_is_fuse) {
-        log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
-                     pkg, target, source);
-        log_internal(LOG_ERROR,
-                     "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
-                     "挂载），回滚原生视图",
-                     pkg, target, source);
+    if (tgt_probe != NS_FS_FUSE) {
+        /* 与源预检同一口径：读不到类型时只有暂态 errno 才随通道降级。EIO/EACCES
+           说明复核本身就没做成，按"视图没建立"处理（照样回滚），但结论必须 loud。 */
+        const bool probe_failed = tgt_probe == NS_FS_PROBE_FAILED;
+        const bool transient = !probe_failed || combined_mount_err_is_transient(tgt_err);
+        if (combined_mount_is_quiet(args) && transient) {
+            if (probe_failed)
+                LOG_DBG("[%s] 暂缓: %s statfs errno=%d，已回滚", pkg, target, tgt_err);
+            else
+                LOG_DBG("[%s] 暂缓: %s 未变成 FUSE 视图，已回滚", pkg, target);
+        } else {
+            if (probe_failed) {
+                log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s statfs 探测失败 errno=%d (%s)\n",
+                             pkg, target, tgt_err, strerror(tgt_err));
+                log_internal(LOG_ERROR,
+                             "[ns_error] [%s] 合并挂载校验失败: %s statfs 探测失败 errno=%d (%s)，"
+                             "回滚原生视图",
+                             pkg, target, tgt_err, strerror(tgt_err));
+            } else {
+                log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
+                             pkg, target, source);
+                log_internal(LOG_ERROR,
+                             "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
+                             "挂载），回滚原生视图",
+                             pkg, target, source);
+            }
+        }
         ns_umount_detach(target);
-        ns_rollback_to_family_root(pkg, target, args->app_uid);
+        ns_rollback_to_family_root(pkg, target, args->app_uid, combined_mount_is_quiet(args));
         return EIO;
     }
     if (preserve_count > 0) {
@@ -1071,7 +1157,7 @@ int ns_combined_mount(int pid, const char* pkg, const char* source, const char* 
     if (seg == MAP_FAILED) seg = nullptr;
     if (seg) memset(seg, 0, sizeof *seg);
     args.seg = seg;
-    int64_t t_begin = seg ? ns_now_us() : 0;
+    int64_t t_begin = seg ? nsp_mono_us() : 0;
     int child_err = 0;
     /* 子进程预算 = 就绪等待 + 800ms 余量：等待发生在子进程内，超时会被 SIGKILL，
        预算必须留够。健康路径只有一次 access，不消耗预算。注意这段预算**不是**
@@ -1083,7 +1169,7 @@ int ns_combined_mount(int pid, const char* pkg, const char* source, const char* 
        调用方手里 errno 是脏值——上层无法据此判"可 fail-open 交重试"。 */
     if (child_err != 0) errno = child_err;
     if (seg) {
-        ns_seg_log(pkg, seg, ns_now_us() - t_begin);
+        ns_seg_log(pkg, seg, nsp_mono_us() - t_begin);
         munmap(seg, sizeof *seg);
     }
     return ret;
@@ -1278,30 +1364,38 @@ int ns_probe_target_view(int pid, const char* path, const char* src, bool* is_mo
     return 0;
 }
 
-int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/mountinfo", pid);
-    FILE* fp = fopen(path, "re");
-    if (!fp) return -1;
-    /* 同 ns_mountinfo.c 的 mi_scan：seq_file 每次 read 都从头重放挂载表，缓冲越小
-       越亏（默认 4KB → 上千次 read）。这里同样拉到 256KB，且用堆缓冲避免线程串内容。 */
-    char* iobuf = malloc(1u << 18);
-    if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
-    int found = 0;
-    char line[2048], mount_point[1024];
-    while (fgets(line, sizeof(line), fp)) {
-        if (!fast_strstr(line, target_mount)) continue;
-        if (match_fs_name && !fast_strstr(line, match_fs_name)) continue;
-        if (fast_strstr(line, " - ") && sscanf(line, "%*s %*s %*s %*s %1023s", mount_point) == 1) {
-            if (strcmp(mount_point, target_mount) == 0) {
-                found = 1;
-                break;
-            }
-        }
+struct IsMountedCtx {
+    const char* target;
+    const char* match_fs_name;
+    bool found;
+};
+
+static int is_mounted_cb(const NspMountLine* ln, void* vctx) {
+    struct IsMountedCtx* c = (struct IsMountedCtx*)vctx;
+    /* 预筛只是「必要非充分」（子路径也含该前缀），精确判定在挂载点字段上 */
+    if (strcmp(ln->mount_point, c->target) != 0) return 0;
+    if (c->match_fs_name) {
+        /* 项目视图的识别字串可能落在 fstype（fuse.fuse_daemon）也可能落在
+           source（fuse_daemon / nsp_global），与收敛前的整行子串判定等价 */
+        if (!strstr(ln->fstype, c->match_fs_name) && !strstr(ln->source, c->match_fs_name))
+            return 0;
     }
-    fclose(fp);
-    free(iobuf);
-    return found;
+    c->found = true;
+    return 1; /* 命中即停 */
+}
+
+int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) {
+    if (!target_mount || !target_mount[0]) return -1;
+    struct IsMountedCtx c = {.target = target_mount, .match_fs_name = match_fs_name};
+    const char* prefixes[1] = {target_mount};
+    /* 读取循环与字段解析走 nsp_util 的唯一实现：收敛前这里有自己的一份
+       fgets(line[2048]) + sscanf，行缓冲与 ns_mountinfo.c 的 4096 不一致。 */
+    NspMountStats st;
+    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c, &st) < 0) return -1;
+    /* 目标那条记录超长被整行丢弃时，扫描是"成功"的，但表里就是没有它——那是
+       看不见，不是没挂。上层据此重建会把活着的视图埋掉，所以按未知回报。 */
+    if (st.truncated) return -1;
+    return c.found ? 1 : 0;
 }
 /* 核心优化：异步合并挂载完成后，用于回收父进程内存的全局回调 */
 void handle_async_mount_event(void* ptr) {
@@ -1349,7 +1443,7 @@ void handle_async_mount_event(void* ptr) {
          */
         bool alive = (kill(ctx->target_pid, 0) == 0);
         uid_t uid = alive ? get_app_uid(ctx->target_pid) : 0;
-        bool retryable_uid = uid != 0 && uid != (uid_t)-1 && !is_isolated_uid(uid);
+        bool retryable_uid = !nsp_uid_is_skipped(uid);
         bool already_mounted = false;
         if (alive && retryable_uid) {
             char tgt[128];

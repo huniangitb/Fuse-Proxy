@@ -298,9 +298,7 @@ static const char* const k_private_trees[] = {"/Android/data", "/Android/obb",
 /* sub 是否正好落在根层三棵私有树之一（相等或以 '/' 接续）。同名深层目录不算。 */
 static bool private_tree_prefix(const char* sub) {
     for (size_t i = 0; i < sizeof(k_private_trees) / sizeof(k_private_trees[0]); i++) {
-        size_t tlen = strlen(k_private_trees[i]);
-        if (strncmp(sub, k_private_trees[i], tlen) == 0 && (sub[tlen] == '\0' || sub[tlen] == '/'))
-            return true;
+        if (nsp_path_under_or_eq(sub, k_private_trees[i])) return true;
     }
     return false;
 }
@@ -504,8 +502,11 @@ static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path)
         close(fd);
         return false;
     }
-    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid)
+    bool owner_changed = false;
+    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) {
         entry_set_owner_fd(fd, NULL, pst.st_uid, pst.st_gid);
+        owner_changed = true;
+    }
     mode_t want = est.st_mode & 07777;
     mode_t final_mode = shared_storage_mode(want, &pst, S_ISDIR(est.st_mode));
     bool mode_ok = true;
@@ -531,8 +532,14 @@ static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path)
     if (!mode_ok)
         LOG_WRN("落位条目改 mode 失败: path=%s mode=%04o errno=%d", log_path,
                 (unsigned)final_mode, mode_err);
-    LOG("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", log_path,
-        (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want, (unsigned)final_mode);
+    /* 只在**真改了东西**时留痕：每次 rename 落进共享存储都会走到这里，绝大多数
+       是属性本来就对（真机样本 mode=0660 -> 0660，一行信息量都没有）。级别也不能
+       用 LOG_DBG——log_internal 对 LOG_DEBUG 不做级别过滤（恒落盘），高频路径要
+       只在调试实例可见就用 LOG_DBG_PERF（g_min_log_level == LOG_DEBUG 才写）。 */
+    if (owner_changed || final_mode != want)
+        LOG_DBG_PERF("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", log_path,
+                     (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want,
+                     (unsigned)final_mode);
     return S_ISDIR(est.st_mode);
 }
 
@@ -774,9 +781,7 @@ void nsp_log_report(nsp_ch_t ch, uint64_t n, void* ctx) {
     /* 限频 5s：LOG 自身拥塞时报告回注会加剧拥塞、下轮再报，限频后每轮
        最多一条；精确计数以 nsp_comm_dropped() 为准 */
     static uint64_t last_ms = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    uint64_t now = nsp_mono_ms();
     if (now - last_ms < 5000) return;
     last_ms = now;
     static const char* names[NSP_CH__N] = {"LOG", "IPC", "BCAST"};
@@ -1217,12 +1222,6 @@ int common_parse_user_layer(const char* path, int* user_id, const char** sub_pat
 #define COMMON_CMD_DEFAULT_BUDGET_MS 1000 /* 调用方给了非正预算时的兜底 */
 #define COMMON_CMD_LINE_MAX 512
 
-static uint64_t common_cmd_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* 只在「尚未 wait 到退出」时才允许 kill（已回收的 pid 可能被内核复用） */
 static bool common_cmd_reaped(pid_t pid) {
     pid_t w = waitpid(pid, NULL, WNOHANG);
@@ -1231,10 +1230,10 @@ static bool common_cmd_reaped(pid_t pid) {
 
 /* 有界回收：WNOHANG + 1ms 轮询，最多 COMMON_CMD_REAP_MS；仍不退出就交出去 */
 static bool common_cmd_reap_bounded(pid_t pid) {
-    uint64_t start = common_cmd_now_ms();
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (common_cmd_reaped(pid)) return true;
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (start == 0 || now == 0 || now - start >= COMMON_CMD_REAP_MS) return false;
         struct pollfd none = {.fd = -1, .events = 0, .revents = 0};
         (void)poll(&none, 1, 1);
@@ -1277,13 +1276,13 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     size_t used = 0;
     bool timed = false;
     bool failed = false;
-    uint64_t start = common_cmd_now_ms();
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (start == 0) { /* 单调钟不可用：不能把「量不了时间」当成「命令很快完成」 */
             failed = true;
             break;
         }
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (now == 0 || (int)(now - start) >= budget_ms) {
             timed = true;
             break;

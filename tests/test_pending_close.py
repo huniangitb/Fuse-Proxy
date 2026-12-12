@@ -93,6 +93,10 @@ void probe_flush(void);
 #define FUSE_ACTION_REPLACE 1
 #define BACKING_DECLINE_GLOBAL_DAC 1
 #define BACKING_DECLINE_RULE 0
+#define BACKING_DECLINE_OPEN 2
+/* 与 include/nsp_util.h 同值：夹具不复述 nsp_util.h 的整段声明，只补
+   vfs_backing_setup 用到的那一个尺寸常量 */
+#define NSP_LOG_GATE_SAMPLE_MAX 256
 static bool g_bpf_disabled;
 static bool g_is_media_fuse = true;
 static void backing_decline_log(int reason, const char* path) { (void)reason; (void)path; }

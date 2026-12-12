@@ -140,6 +140,7 @@ def main():
                 compiler + ["-std=c23", "-O1", "-g", "-Wall", "-Wextra", "-Werror", "-DTARGET_GNU=1",
                 "-ffunction-sections", "-fdata-sections", "-I", str(ROOT / "include"),
                 "-I", str(ROOT / "src/daemon"), str(FIXTURES / "fw_pkg_appops_driver.c"), str(source),
+                str(ROOT / "src/core/nsp_util.c"),
                 "-pthread", "-Wl,--gc-sections", "-Wl,--wrap=clock_gettime", "-Wl,--wrap=posix_spawn",
                 "-Wl,--wrap=uid_map_load", "-Wl,--wrap=pthread_join", "-o", str(driver)]]
     compiled = []

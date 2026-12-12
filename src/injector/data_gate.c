@@ -1,6 +1,7 @@
 /* 存储就绪门：见 include/data_gate.h 的接口说明。 */
 #include "data_gate.h"
 
+#include <errno.h>
 #include <stddef.h>
 #include <stdio.h>
 #include <string.h>
@@ -51,9 +52,16 @@ static int storage_root_state(int user_id) {
     char path[64];
     snprintf(path, sizeof path, "%s/%d", NSP_STORAGE_BASE, user_id);
     DIR* dir = opendir(path);
-    if (!dir) return 0;
-    closedir(dir);
-    return 1;
+    if (dir) {
+        closedir(dir);
+        return 1;
+    }
+    /* ENOENT/ENOTDIR 才是「这棵树还没建」：vold 尚未建卷，或路径被同名文件占着。
+       其它 errno（EACCES/EMFILE/EIO）是「本进程这次读不到」——与属性读取同一口径按
+       未知处理。旧实现把 EACCES 也判成 0，于是 injector 自身上下文被 SELinux 拒绝
+       读 /data/media/<uid> 时这道门永久关死：不挂载任何应用、日志只有 DEBUG，
+       比空视图更难恢复（空视图重启一次即可，永久停摆只能靠人发现）。 */
+    return (errno == ENOENT || errno == ENOTDIR) ? 0 : NSP_DATA_FACT_UNKNOWN;
 }
 #endif
 

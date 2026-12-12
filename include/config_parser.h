@@ -5,7 +5,9 @@
 #include "path_trie.h"
 #define MAX_PATH_LEN 256
 #define MAX_USERS 64
-#define MAX_REASONABLE_UID 1000
+/* MAX_REASONABLE_UID 的唯一定义在 nsp_constants.h（rule_server 等不链接本头的
+   目标也要用同一条上界），这里只把它引进来，配置侧照旧直接引用。 */
+#include "nsp_constants.h"
 /* [GLOBAL] ZYGISK_POST_WAIT_MS 的上限（毫秒）。与 src/zygisk/post_wait.h 的
    NSP_POST_WAIT_MAX_MS 同值：模块侧按同一上限截断，多写一个 0 不该把应用冻在
    specialize 上几十秒。 */

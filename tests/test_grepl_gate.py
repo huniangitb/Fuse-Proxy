@@ -76,12 +76,14 @@ CASES = [
      "本进程替换成功过而后族根没了 + 无备份：属于「丢了」，不是「还没建」"),
     ("G10_backup_valid_but_no_trace", "1,1,1,0,0,1,0", ACT_WAIT, WHY_STARTUP,
      "只有备份点、没有任何曾经存在的痕迹：仍按启动早期等待（启动延迟不误判）"),
+    ("G11_daemon_dead_src_still_mounted", "1,0,1,3,0,0,1", ACT_REBUILD_FUSE, WHY_SRC_GONE,
+     "源还挂在表里但守护进程已死：族根绑的是无后端超块（ENOTCONN），必须重建而不是替换"),
 ]
 
 # 这几行在旧判定下必然不同：旧实现没有「重建视图」与「按备份重建」两条出路，
 # 也不区分「丢了」「还没建」「源不见了」
 DISCRIMINATING = {"G2_src_gone_roots_trace_absent", "G2b_src_gone_roots_alive",
-                  "G2c_daemon_dead_src_gone",
+                  "G2c_daemon_dead_src_gone", "G11_daemon_dead_src_still_mounted",
                   "G3b_src_gone_view_present", "G5_view_lost_restore",
                   "G6_lost_no_backup", "G9_replaced_once_no_backup"}
 
@@ -204,6 +206,11 @@ def section_b():
                       f"unknown_guard={unknown} decide={decide}")
     failures += check("B14_daemon_liveness_observed",
                       "v->fuse_alive" in inj and "kill(g_global_fuse.fuse_pid, 0)" in inj)
+    # 「已替换」只看 dev 指纹，守护进程死后它永远成立：早退不带活性条件，自愈分支
+    # 就永远到不了（真机上表现为存储 ENOTCONN 只能整组重启）。
+    failures += check("B15_replaced_requires_liveness",
+                      re.search(r"if \(st == NSP_GLOBAL_STATUS_REPLACED && fuse_alive\)", inj)
+                      is not None)
     return failures
 
 

@@ -18,7 +18,7 @@
 `MODULE_CONF_SCHEMA` 渲染、条目由 `MODULE_CONF_ADD/SET` 落盘，文件里的示例反而会被
 解析器/前端当成真条目或已停用规则。
 
-`CONFIG_DIR` Android 为 `/data/Namespace-Proxy`、GNU 为 `/var/fuse-proxy`（见 `include/nsp_constants.h`，`common.h` 以别名暴露）。目录名约定：**uid 0 用 `App-rules`，uid 非 0 用 `App-rules-<uid>`**（由 `nsp_app_rule_dir` 合成）。主文件先加载，再扫描各 `App-rules*/` 目录；一个 `<pkg>.conf` 对应一个应用；目录缺失时仅 injector 会创建（只读加载方不 mkdir）。
+`CONFIG_DIR` Android 为 `/data/Namespace-Proxy`、GNU 为 `/var/fuse-proxy`（见 `include/nsp_constants.h`，`common.h` 以别名暴露）。目录名约定：**uid 0 用 `App-rules`，uid 非 0 用 `App-rules-<uid>`**（由 `nsp_app_rule_dir` 合成；反向解析唯一实现 `nsp_app_rules_dir_uid`——目录名后缀必须是纯十进制且小于 `MAX_REASONABLE_UID`（`include/nsp_constants.h`，1000），`App-rules-`/`App-rules-abc`/`App-rules-5000` 这类垃圾名一律跳过，config 扫描与 rule_server 的用户/应用列表共用这一条口径）。主文件先加载，再扫描各 `App-rules*/` 目录；一个 `<pkg>.conf` 对应一个应用；目录缺失时仅 injector 会创建（只读加载方不 mkdir）。
 
 **注入方法（v1/v2/v3）是运行期控制项，不写在配置里**：文件 `<CONFIG_DIR>/inject_method` 写一行 `v1`/`v2`/`v3`，再 `kill -HUP <injector pid>` 即生效，不用重启设备。切换是一次显式迁移：切到 v1 先把三族族根从备份还原成系统视图（失败则保持原方法不动），切到 v2/v3 立刻对账一次全局替换；随后应用对账按新方法执行。启动时该文件优先于 `--inject-method=` 参数，缺失或写错保持当前方法。
 
