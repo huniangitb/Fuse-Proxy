@@ -70,6 +70,14 @@ int main(void) {
     struct timespec u2 = mk(0, 2600);
     expect_i64("T7_delta_us_truncates_sub_us", nsp_timespec_delta_us(&u1, &u2), 1);
 
+    /* 跨秒且纳秒差不是整毫秒：{1.9s} → {2.100000001s}。
+       朴素式（秒差 ×1000 + 纳秒差 / 1e6）给 1000 + (-799) = 201；
+       经微秒中转（ns/1000 再 /1000）先丢 999µs，得 200——两次截断各砍一次，
+       预算边界因此在跨秒时刻少算 1ms。 */
+    struct timespec r1 = mk(1, 900000000);
+    struct timespec r2 = mk(2, 100000001);
+    expect_i64("T14_delta_ms_cross_second_remainder", nsp_timespec_delta_ms(&r1, &r2), 201);
+
     /* NULL 采样点：返回 0，不解引用 */
     expect_i64("T8_delta_ms_null", nsp_timespec_delta_ms(NULL, &b), 0);
     expect_i64("T9_delta_us_null", nsp_timespec_delta_us(&a, NULL), 0);

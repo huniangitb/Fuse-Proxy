@@ -188,7 +188,8 @@ int64_t nsp_mono_us(void);
 /* 两个单调采样点之间的差值（to - from），毫秒 / 微秒。
    收敛前这件事有 12 份手写副本（long 与 int64_t 混用、有的漏乘 1000L 靠隐式提升、
    毫秒与微秒各写一遍）。调用方必须传同一时钟的两个采样点；本仓一律
-   CLOCK_MONOTONIC。差值按微秒算再除，避免秒/纳秒分开相减后丢掉亚毫秒部分。 */
+   CLOCK_MONOTONIC。秒与纳秒分开算再合成，纳秒差带符号且向零截断——整毫秒
+   输入下与"先算微秒再除"同值；毫秒版不经过微秒的中点，避免少一次截断。 */
 int64_t nsp_timespec_delta_us(const struct timespec* from, const struct timespec* to);
 int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to);
 

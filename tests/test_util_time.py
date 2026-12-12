@@ -83,8 +83,8 @@ def section_a(tmp):
     sys.stdout.write(run.stdout)
     cases = parse_cases(run.stdout)
     fails = 0
-    if len(cases) < 23:
-        print(f"❌ A0 只看到 {len(cases)} 个用例（期望 23）")
+    if len(cases) < 24:
+        print(f"❌ A0 只看到 {len(cases)} 个用例（期望 24）")
         fails += 1
     for name, ok in cases.items():
         if not ok:

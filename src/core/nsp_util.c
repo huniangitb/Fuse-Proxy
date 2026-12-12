@@ -536,7 +536,13 @@ bool nsp_deadline_after_ms(int clockid, int64_t ms, struct timespec* out) {
 }
 
 int64_t nsp_timespec_delta_ms(const struct timespec* from, const struct timespec* to) {
-    return nsp_timespec_delta_us(from, to) / 1000;
+    if (!from || !to) return 0;
+    /* 毫秒按「秒差 ×1000 + 纳秒差 / 1e6」算，不走微秒中转：两次截断（ns→µs→ms）
+       在跨秒且纳秒差不是整毫秒时会比朴素表达式少 1ms（{1,900000000} →
+       {2,100000001} 是 201ms，经微秒中转得 200ms），预算边界因此可能多等一轮。
+       两个表达式对整毫秒输入同值，故这是纯等价重构。 */
+    return (int64_t)(to->tv_sec - from->tv_sec) * 1000 +
+           (int64_t)(to->tv_nsec - from->tv_nsec) / 1000000;
 }
 
 bool nsp_uid_is_isolated(uid_t uid) {
