@@ -41,6 +41,7 @@ static const char* kBasic =
    造一个"读一半就报错"的流。 */
 #define MID_EIO_PATH "/nsp-test/midread-eio"
 #define MID_EINTR_PATH "/nsp-test/midread-eintr"
+#define MID_EINTR_MID_PATH "/nsp-test/midread-eintr-mid"
 
 struct MidStream {
     const char* text;
@@ -96,6 +97,11 @@ FILE* __wrap_fopen(const char* path, const char* mode) {
     if (path && strcmp(path, MID_EINTR_PATH) == 0)
         return mid_open(kBasic, strlen("100 50 0:40 / /data/media/0 rw,relatime shared:1 - "
                                       "fuse.fuse_daemon fuse_daemon rw\n"),
+                        EINTR, 1);
+    /* 中断落在第二行中间：半行已经离开流，重试只能从行中间续读 */
+    if (path && strcmp(path, MID_EINTR_MID_PATH) == 0)
+        return mid_open(kBasic, strlen("100 50 0:40 / /data/media/0 rw,relatime shared:1 - "
+                                      "fuse.fuse_daemon fuse_daemon rw\n") + 20,
                         EINTR, 1);
     return __real_fopen(path, mode);
 }
@@ -240,14 +246,25 @@ int main(int argc, char** argv) {
     check("A18_midread_failure_reports_error",
           n == -1 && errno == EIO && c.n == 1 && st.lines == 1, "读到中途 EIO → -1 + errno");
 
-    /* A19 被信号打断的 read 可以接着读：EINTR 重试后整份表都拿到 */
+    /* A19 被信号打断同样按未知收场：stdio 已经丢掉了攒下的半行，重试无法回到
+       行首，只能从行中间续读。判别性：无条件 clearerr 重试的实现在这里返回 3
+       并且第二条记录是错位的半行。 */
     memset(&c, 0, sizeof c);
     c.stop_at = -1;
     memset(&st, 0, sizeof st);
     errno = 0;
     n = nsp_mountinfo_scan_file(MID_EINTR_PATH, NULL, 0, collect_cb, &c, &st);
-    check("A19_eintr_is_retried", n == 3 && c.n == 3 && strcmp(c.mp[2], "/storage/emulated") == 0,
-          "EINTR → clearerr 后继续读完");
+    check("A19_eintr_at_line_boundary_reports_unknown",
+          n == -1 && errno == EINTR && c.n == 1 && st.lines == 1, "EINTR → -1 + errno，不当读完了");
+
+    /* A20 中断落在行中间：已读首行保留在统计里，但整体必须是未知 */
+    memset(&c, 0, sizeof c);
+    c.stop_at = -1;
+    memset(&st, 0, sizeof st);
+    errno = 0;
+    n = nsp_mountinfo_scan_file(MID_EINTR_MID_PATH, NULL, 0, collect_cb, &c, &st);
+    check("A20_eintr_mid_line_reports_unknown",
+          n == -1 && errno == EINTR && c.n == 1 && st.lines == 1, "行中 EINTR → -1，不续读出残行");
 
     printf("fails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
