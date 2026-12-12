@@ -9,8 +9,9 @@
    /data/Namespace-Proxy 全程只读（前后 sha256 对比断言）。
 3. 宿主服务隔离：FTP/SFTP 服务器都跑在临时目录 + 127.0.0.1 + 临时密钥，
    经 adb reverse 映射到设备回环，不暴露局域网，也不碰宿主已有的 vsftpd/sshd。
-4. 设备侧写操作只经 device/verify-device.sh（路径固定 /data/local/tmp/nsp_verify）；
-   编排器本身只做只读查询、adb install/reverse/logcat 与受控脚本调用。
+4. 设备侧写操作只经 device/verify-device.sh（路径固定 /data/local/tmp/nsp_verify）：
+   push 只允许落到 /data/local/tmp 下，脚本一律 `su -c` 提权执行，编排器本身
+   只做只读查询、adb install/reverse/logcat 与这两个受控原语。
 5. 任何一步失败都会在 finally 里停验证实例、清验证目录、重启生产服务。
 
 覆盖
@@ -32,6 +33,7 @@ import argparse
 import getpass
 import hashlib
 import os
+import posixpath
 import re
 import shlex
 import shutil
@@ -45,7 +47,6 @@ from pathlib import Path
 REPO = Path(__file__).resolve().parents[2]
 DV = REPO / "device-verify"
 DIST = DV / "dist"
-ADB_SH = REPO / "scripts" / "adb-sh.sh"
 DEV_SCRIPT = DV / "device" / "verify-device.sh"
 
 VR = "/data/local/tmp/nsp_verify"
@@ -138,20 +139,34 @@ class Adb:
         return run(self.base + ["shell", cmd], check=check, env=self.env)
 
     def sh_root(self, action, *args, check=True, timeout=None):
+        """以 root 跑 verify-device.sh 的一个动作。
+
+        脚本自身按动作名白名单分派、写路径固定在 /data/local/tmp/nsp_verify，
+        所以这里传给设备 shell 的只有动作名与参数，不拼任意命令。
+        """
         inner = "sh %s %s" % (DEV_SCRIPT_REMOTE, action)
         for a in args:
             inner += " " + shlex.quote(a)
+        argv = self.base + ["shell", "su -c %s" % shlex.quote(inner)]
         if self.dry:
-            print("[dry] adb-sh: su -c %r" % inner)
+            print("[dry] " + shlex.join(argv))
             return subprocess.CompletedProcess([], 0, "", "")
-        return run([str(ADB_SH), "su -c '%s'" % inner], check=check, env=self.env,
-                   timeout=timeout)
+        return run(argv, check=check, env=self.env, timeout=timeout)
 
     def push(self, local, remote):
+        # 推送目标固定在 /data/local/tmp 下：验证产物只进 scratch，不进生产路径。
+        # 只查字面前缀挡不住 /data/local/tmp/../.. 这类写法，故先拒 `..` 再按规范化
+        # 结果判前缀。
+        if ".." in remote.split("/"):
+            raise VerifyError("拒绝推送目标（不允许 ..）：%s" % remote)
+        norm = posixpath.normpath(remote)
+        if not norm.startswith("/data/local/tmp/"):
+            raise VerifyError("拒绝推送目标（只允许 /data/local/tmp 下）：%s" % remote)
+        argv = self.base + ["push", str(local), norm]
         if self.dry:
-            print("[dry] adb push %s %s" % (local, remote))
+            print("[dry] " + shlex.join(argv))
             return
-        run([str(ADB_SH), "push", str(local), remote], env=self.env)
+        run(argv, env=self.env)
 
     def install(self, apk):
         if self.dry:
@@ -690,8 +705,8 @@ def main():
         print("       -> reload-config -> launch hide -> 断言 -> 清理")
         return 0
 
-    if not ADB_SH.exists():
-        print("缺少 %s" % ADB_SH, file=sys.stderr)
+    if shutil.which("adb") is None:
+        print("缺少 adb（PATH 里找不到）", file=sys.stderr)
         return 77
 
     adb = Adb(args.serial)
@@ -967,6 +982,9 @@ def main():
             adb.sh_root("restore-awake", awake["timeout"], awake["stayon"], check=False)
 
         if not args.keep:
+            # 这个文件是本脚本自己 push 上去的引导件，由同一个（非 root）shell 用户在
+            # /data/local/tmp 下回收，不经 verify-device.sh：它的动作白名单里没有
+            # 「删自己」这一项，留着反而会在下次推不同版本时留下旧文件。
             adb.shell("rm -f %s" % DEV_SCRIPT_REMOTE, check=False)
         for port in reverses:
             adb.reverse_del(port)
@@ -1228,8 +1246,8 @@ def assert_all(adb, checker, phase_a, phase_b, ftp, sftp):
     checker.check("unlink 删除后真实文件不存在", not exists, "exists=%s size=%s" % (exists, size))
     # 历史残留夹具：不做列举过滤——物理上存在、且必须看得见（可取证），
     # 同时不得被自动清理；残留判定只看「新增」
-    # 用 shell 的 test -e（经 FUSE 的 getattr）而不是 check-file：后者走 adb-sh
-    # 的文本预检，路径里的 "hidden" 含 "dd" 会被误判成变更动词。
+    # 走 /sdcard 视图的 test -e（经 FUSE 的 getattr）而不是 root 直读 /data/media：
+    # 这条判据关心的是探针看到的名字，不是底层 inode。
     legacy_out = adb.shell(
         "test -e /sdcard/nsp_verify/unlink/.fuse_hidden0000000000000001 "
         "&& echo present || echo absent").stdout.strip()

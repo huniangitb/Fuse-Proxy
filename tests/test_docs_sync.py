@@ -59,6 +59,7 @@ EXTERNAL_PATHS = {
     "FUSE-EVENTS.md": "跨项目接口契约，在 Media-Provider-Manager 仓库（docs/architecture.md §4.7 引用其 v5 冻结版）",
     "my_module.c": "docs/modules.md §6 第三方模块示例占位名",
     "my_module.so": "同上",
+    "nsp_verify.sh": "设备侧验收执行器的设备落点（宿主 push 到 /data/local/tmp 后由 `su -c` 执行，退出时删除）",
     "execinfo.h": "glibc 系统头（backtrace，libfuse 链接依赖）",
     "sitecustomize.py": "宿主 CLI 注入的垫片（WorkBuddy/CodeBuddy），不在本仓库",
     "io.log": "运行期日志文件（LOG_DIR 下，构建产物之外）",

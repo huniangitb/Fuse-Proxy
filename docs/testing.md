@@ -111,7 +111,7 @@ BASE；全局 `pkill -f fuse_daemon` 已收窄成只杀本套件起的 daemon—
 | **L1** GNU 真实后端/FUSE | 起真 daemon、真挂载；部分需 vsftpd、本机 sshd 或系统 `log_monitor` | `/dev/fuse`、`fusermount3`（`test_sftp` 只需 sshd） |
 | **L2** Android 拓扑仿真 | rootless `unshare` 沙箱内仿真安卓挂载拓扑 | userns 可用 |
 | **L3** 真实 Android 内核/权限 | SELinux / Bionic / vold / FUSE-BPF / Zygisk 双 ABI / 多用户 | emulator/AVD 或真机（**本机无，未做**） |
-| **L4** 设备最终验收 | 仅授权后经 `scripts/adb-sh.sh`；全链路功能验证（v1 + 隔离配置根 + 探针 APK）见 `device-verify/README.md` | 真机 + 显式授权 |
+| **L4** 设备最终验收 | 仅授权后在真机执行（纪律见本文末「设备操作」）；全链路功能验证（v1 + 隔离配置根 + 探针 APK）见 `device-verify/README.md` | 真机 + 显式授权 |
 
 **L2 通过 ≠ Android 运行时已验证**。L2 只仿真挂载拓扑，SELinux 标签、Bionic 差异、
 vold 行为、Zygisk 双 ABI 注入、多用户都没覆盖，必须由 L3–L4 兜。写验收结论时
@@ -453,7 +453,7 @@ env -u PYTHONPATH -u BASH_ENV PATH="/usr/local/bin:/usr/bin:/bin:/usr/local/sbin
 - **L1 GNU 真实 FUSE**：起真 daemon、真挂载，部分需 vsftpd 或系统 log_monitor；彼此可按资源并发（§3.1）。
 - **L2 Android 拓扑仿真**：rootless unshare 沙箱内仿真安卓拓扑，须核对宿主 `mountinfo` 前后零变化。
 - **L3 真实 Android 内核/权限**（需 emulator/AVD 或真机；本机无，未做）：SELinux/Bionic/vold/FUSE-BPF/Zygisk 双 ABI/多用户。
-- **L4 设备最终验收**：仅授权后经 `scripts/adb-sh.sh`（强制降权 `su shell`、`SAFE_ROOT` 合成 fixture）。
+- **L4 设备最终验收**：仅授权后在真机执行（`su shell` 降权、scratch 合成 fixture，纪律见本文末「设备操作」）。
 
 ```bash
 python3 tests/run.py --layer L0 --list    # 看某层有哪些套件
@@ -478,8 +478,8 @@ scripts/acceptance.sh                     # 跑完整验收门并落报告
 任一变化即报错并保留现场（`$STAGE/diff.txt`）。退出码：0 全绿且零污染、1 有污染、
 2 测试失败、3 两者皆有。
 
-实测：**30 套全绿且宿主零变化**，跑完自动清理（含属主归还）。四个坑都已写进脚本注释，
-改动前务必先读：
+实测：**全绿且宿主零变化**（套件数随台账增长，别把某个具体数字当契约），跑完自动清理
+（含属主归还）。四个坑都已写进脚本注释，改动前务必先读：
 - 客户端必须 uid 1000 **且带 ambient CAP_SYS_ADMIN**：RO 用例要求非 root
   （`vfs_check_read_only` 对 `uid==0` 有框架级豁免），但降权后 setuid 的 `fusermount3`
   在本 userns 内提不了权（EPERM），故须显式给 cap；它不影响 RO 判定（那条只看 uid）。
@@ -513,6 +513,6 @@ scripts/acceptance.sh                     # 跑完整验收门并落报告
 
 ## 设备操作（生产级隔离，血的教训）
 
-真机视为生产：一切设备命令经 `scripts/adb-sh.sh` 执行（会话强制 PATH 垫片 + source `adb-safe.sh` + `set -u` + 变更/生产路径文本预检），禁止裸 `adb shell` 做变更。隔离主体是 Linux 原生机制（内核强制，非约定）：测试 I/O 一律 `su shell` 降级执行——实测 uid=gid=groups=2000（1078 等危险组已脱）、CapEff=0，`assert_downgraded()` 每次先验，root 只建/卸挂载（/dev/fuse 0600，只能 root 开）且 `need_root()` 留痕；backing 只用 `SAFE_ROOT` 合成 fixture（生产 backing 永不进测试挂载，需真实下层行为时 cp -a 快照到沙盒）。纵深为 shell 层：设备侧脚本 source harness 即自动影子危险命令（rm/umount/mv/cp/dd/tee/chcon/chmod/chown/restorecon/setenforce/kill），绕过须 `command`/绝对路径（评审可见）；umount 循环卸直到消失、失败即 die 且错误禁止重定向吞掉；`set -u` 常开。SELinux 现状：测试树自动落 `shell_data_file`，root 段尚无专用受限域（ksu 域基本不受限，需 policy 新域——列为二期，不在这次范围内）。
+真机视为生产：设备命令一律 `adb shell 'su -c …'`，禁止裸 `adb shell` 做变更。隔离主体是 Linux 原生机制（内核强制，非约定）：测试 I/O 一律 `su shell` 降级执行——实测 uid=gid=groups=2000（1078 等危险组已脱）、CapEff=0，设备脚本开头先断言这次确实降了级（不满足即退出），root 只建/卸挂载（/dev/fuse 0600，只能 root 开）且每次提权留一行日志；backing 只用 `/data/local/tmp/nsp_safe` 合成 fixture（生产 backing 永不进测试挂载，需真实下层行为时 cp -a 快照到沙盒）。shell 层没有垫片、没有影子命令：守卫由脚本自己的字面路径检查加评审承担，四条硬规则见 `CONTRIBUTING.md` §6——写/删/卸载只落在 scratch 根下、卸载循环到 `/proc/mounts` 消失且失败即 die、错误禁止重定向吞掉（事故里 umount 全落空被吞，紧接的 `rm -rf` 走进活 FUSE 镜像）、`set -u` 常开。唯一授权的例外是验收器这一对：宿主 `device-verify/host/run-verify.py` 自己只用 adb 的非提权原语（push 产物到 `/data/local/tmp`、`install`/`pm uninstall` 探针 APK、`reverse`、`logcat`，默认退出时删掉自己 push 的引导件，`--keep` 留现场时保留；它只经 `adb shell 'su -c …'` 启动执行器的某个动作，提权动作集中在执行器里），设备侧提权动作全在 `device-verify/device/verify-device.sh` 的动作白名单里（scratch 目录增删、真实 `/data/media/0` 视图里造删探针夹具、停起生产实例、卸掉视图上的 fuse 替换挂载再补 bind、改息屏与常亮设置）；逐项清单与「判据按 fstype+路径、认不出是谁的 fuse」这条边界见 `CONTRIBUTING.md` §6。SELinux 现状：测试树自动落 `shell_data_file`，root 段尚无专用受限域（ksu 域基本不受限，需 policy 新域——列为二期，不在这次范围内）。
 
-**真机全链路功能验证**（v1 逐应用挂载 + 隔离配置根 + 探针 APK，覆盖 FTP/SFTP/REDIRECT/SANDBOX/HIDE/侧漏，并用不等待就绪的 `race` 探针量化 v1 的未覆盖窗口与侧漏，以及 `unlink` 探针验证打开中删除不留隐藏名）见 `device-verify/README.md`，入口 `device-verify/host/run-verify.py`：验证二进制编译期配置根固定 `/data/local/tmp/nsp_verify/config`，生产 `/data/Namespace-Proxy` 只读并在前后比对 sha256；设备写操作只经 vetted 的 `device/verify-device.sh`（安装 APK / `adb reverse` / 只读查询用 adb 原语），异常路径在 finally 恢复生产服务。
+**真机全链路功能验证**（v1 逐应用挂载 + 隔离配置根 + 探针 APK，覆盖 FTP/SFTP/REDIRECT/SANDBOX/HIDE/侧漏，并用不等待就绪的 `race` 探针量化 v1 的未覆盖窗口与侧漏，以及 `unlink` 探针验证打开中删除不留隐藏名）见 `device-verify/README.md`，入口 `device-verify/host/run-verify.py`：验证二进制编译期配置根固定 `/data/local/tmp/nsp_verify/config`，生产 `/data/Namespace-Proxy` 只读并在前后比对 sha256；设备侧提权写操作只经 vetted 的 `device/verify-device.sh`；宿主自己只用 `adb install` / `adb reverse` / 只读查询与 push 产物这几类非提权原语，异常路径在 finally 恢复生产服务。

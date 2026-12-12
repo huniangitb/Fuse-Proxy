@@ -18,10 +18,14 @@ PROBE_PKGS="nsp.probe.ftp nsp.probe.sftp nsp.probe.iso nsp.probe.plain nsp.probe
 die() { echo "VERIFY-FATAL: $*" >&2; exit 1; }
 log() { echo "VERIFY: $*"; }
 
-# 项目 FUSE 挂在外部存储视图上的挂载点。判据与探针一致：挂载点本身被换成项目的
-# fuse_daemon（fstype 为 fuse 或 fuse.fuse_daemon）。/mnt/nsp_global 不在判据内。
+# 外部存储视图上被替换成 FUSE 的挂载点。判据与探针一致：挂载点本身被换成 FUSE
+# 文件系统（fstype 为 fuse 或 fuse.<子类型>），路径落在 vold 的视图点上；
+# /mnt/nsp_global 不在判据内。判据只按 fstype+路径，认不出「是谁的 fuse」——同一
+# 视图点上若有别的进程做的 fuse 挂载，也会被这个列表收进来，restore-system-view
+# 会一并卸掉。本机实际只有本项目的 daemon 在该路径做替换，操作前先看 status。
 fuse_view_points() {
-    awk '$0 ~ / - fuse/ { print $5 }' /proc/self/mountinfo 2>/dev/null \
+    awk '{ for (i = 1; i < NF; i++) if ($i == "-") { ft = $(i + 1); break }
+           if (ft == "fuse" || ft ~ /^fuse\./) print $5 }' /proc/self/mountinfo 2>/dev/null \
         | grep -E "^(${EMU}|/mnt/(user|installer|androidwritable)/[0-9]+/emulated)$"
 }
 
@@ -306,7 +310,7 @@ stop-prod)
 # 这些挂载点一律 ENOTCONN，而它们又经共享传播出现在新起的应用命名空间里，探针
 # 进程因此永远等不到 v1 挂载。本动作把视图恢复成 vold 的原生树（pass_through 是
 # 真实 f2fs 树），验证实例随后才能在干净的底上做逐应用挂载。
-# 只卸本项目自己的 fuse 挂载点、只补 bind，不动任何数据；生产实例重启后会从这层
+# 只卸 fstype 为 fuse 的替换挂载点、只补 bind，不动任何数据；生产实例重启后会从这层
 # 原生视图重新做全局替换。
 restore-system-view)
     need_root
@@ -316,12 +320,21 @@ restore-system-view)
     # 四条挂载点同属一个 peer group：卸掉共享顶点后其余几条会一起消失，因此先卸
     # /storage/emulated，再按剩余列表补卸（已消失的会报 EINVAL，属预期）。
     if fuse_view_points | grep -qx "$EMU"; then
-        umount -l "$EMU" 2>/dev/null && _detached=$((_detached + 1))
+        if _e=$(umount -l "$EMU" 2>&1); then
+            _detached=$((_detached + 1))
+        else
+            # 同组顶点已被带走时这里会报 EINVAL，属预期；错误仍要留痕，不吞
+            log "umount $EMU 未成功：$_e"
+        fi
     fi
     for _mp in $(fuse_view_points); do
         case "$_mp" in
             /mnt/user/*/emulated|/mnt/installer/*/emulated|/mnt/androidwritable/*/emulated)
-                umount -l "$_mp" 2>/dev/null && _detached=$((_detached + 1))
+                if _e=$(umount -l "$_mp" 2>&1); then
+                    _detached=$((_detached + 1))
+                else
+                    log "umount $_mp 未成功：$_e"
+                fi
                 ;;
         esac
     done

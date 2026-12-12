@@ -258,20 +258,51 @@ python3 scripts/commit_msg.py wrap .git/COMMIT_EDITMSG         # 只折行，不
 
 ## 6. 设备操作（生产级隔离）
 
-**真机视为生产环境。** 一切设备命令经 `scripts/adb-sh.sh` 执行，
+**真机视为生产环境。** 设备命令一律 `adb shell 'su -c …'`，
 **禁止裸 `adb shell` 做变更**。动手前完整读 `AGENTS.md`「设备操作」一节。
 
-核心纪律（内核强制，非约定）：
+内核强制的部分（不靠自觉）：
 
-- 测试 I/O 一律 `su shell` 降级执行（uid=gid=2000、`CapEff=0`），
-  `assert_downgraded()` 每次先验。
-- root 只用于建/卸挂载（`/dev/fuse` 0600 只能 root 开），且 `need_root()` 留痕。
-- backing 只用 `SAFE_ROOT` 合成 fixture——**生产 backing 永不进测试挂载**；
-  需要真实下层行为时 `cp -a` 快照到沙盒。
-- 设备侧脚本 source harness 即自动影子危险命令（`rm`/`umount`/`mv`/`cp`/`dd`/`tee`/
-  `chcon`/`chmod`/`chown`/`restorecon`/`setenforce`/`kill`），绕过须用 `command` 或
-  绝对路径（评审可见）。
-- `set -u` 常开；umount 循环卸直到消失，失败即 die 且**错误禁止重定向吞掉**。
+- 测试 I/O 一律 `su shell` 降级执行（uid=gid=2000、`CapEff=0`）；设备脚本开头先断言
+  这次确实降了级，不满足就直接退出。
+- root 只用于建/卸挂载（`/dev/fuse` 0600 只能 root 开），每次提权留一行日志。
+- backing 只用 `/data/local/tmp/nsp_safe` 下的合成 fixture——**生产 backing 永不进
+  测试挂载**；需要真实下层行为时 `cp -a` 快照到沙盒。
+
+靠文字与评审的部分（两个 adb 安全垫片脚本已删——shell 层影子化只能挡手误，而真正
+的事故是「变量展开成空」加「在活挂载上 rm」，这两件写成下面四条硬规则，写设备脚本
+时逐条对照）：
+
+1. 写/删/卸载只落在 scratch 根（`/data/local/tmp/nsp_safe`、
+   `/data/local/tmp/nsp_verify`）之下；路径用字面量拼，不得经可能为空的变量。
+2. 卸载循环到 `/proc/mounts` 消失为止；失败即 die，**错误禁止用 `2>/dev/null`
+   吞掉**（事故里 umount 全落空、错误被吞，紧接着的 `rm -rf` 走进活 FUSE 镜像）。
+3. `set -u` 常开。
+4. 生产配置 `/data/Namespace-Proxy` 只读，验证前后比对 sha256。
+
+**唯一授权的例外**是验收器这一对：宿主编排器 `device-verify/host/run-verify.py` 与设备侧
+执行器 `device-verify/device/verify-device.sh`（动作名白名单、可写路径写死在脚本里）。
+两者分工固定：
+
+- 宿主只经 adb 的非提权原语改动设备——`push` 到 `/data/local/tmp`（引导件与产物 staging）、
+  `install`/`pm uninstall` 探针 APK、`reverse`、`logcat`，以及退出时删掉自己 push 的
+  `/data/local/tmp/nsp_verify.sh`（`--keep` 留现场时例外）。宿主自己从不直接提权：它只经
+  `adb shell 'su -c …'` 启动执行器的某个动作，提权动作全部集中在执行器里；宿主也不直接写
+  scratch 的挂载点与夹具、不碰生产目录。
+- 执行器经 `su -c` 做提权动作，逐项都在脚本里：在 `/data/local/tmp/nsp_verify` 下建目录、
+  删本层内容；在真实 `/data/media/0` 视图里造/删自己造的固定名字探针夹具；停/起生产实例
+  （四个 daemon）与探针进程；把外部存储视图上 fstype 为 `fuse` 的替换挂载卸掉、再按
+  `/mnt/pass_through` 补 bind，让视图回到 vold 原生树；改 `screen_off_timeout`、
+  `stay_on_while_plugged_in` 并 `KEYCODE_WAKEUP`，验完恢复原值。
+
+已知边界：卸挂载的判据是 fstype + 视图路径，认不出「是谁做的 fuse」，同一视图点上别的
+进程的 fuse 挂载也会被一并卸掉（本机只有本项目的 daemon 在该路径做替换）；停生产实例
+期间视图不可用。`umount` 失败一律留痕、不吞。除这一对以外任何脚本仍受上面四条约束。
+
+两个脚本级开关默认关闭、显式置 1 才越过 scratch，且都会先打一行警告——它们只用于测量，
+不是常规测试路径：`bpf-bench.sh` 的 `USE_PROD_BACKING=1`（拿 `/data/media/0` 下的只读
+workload 当 backing，测真实下层行为）与 `ALLOW_DROP_CACHES=1`（写
+`/proc/sys/vm/drop_caches`，冷缓存基线）。跑之前先确认目标路径没有任何挂载。
 
 ## 7. 相关文档
 

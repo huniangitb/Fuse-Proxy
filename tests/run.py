@@ -749,7 +749,7 @@ SUITE_MAP = [
 # L2 Android 拓扑仿真：rootless unshare 沙箱内仿真安卓挂载拓扑，验收时须核对宿主
 #    mountinfo 前后零变化。
 # L3/L4 不在本文件内：L3 需 emulator/AVD 或真机（SELinux/Bionic/vold/FUSE-BPF/
-#    Zygisk 双 ABI/多用户），L4 经 scripts/adb-sh.sh 做设备最终验收。见 docs/testing.md。
+#    Zygisk 双 ABI/多用户），L4 在真机上做设备最终验收（纪律见 docs/testing.md「设备操作」）。
 LAYERS = {
     "L0": (
         "静态/契约（无挂载无网络，可并行）",

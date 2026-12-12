@@ -12,9 +12,10 @@ FTP / SFTP 后端、REDIRECT 重定向、SANDBOX 隔离、HIDE、配置热重载
    生产配置 `/data/Namespace-Proxy` 全程只读，流程前后比对 `injector.conf` 的 sha256。
 3. **宿主服务隔离**：FTP / SFTP 服务器都跑在**临时目录 + 127.0.0.1 + 临时密钥**，经
    `adb reverse` 映射到设备回环——不暴露局域网，也不碰宿主已有的 vsftpd / sshd。
-4. **设备写操作收敛**：一切写入只经 `device/verify-device.sh`（固定 `/data/local/tmp/nsp_verify`
+4. **设备写操作收敛**：一切**提权**写入只经 `device/verify-device.sh`（固定 `/data/local/tmp/nsp_verify`
    与受控夹具 `/data/media/0/nsp_verify`、`/data/media/0/{ftp_probe,sftp_probe}`、
-   Download/Pictures 的两个探针文件名）；宿主只做只读查询、`adb install/reverse/logcat` 与脚本调用。
+   Download/Pictures 的两个探针文件名）；宿主只用非提权原语（`adb install`/`pm uninstall`、
+   `adb reverse`、`logcat`、push 产物到 `/data/local/tmp`，退出时删掉自己 push 的引导件）。
 5. **异常自动恢复**：`finally` 中停验证实例 → 清理验证目录与夹具 → 重启生产服务；随后断言
    生产配置 sha256 未变、生产 injector 已恢复。
 
