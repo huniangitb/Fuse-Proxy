@@ -1246,6 +1246,13 @@ static void load_ignore_rules() {
             }
             if (op_mask == 0) op_mask = ~0;
             if (path[0] != '/' && path[0] != '*') continue;
+            /* 非通配规则的尾斜杠在这里摘掉（"/" 本身除外）：前缀判定在整段前缀
+               之后还要一个路径边界，留着尾斜杠时边界字符就是下一段的第一个
+               字母，"/x/Documents/" 再也匹配不到 "/x/Documents/a.txt"。 */
+            if (!strpbrk(path, "*?[]")) {
+                size_t plen = strlen(path);
+                while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
+            }
             IgnoreRule* rule = malloc(sizeof(IgnoreRule));
             rule->op_mask = op_mask;
             rule->path_prefix = strdup(path);
