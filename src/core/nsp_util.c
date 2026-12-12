@@ -661,6 +661,13 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
             int c;
             while ((c = fgetc(fp)) != EOF && c != '\n') {
             }
+            /* 丢残段时也可能读错：这条路径不走 fgets，不在这里留住错误就再没有
+               地方会看见它（回调提前收工时更是如此），整份扫描会带着"读完了"的
+               结论返回。 */
+            if (c == EOF && ferror(fp)) {
+                read_err = errno ? errno : EIO;
+                break;
+            }
             st.truncated = true;
             continue;
         }

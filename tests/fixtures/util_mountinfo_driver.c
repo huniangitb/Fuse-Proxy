@@ -42,6 +42,7 @@ static const char* kBasic =
 #define MID_EIO_PATH "/nsp-test/midread-eio"
 #define MID_EINTR_PATH "/nsp-test/midread-eintr"
 #define MID_EINTR_MID_PATH "/nsp-test/midread-eintr-mid"
+#define MID_DRAIN_EIO_PATH "/nsp-test/midread-eio-drain"
 
 struct MidStream {
     const char* text;
@@ -51,6 +52,20 @@ struct MidStream {
     int fail_errno;
     int fails_left;
 };
+
+/* 首行超长（丢残段路径）+ 之后一条正常记录：丢残段时读错，只有丢掉这条错误
+   才会一路走到"读完了"。 */
+static char g_drain_text[8192];
+static const char* drain_text(void) {
+    if (g_drain_text[0]) return g_drain_text;
+    size_t o = 0;
+    for (int i = 0; i < 6000; i++) g_drain_text[o++] = 'x';
+    g_drain_text[o++] = '\n';
+    const char* tail = "100 50 0:40 / /data/media/0 rw,relatime shared:1 - fuse.fuse_daemon "
+                       "fuse_daemon rw\n";
+    memcpy(g_drain_text + o, tail, strlen(tail) + 1);
+    return g_drain_text;
+}
 
 static ssize_t mid_read(void* cookie, char* buf, size_t size) {
     struct MidStream* s = (struct MidStream*)cookie;
@@ -103,6 +118,9 @@ FILE* __wrap_fopen(const char* path, const char* mode) {
         return mid_open(kBasic, strlen("100 50 0:40 / /data/media/0 rw,relatime shared:1 - "
                                       "fuse.fuse_daemon fuse_daemon rw\n") + 20,
                         EINTR, 1);
+    /* 丢残段时读错（偏移落在超长行中间，不在任何行边界上） */
+    if (path && strcmp(path, MID_DRAIN_EIO_PATH) == 0)
+        return mid_open(drain_text(), 4500, EIO, 1);
     return __real_fopen(path, mode);
 }
 
@@ -265,6 +283,17 @@ int main(int argc, char** argv) {
     n = nsp_mountinfo_scan_file(MID_EINTR_MID_PATH, NULL, 0, collect_cb, &c, &st);
     check("A20_eintr_mid_line_reports_unknown",
           n == -1 && errno == EINTR && c.n == 1 && st.lines == 1, "行中 EINTR → -1，不续读出残行");
+
+    /* A21 超长行的残段在丢弃途中读错：这条路径不吃 fgets，不把错误留在原地就
+       再没人看见——回调随后收工时更会一路走到"读完了"。
+       判别性：只在 fgets 失败处记错的实现在这里返回 1 且交出一条记录。 */
+    memset(&c, 0, sizeof c);
+    c.stop_at = 0;
+    memset(&st, 0, sizeof st);
+    errno = 0;
+    n = nsp_mountinfo_scan_file(MID_DRAIN_EIO_PATH, NULL, 0, collect_cb, &c, &st);
+    check("A21_drain_read_error_reports_unknown", n == -1 && errno == EIO && c.n == 0,
+          "丢残段时读错 → -1");
 
     printf("fails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
