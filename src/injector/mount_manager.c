@@ -245,6 +245,18 @@ static const struct MntProbeRec* mnt_probe_top(const struct MntProbeStack* stk,
         }
         return &stk->rec[stk->n - 1];
     }
+    /* 单基点下也可能分叉：同一父挂载挂了两个候选，各自可能还带子树。深度比较
+       看不出来——浅的那支只要比已见的最大深度浅，就悄悄溜过等深检查，最后按
+       深的那支作答，而当前可见的其实是浅的那支（扫描期间挂载表被并发改动就能
+       造出这种形态）。父 ID 重复即分叉，按未知收场。 */
+    for (int i = 0; i < stk->n; i++) {
+        for (int k = i + 1; k < stk->n; k++) {
+            if (stk->rec[i].parent_id == stk->rec[k].parent_id) {
+                if (ambiguous) *ambiguous = true;
+                return nullptr;
+            }
+        }
+    }
     int best = -1;
     int best_depth = -1;
     for (int i = 0; i < stk->n; i++) {

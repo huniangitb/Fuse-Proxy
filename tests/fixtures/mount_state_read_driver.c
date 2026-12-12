@@ -460,6 +460,20 @@ int main(void) {
              st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
     check("E9_deep_stack_reports_unknown", !ok, detail);
 
+    /* E10：单基点下分叉——父挂载 100 上既挂了深度 2 的 102，也挂了深度 1 的 103。
+       浅的那支比已见最大深度小，只比深度会漏过它，然后按深的那支作答，而当前
+       可见的是浅的那支（挂载表在扫描期间被并发改动就能造出这种形态）。
+       判别性：只查"等深"的实现在这里返回目标盲区的旧结论。 */
+    mi_reset();
+    mi_add_ids(100, 90, "0:999", TARGET, "tmpfs", "tmpfs");
+    mi_add_ids(101, 100, "0:999", TARGET, "tmpfs", "tmpfs");
+    mi_add_ids(102, 101, "0:364", TARGET, "fuse.fuse_daemon", "fuse_daemon");
+    mi_add_ids(103, 100, "0:364", TARGET, "fuse.fuse_daemon", "fuse_daemon");
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E10_single_base_fork_reports_unknown", !ok, detail);
+
     printf(g_fail == 0 ? "===== mount state read driver: all cases passed =====\n"
                        : "===== mount state read driver: %d case(s) failed =====\n",
            g_fail);
