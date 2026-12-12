@@ -160,8 +160,8 @@ struct MntProbeRec {
 struct MntProbeStack {
     struct MntProbeRec rec[MNT_PROBE_STACK_MAX];
     int n;
-    /* 超过 MNT_PROBE_STACK_MAX 层（同一个挂载点上叠 9 层以上）时不再做父子解析，
-       直接按最后一条收场：这不是能靠猜测补救的形态，能保证的是不误判成"没挂载"。 */
+    /* 超过 MNT_PROBE_STACK_MAX 层（同一个挂载点上叠 9 层以上）时不再做父子解析：
+       这种形态猜不出层序，结论按未知回报，绝不冒充"最上层就是最后一行"。 */
     bool overflow;
     struct MntProbeRec last;
     bool has_last;
@@ -190,36 +190,91 @@ static void mnt_probe_push(struct MntProbeStack* stk, const NspMountLine* ln, bo
         stk->overflow = true;
 }
 
-/* 这条记录在候选集里往上还能数到几层祖先：父 ID 不在候选集就当到顶了。 */
-static int mnt_probe_depth(const struct MntProbeStack* stk, int idx) {
-    int depth = 0;
-    int cur = idx;
-    for (int guard = 0; guard < MNT_PROBE_STACK_MAX; guard++) {
-        const int pid = stk->rec[cur].parent_id;
-        int next = -1;
+/* 同路径最上层那条。没有匹配行返回 NULL（= 这个路径上没有挂载）。
+   多层叠放只认能自证的形态：所有候选行串成一条父链、且整条链锚在**同一个**基点
+   （基点的父挂载落在本路径之外）——MS_MOVE 把上层挂到本路径后就是这种形态，被移动
+   的那层以原上层为父。候选分成两支以上时（另有一层挂载来自别的路径），谁压在上面
+   取决于本路径之外的挂载树，仅凭同路径这几行无法证明，此时返回 NULL 并置
+   ambiguous，让调用方按"结论未知"保持原状——猜错方向的代价是拆掉活着的视图，
+   比对着一份过期视图再挂一层更难收拾。 */
+static const struct MntProbeRec* mnt_probe_top(const struct MntProbeStack* stk,
+                                               bool* ambiguous) {
+    if (ambiguous) *ambiguous = false;
+    if (!stk->has_last) return nullptr;
+    if (stk->overflow) {
+        if (ambiguous) *ambiguous = true;
+        return nullptr;
+    }
+    if (stk->n <= 1) return stk->n == 1 ? &stk->rec[0] : &stk->last;
+    /* 基点 = 父 ID 不在候选集里的那一条；必须恰好一个 */
+    int base = -1;
+    int bases = 0;
+    for (int i = 0; i < stk->n; i++) {
+        bool parent_in_set = false;
         for (int k = 0; k < stk->n; k++) {
-            if (stk->rec[k].mount_id == pid) {
-                next = k;
+            if (k != i && stk->rec[k].mount_id == stk->rec[i].parent_id) {
+                parent_in_set = true;
                 break;
             }
         }
-        if (next < 0) break;
-        cur = next;
-        depth++;
+        if (!parent_in_set) {
+            bases++;
+            base = i;
+        }
     }
-    return depth;
-}
-
-/* 同路径最上层那条；没有任何匹配行返回 NULL。 */
-static const struct MntProbeRec* mnt_probe_top(const struct MntProbeStack* stk) {
-    if (!stk->has_last) return nullptr;
-    if (stk->overflow) return &stk->last;
+    if (bases == 0) {
+        if (ambiguous) *ambiguous = true;
+        return nullptr;
+    }
+    if (bases > 1) {
+        /* 互不为祖先的候选：只有"全是同一父挂载上的兄弟"这一种形态能从表里读出
+           次序——同一父挂载下的兄弟按挂载先后排列，后出现的盖住先出现的，这也是
+           旧实现"末行=上层"真正成立的前提。只要有一行的父挂载落在候选集里
+           （混合了链条），或兄弟们的父挂载各不相同（例如 MS_MOVE 把另一支挂到
+           本路径上），谁在上面就取决于本路径之外的挂载树，证明不了，按未知收场。 */
+        if (bases != stk->n) {
+            if (ambiguous) *ambiguous = true;
+            return nullptr;
+        }
+        const int sib_parent = stk->rec[0].parent_id;
+        for (int i = 1; i < stk->n; i++) {
+            if (stk->rec[i].parent_id != sib_parent) {
+                if (ambiguous) *ambiguous = true;
+                return nullptr;
+            }
+        }
+        return &stk->rec[stk->n - 1];
+    }
     int best = -1;
     int best_depth = -1;
     for (int i = 0; i < stk->n; i++) {
-        const int depth = mnt_probe_depth(stk, i);
-        /* 相等（互不为祖先）时取后一条：挂载依次新建时行序就是层序 */
-        if (depth >= best_depth) {
+        int cur = i;
+        int depth = 0;
+        int guard = 0;
+        while (cur != base && guard++ < MNT_PROBE_STACK_MAX) {
+            const int pid = stk->rec[cur].parent_id;
+            int next = -1;
+            for (int k = 0; k < stk->n; k++) {
+                if (stk->rec[k].mount_id == pid) {
+                    next = k;
+                    break;
+                }
+            }
+            if (next < 0) break;
+            cur = next;
+            depth++;
+        }
+        /* 走不到基点 = 链条断在别的路径的挂载上：层序不可证 */
+        if (cur != base || guard >= MNT_PROBE_STACK_MAX) {
+            if (ambiguous) *ambiguous = true;
+            return nullptr;
+        }
+        /* 同深度只可能是环或重复 ID，同样不可证 */
+        if (depth == best_depth) {
+            if (ambiguous) *ambiguous = true;
+            return nullptr;
+        }
+        if (depth > best_depth) {
             best = i;
             best_depth = depth;
         }
@@ -303,10 +358,15 @@ static bool read_mount_state(int pid, const char* target, const char* backup, Mo
     NspMountStats raw;
     if (nsp_mountinfo_scan(pid, prefixes, npre, mnt_probe_cb, &c, &raw) < 0 || raw.truncated)
         return false;
-    /* 层序在这里定：三者都取同路径最上层那条（见 MntProbeStack 的注释）。 */
-    const struct MntProbeRec* t_top = mnt_probe_top(&c.t);
-    const struct MntProbeRec* b_top = mnt_probe_top(&c.b);
-    const struct MntProbeRec* s_top = mnt_probe_top(&c.s);
+    /* 层序在这里定：三者都取同路径最上层那条（见 mnt_probe_top）。层序证不出来
+       时整体按未知收场——返回值 false 的语义就是"别动手"（调用方会保持原状）。 */
+    bool t_amb = false;
+    bool b_amb = false;
+    bool s_amb = false;
+    const struct MntProbeRec* t_top = mnt_probe_top(&c.t, &t_amb);
+    const struct MntProbeRec* b_top = mnt_probe_top(&c.b, &b_amb);
+    const struct MntProbeRec* s_top = mnt_probe_top(&c.s, &s_amb);
+    if (t_amb || b_amb || s_amb) return false;
     /* dev 指纹比对：全局替换的共享传播视图 fstype 不含 fuse_daemon，只有 dev
        （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。两边都
        取最上层那条：源自己也可能被别的挂载盖住，比被遮住的那层没有意义。 */
