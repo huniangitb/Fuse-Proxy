@@ -39,7 +39,9 @@ NS_MOUNTINFO = Path(
 def build(work):
     exe = work / "util_mountinfo"
     cmd = ["cc", "-std=gnu2x", "-O1", "-Wall", "-Wextra", "-Werror",
-           "-I", str(ROOT / "include"), "-o", str(exe), str(DRIVER), str(UTIL)]
+           "-I", str(ROOT / "include"), "-o", str(exe), str(DRIVER), str(UTIL),
+           # 驱动用 --wrap=fopen 造"读一半报错"的流（fmemopen 无法让 ferror 置位）
+           "-Wl,--wrap=fopen"]
     proc = subprocess.run(cmd, capture_output=True, text=True)
     if proc.returncode != 0:
         print("❌ 编译失败：")
@@ -57,8 +59,8 @@ def section_a(exe, work):
         if " ok=0 " in ln:
             print("❌", ln)
             fails += 1
-    if len(cases) < 17:
-        print("❌ A0 只看到 %d 个用例（期望 17）" % len(cases))
+    if len(cases) < 19:
+        print("❌ A0 只看到 %d 个用例（期望 19）" % len(cases))
         fails += 1
     if proc.returncode != 0:
         print("❌ 驱动退出码 %d" % proc.returncode)

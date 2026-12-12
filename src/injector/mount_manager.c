@@ -138,49 +138,109 @@ bool is_project_fuse_cached(int pid, const char* target_path) {
 }
 
 /* 整文件回退扫描的收集状态（见 read_mount_state 里的注释）。
-   target/backup 的结论**只保留最后一条匹配行**：mountinfo 按挂载创建顺序排列，
-   同一 mount_point 出现多行就是叠加挂载，后来者在上——路径解析到的是最上层那条，
-   也正是 statx 快路径看到的那个 dev。所以这里逐行覆盖而不是逐行 OR：旧实现把
-   被上层遮住的挂载也算成「项目视图」，结果在「先 bind 后被别的挂载盖住」的路径上
-   会把原生视图当成自己的视图而跳过挂载（规则被绕过）。 */
+   target/backup/source 的结论取**同路径最上层**那条：路径解析到的是最上层挂载，
+   也正是 statx 快路径看到的那个 dev。旧实现逐行 OR，把被上层遮住的挂载也算成
+   「项目视图」，于是「先 bind 后被别的挂载盖住」的路径会被跳过挂载（规则绕过）；
+   只留最后一条同样不行——mountinfo 的行序是挂载表链表顺序，**MS_MOVE 不重排**
+   （实测：把 A 移到 B 上面之后，A 那条仍排在 B 前面，而 statfs 看到的已是 A），
+   所以"后行在上"只在挂载是依次新建时成立。
+
+   判据改用 mountinfo 自带的 mount ID / parent ID：同一 mount_point 上的叠层一定
+   表现为父子关系（上层那条的 parent 是下层那条的 mount ID）。这里把同路径的
+   候选行都收下来，扫描结束后取父链最深的那条；两条候选互不为祖先（父 ID 不在
+   候选集里）时，才退回"后行在上"——那是挂载依次新建的情形，行序就是层序。 */
+#define MNT_PROBE_STACK_MAX 8
+struct MntProbeRec {
+    int mount_id;
+    int parent_id;
+    char dev[64];
+    bool fuse;
+    bool fuse_daemon;
+};
+struct MntProbeStack {
+    struct MntProbeRec rec[MNT_PROBE_STACK_MAX];
+    int n;
+    /* 超过 MNT_PROBE_STACK_MAX 层（同一个挂载点上叠 9 层以上）时不再做父子解析，
+       直接按最后一条收场：这不是能靠猜测补救的形态，能保证的是不误判成"没挂载"。 */
+    bool overflow;
+    struct MntProbeRec last;
+    bool has_last;
+};
 struct MntProbeCtx {
     const char* target;
     const char* backup; /* 可为 NULL / ""：表示不关心备份点 */
     const char* src;    /* 全局 FUSE 源挂载点，可为 NULL */
-    char src_dev[64];
-    bool src_seen;
-    char t_dev[64]; /* target 最上层（最后一条）匹配行的 dev，扫描后与源指纹比对 */
-    bool t_seen, t_fuse, t_fuse_daemon;
-    bool b_seen, b_fuse, b_fuse_daemon;
+    struct MntProbeStack t;
+    struct MntProbeStack b;
+    struct MntProbeStack s;
 };
+
+static void mnt_probe_push(struct MntProbeStack* stk, const NspMountLine* ln, bool fuse,
+                           bool fuse_daemon) {
+    struct MntProbeRec r = {.mount_id = ln->mount_id,
+                            .parent_id = ln->parent_id,
+                            .fuse = fuse,
+                            .fuse_daemon = fuse_daemon};
+    snprintf(r.dev, sizeof r.dev, "%s", ln->dev);
+    stk->last = r;
+    stk->has_last = true;
+    if (stk->n < MNT_PROBE_STACK_MAX)
+        stk->rec[stk->n++] = r;
+    else
+        stk->overflow = true;
+}
+
+/* 这条记录在候选集里往上还能数到几层祖先：父 ID 不在候选集就当到顶了。 */
+static int mnt_probe_depth(const struct MntProbeStack* stk, int idx) {
+    int depth = 0;
+    int cur = idx;
+    for (int guard = 0; guard < MNT_PROBE_STACK_MAX; guard++) {
+        const int pid = stk->rec[cur].parent_id;
+        int next = -1;
+        for (int k = 0; k < stk->n; k++) {
+            if (stk->rec[k].mount_id == pid) {
+                next = k;
+                break;
+            }
+        }
+        if (next < 0) break;
+        cur = next;
+        depth++;
+    }
+    return depth;
+}
+
+/* 同路径最上层那条；没有任何匹配行返回 NULL。 */
+static const struct MntProbeRec* mnt_probe_top(const struct MntProbeStack* stk) {
+    if (!stk->has_last) return nullptr;
+    if (stk->overflow) return &stk->last;
+    int best = -1;
+    int best_depth = -1;
+    for (int i = 0; i < stk->n; i++) {
+        const int depth = mnt_probe_depth(stk, i);
+        /* 相等（互不为祖先）时取后一条：挂载依次新建时行序就是层序 */
+        if (depth >= best_depth) {
+            best = i;
+            best_depth = depth;
+        }
+    }
+    return best >= 0 ? &stk->rec[best] : nullptr;
+}
 
 /* 行级判定：fstype/source 里出现 fuse_daemon 就算项目视图。旧实现用整行子串，
    两者等价——挂载选项里不会出现这个名字。 */
 static int mnt_probe_cb(const NspMountLine* ln, void* vctx) {
     struct MntProbeCtx* c = vctx;
-    if (!c->src_seen && c->src && c->src[0] && strcmp(ln->mount_point, c->src) == 0) {
-        snprintf(c->src_dev, sizeof c->src_dev, "%s", ln->dev);
-        c->src_seen = true;
-    }
-    const bool is_target = strcmp(ln->mount_point, c->target) == 0;
-    const bool is_backup = c->backup && c->backup[0] && strcmp(ln->mount_point, c->backup) == 0;
-    if (!is_target && !is_backup) return 0;
     const bool fuse = strstr(ln->fstype, "fuse.fuse_daemon") != nullptr;
     const bool fuse_daemon = fuse || strstr(ln->fstype, "fuse_daemon") != nullptr ||
                              strstr(ln->source, "fuse_daemon") != nullptr;
-    /* 覆盖而不是 OR：后面的行是更上层的挂载（见结构体注释）。这里不能提前收工，
-       否则第一条匹配行会被当成最上层那条。 */
-    if (is_target) {
-        snprintf(c->t_dev, sizeof c->t_dev, "%s", ln->dev);
-        c->t_seen = true;
-        c->t_fuse = fuse;
-        c->t_fuse_daemon = fuse_daemon;
-    }
-    if (is_backup) {
-        c->b_seen = true;
-        c->b_fuse = fuse;
-        c->b_fuse_daemon = fuse_daemon;
-    }
+    /* 同路径的行全部收下（层序由 mnt_probe_top 在扫描后判），不能提前收工：
+       第一条匹配行既不是最上层，也不是"唯一"那条。 */
+    if (c->src && c->src[0] && strcmp(ln->mount_point, c->src) == 0)
+        mnt_probe_push(&c->s, ln, fuse, fuse_daemon);
+    if (strcmp(ln->mount_point, c->target) == 0) mnt_probe_push(&c->t, ln, fuse, fuse_daemon);
+    if (c->backup && c->backup[0] && strcmp(ln->mount_point, c->backup) == 0)
+        mnt_probe_push(&c->b, ln, fuse, fuse_daemon);
     return 0;
 }
 static bool read_mount_state(int pid, const char* target, const char* backup, MountState* st) {
@@ -243,21 +303,25 @@ static bool read_mount_state(int pid, const char* target, const char* backup, Mo
     NspMountStats raw;
     if (nsp_mountinfo_scan(pid, prefixes, npre, mnt_probe_cb, &c, &raw) < 0 || raw.truncated)
         return false;
+    /* 层序在这里定：三者都取同路径最上层那条（见 MntProbeStack 的注释）。 */
+    const struct MntProbeRec* t_top = mnt_probe_top(&c.t);
+    const struct MntProbeRec* b_top = mnt_probe_top(&c.b);
+    const struct MntProbeRec* s_top = mnt_probe_top(&c.s);
     /* dev 指纹比对：全局替换的共享传播视图 fstype 不含 fuse_daemon，只有 dev
-       （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。t_dev 是
-       target 最上层那条的 dev，src_dev 在整份文件扫完后才保证就位，故放在这里比 */
-    const bool dev_ours = c.src_seen && c.src_dev[0] && strcmp(c.t_dev, c.src_dev) == 0;
-    if (c.t_seen) {
+       （major:minor，bind 与源共享 superblock）相同才能判定为项目视图。两边都
+       取最上层那条：源自己也可能被别的挂载盖住，比被遮住的那层没有意义。 */
+    const bool dev_ours = s_top && s_top->dev[0] && t_top && strcmp(t_top->dev, s_top->dev) == 0;
+    if (t_top) {
         st->target_is_mounted = true;
-        if (c.t_fuse || dev_ours) st->target_has_fuse = true;
-        if (c.t_fuse_daemon) st->target_has_fuse_daemon = true;
+        if (t_top->fuse || dev_ours) st->target_has_fuse = true;
+        if (t_top->fuse_daemon) st->target_has_fuse_daemon = true;
         /* 结论来自扫描而非探测：条目在 ≠ 连接可用 */
         if (st->target_has_fuse || st->target_has_fuse_daemon) st->target_fuse_unverified = true;
     }
-    if (c.b_seen) {
+    if (b_top) {
         st->backup_is_mounted = true;
-        if (c.b_fuse) st->backup_has_fuse = true;
-        if (c.b_fuse_daemon) st->backup_has_fuse_daemon = true;
+        if (b_top->fuse) st->backup_has_fuse = true;
+        if (b_top->fuse_daemon) st->backup_has_fuse_daemon = true;
     }
     return true;
 }

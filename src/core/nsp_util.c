@@ -632,7 +632,17 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
     if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
     int count = 0;
     char line[4096];
-    while (fgets(line, sizeof line, fp)) {
+    for (;;) {
+        if (!fgets(line, sizeof line, fp)) {
+            /* 读失败与读到末尾必须分开：把「只读到半张表」当成「表里没有」，
+               上层就会在活着的视图上再挂一层（routing 绕过）。被信号打断的
+               read 可以接着读，其余错误一律上报给调用方。 */
+            if (ferror(fp) && errno == EINTR) {
+                clearerr(fp);
+                continue;
+            }
+            break;
+        }
         /* 超长行（填满缓冲且没遇换行）：整行丢弃并吃掉残段，绝不把一行裂成两条
            畸形条目——碎片化的挂载点会让上层 umount 到错误位置。
            这里不告警：本文件必须能脱离 common.c（log_internal）单独链接。 */
@@ -650,7 +660,11 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
         st.candidates++;
         char mp[PATH_MAX] = {0};
         char dev[64] = {0};
-        if (sscanf(line, "%*d %*d %63s %*s %4095s", dev, mp) != 2) continue;
+        /* mount ID 与 parent ID 也解析出来：同一 mount_point 出现多行时，"哪一行
+           在最上面"只能从父子关系得出（见 mount_manager.c 的 mnt_probe_cb）。 */
+        int mount_id = 0;
+        int parent_id = 0;
+        if (sscanf(line, "%d %d %63s %*s %4095s", &mount_id, &parent_id, dev, mp) != 4) continue;
         char fstype[64] = {0};
         char src[PATH_MAX] = {0};
         const char* sep = strstr(line, " - ");
@@ -658,14 +672,25 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
         int depth = 0;
         for (const char* p = mp; *p; p++)
             if (*p == '/') depth++;
-        const NspMountLine ln = {.mount_point = mp, .source = src, .fstype = fstype,
-                                 .dev = dev, .depth = depth};
+        const NspMountLine ln = {.mount_point = mp,
+                                 .source = src,
+                                 .fstype = fstype,
+                                 .dev = dev,
+                                 .depth = depth,
+                                 .mount_id = mount_id,
+                                 .parent_id = parent_id};
         count++;
         if (cb(&ln, ctx) != 0) break;
     }
+    /* 早退（回调说不用看了）时 ferror 未置位，不会误报；只有真的读错才收场。 */
+    const int read_err = ferror(fp) ? (errno ? errno : EIO) : 0;
     fclose(fp);
     free(iobuf);
     if (out_stats) *out_stats = st;
+    if (read_err) {
+        errno = read_err;
+        return -1;
+    }
     return count;
 }
 

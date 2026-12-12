@@ -2,8 +2,12 @@
    直编真实 src/core/nsp_util.c，用临时文件喂各种 mountinfo 形态：
    精确字段解析、前缀预筛（必要非充分）、超长行整行丢弃、回调提前停止、
    打开失败返回 -1、无分隔符行的降级行为。 */
+#ifndef _GNU_SOURCE
+#define _GNU_SOURCE
+#endif
 #include "nsp_util.h"
 
+#include <errno.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -25,6 +29,75 @@ static void write_file(const char* path, const char* text) {
     }
     fputs(text, fp);
     fclose(fp);
+}
+
+static const char* kBasic =
+    "100 50 0:40 / /data/media/0 rw,relatime shared:1 - fuse.fuse_daemon fuse_daemon rw\n"
+    "101 50 0:41 / /data/media/0/Android rw,relatime shared:2 - tmpfs tmpfs rw\n"
+    "102 50 0:42 / /storage/emulated rw,relatime shared:3 - nsp_global nsp_global rw\n";
+
+/* 读取中途失败的注入缝：--wrap=fopen 只接管下面两个哨兵路径，其余（写临时
+   文件、真实 /proc）原样放行。fmemopen 无法让 ferror() 置位，所以用 fopencookie
+   造一个"读一半就报错"的流。 */
+#define MID_EIO_PATH "/nsp-test/midread-eio"
+#define MID_EINTR_PATH "/nsp-test/midread-eintr"
+
+struct MidStream {
+    const char* text;
+    size_t len;
+    size_t off;
+    size_t fail_at; /* 读到该偏移时先失败，偏移落在行边界上 */
+    int fail_errno;
+    int fails_left;
+};
+
+static ssize_t mid_read(void* cookie, char* buf, size_t size) {
+    struct MidStream* s = (struct MidStream*)cookie;
+    if (s->fails_left > 0 && s->off >= s->fail_at) {
+        s->fails_left--;
+        errno = s->fail_errno;
+        return -1;
+    }
+    if (s->off >= s->len) return 0;
+    size_t n = s->len - s->off;
+    if (n > size) n = size;
+    if (s->fails_left > 0 && s->fail_at > s->off && s->fail_at - s->off < n)
+        n = s->fail_at - s->off;
+    memcpy(buf, s->text + s->off, n);
+    s->off += n;
+    return (ssize_t)n;
+}
+
+static int mid_close(void* cookie) {
+    free(cookie);
+    return 0;
+}
+
+static FILE* mid_open(const char* text, size_t fail_at, int fail_errno, int fails_left) {
+    struct MidStream* s = (struct MidStream*)calloc(1, sizeof *s);
+    if (!s) return NULL;
+    s->text = text;
+    s->len = strlen(text);
+    s->fail_at = fail_at;
+    s->fail_errno = fail_errno;
+    s->fails_left = fails_left;
+    cookie_io_functions_t io = {.read = mid_read, .write = NULL, .seek = NULL, .close = mid_close};
+    FILE* fp = fopencookie(s, "re", io);
+    if (!fp) free(s);
+    return fp;
+}
+
+FILE* __real_fopen(const char* path, const char* mode);
+FILE* __wrap_fopen(const char* path, const char* mode) {
+    if (path && strcmp(path, MID_EIO_PATH) == 0)
+        return mid_open(kBasic, strlen("100 50 0:40 / /data/media/0 rw,relatime shared:1 - "
+                                      "fuse.fuse_daemon fuse_daemon rw\n"),
+                        EIO, 1);
+    if (path && strcmp(path, MID_EINTR_PATH) == 0)
+        return mid_open(kBasic, strlen("100 50 0:40 / /data/media/0 rw,relatime shared:1 - "
+                                      "fuse.fuse_daemon fuse_daemon rw\n"),
+                        EINTR, 1);
+    return __real_fopen(path, mode);
 }
 
 struct Collect {
@@ -49,11 +122,6 @@ static int collect_cb(const NspMountLine* ln, void* vctx) {
     c->n++;
     return (c->stop_at >= 0 && c->n > c->stop_at) ? 1 : 0;
 }
-
-static const char* kBasic =
-    "100 50 0:40 / /data/media/0 rw,relatime shared:1 - fuse.fuse_daemon fuse_daemon rw\n"
-    "101 50 0:41 / /data/media/0/Android rw,relatime shared:2 - tmpfs tmpfs rw\n"
-    "102 50 0:42 / /storage/emulated rw,relatime shared:3 - nsp_global nsp_global rw\n";
 
 int main(int argc, char** argv) {
     if (argc < 2) {
@@ -160,6 +228,26 @@ int main(int argc, char** argv) {
     c.stop_at = -1;
     n = nsp_mountinfo_scan((int)getpid(), NULL, 0, collect_cb, &c, &st);
     check("A13_self_pid", n > 0 && st.lines >= n, "真实 /proc/self/mountinfo");
+
+    /* A18 读到中途失败：必须返回 -1 并保留 errno，不能把「半张表」当成读完了。
+       判别性：只看 fgets==NULL 就 break 的实现在这里返回 1（只有首行），
+       上层就会在活着的视图上再挂一层。 */
+    memset(&c, 0, sizeof c);
+    c.stop_at = -1;
+    memset(&st, 0, sizeof st);
+    errno = 0;
+    n = nsp_mountinfo_scan_file(MID_EIO_PATH, NULL, 0, collect_cb, &c, &st);
+    check("A18_midread_failure_reports_error",
+          n == -1 && errno == EIO && c.n == 1 && st.lines == 1, "读到中途 EIO → -1 + errno");
+
+    /* A19 被信号打断的 read 可以接着读：EINTR 重试后整份表都拿到 */
+    memset(&c, 0, sizeof c);
+    c.stop_at = -1;
+    memset(&st, 0, sizeof st);
+    errno = 0;
+    n = nsp_mountinfo_scan_file(MID_EINTR_PATH, NULL, 0, collect_cb, &c, &st);
+    check("A19_eintr_is_retried", n == 3 && c.n == 3 && strcmp(c.mp[2], "/storage/emulated") == 0,
+          "EINTR → clearerr 后继续读完");
 
     printf("fails=%d\n", g_fails);
     return g_fails == 0 ? 0 : 1;
