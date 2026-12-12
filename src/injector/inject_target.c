@@ -609,17 +609,20 @@ void cleanup_app_mounts(int pid, const char* target_path, const char* backup_pat
          t++) {
         ns_umount_recursive(pid, backup_path);
     }
-    /* 原始注入方案：从备份恢复或从 init 命名空间重建 */
-    if (ns_is_mounted(pid, backup_path, nullptr) > 0) {
-        ns_bind_mount(pid, backup_path, target_path);
-        ns_umount_recursive(pid, backup_path);
-    }
     /* 目标状态未知（mountinfo 读不出来）时不重建：此时"看起来没挂"可能只是看不到，
-       往活着的视图上再 bind 一层族根会把它埋掉，规则随之失效。保持原状，等下一轮。 */
+       往活着的视图上再 bind 一层族根会把它埋掉，规则随之失效。保持原状，等下一轮。
+       这一判必须先于备份回绑：回绑本身就改写视图，先动手再发现结论未知等于没守住。 */
     const int tgt_state = ns_is_mounted(pid, target_path, nullptr);
     if (tgt_state < 0) {
         LOG_DBG("应用清理: 目标挂载状态未知，保持原状不重建 (%s)", target_path);
-    } else if (tgt_state == 0) {
+    } else {
+        /* 原始注入方案：从备份恢复或从 init 命名空间重建 */
+        if (ns_is_mounted(pid, backup_path, nullptr) > 0) {
+            ns_bind_mount(pid, backup_path, target_path);
+            ns_umount_recursive(pid, backup_path);
+        }
+    }
+    if (tgt_state == 0) {
         /* 首选同 ns 族根重建：目标的系统视图就是族根的传播副本
            （/storage/emulated ← rbind /mnt/user/<uid>/emulated），族根在应用
            ns 内始终存活，直接 MS_REC bind 即可，完全不涉及跨 ns */
