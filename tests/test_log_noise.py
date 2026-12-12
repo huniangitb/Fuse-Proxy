@@ -230,9 +230,10 @@ def main():
     check("I1 用户目录异常告警有折叠上限常量",
           "#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX " in fa,
           "没有上限：真机异常目录一多就是成篇 WRN")
-    check("I2 用户目录判据不按 2770 硬比，只看属主 rwx 与 other 位",
-          "(cur & 0700) != 0700 || (cur & 0007) != 0" in fa,
-          "真机实测 0700/2700/0770/2770 都合法，按 2770 硬比一次启动刷 27 条 WRN")
+    check("I2 用户目录判据不按 2770 硬比，只看属主 rwx 与 other 写位",
+          "(cur & 0700) != 0700 || (cur & 0002) != 0" in fa,
+          "真机实测 0700/2700/0770/2770 都合法，按 2770 硬比一次启动刷 27 条 WRN；"
+          "other 只读（0755/2775）也不该报，文件自身权限仍管得住内容")
     acl_body = func_body(fa, "void fw_acl_repair_storage_toplevel(")
     check("I3 逐条 WRN 真的受上限约束（计数器在判据里自增）",
           "++nondefault_offenders <= FW_ACL_TOPLEVEL_WRN_DETAIL_MAX" in acl_body,
