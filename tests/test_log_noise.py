@@ -222,6 +222,9 @@ def main():
     check("E7 日志正文标出错误类别（折叠计数按类可读）",
           "g_ingest_fail_class[cls]" in fail_body,
           "折叠计数看不出属于哪一类故障")
+    check("E8 分类前挡住 INT_MIN（取反是 signed 溢出，后端可把它当码透传）",
+          "(rc == INT_MIN) ? INT_MAX" in cls_body,
+          "后端返回 INT_MIN 时 -rc 是未定义行为，分类结果不可预期")
 
     print("── F. 对端可控输入与每进程恒定的日志（ipc_server.c）──")
     check("F1 非法 pid 拒绝经闸门（内容由对端决定）",
