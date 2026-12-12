@@ -75,9 +75,12 @@ static const char* g_family_root;
 static int g_private_calls;
 static int g_private_seq = -1; /* 私有化发生时已发生的 umount2 次数（-1=未调用） */
 static int g_umount_calls;
-/* statfs 裁决：源/目标分别可被伪造成非 FUSE（预检失败 / 挂载后校验失败） */
+/* statfs 裁决：源/目标分别可被伪造成非 FUSE（预检失败 / 挂载后校验失败），
+   也可以直接让 statfs 失败并注入 errno（"探测本身失败"这条通道） */
 static bool g_source_not_fuse;
 static bool g_target_not_fuse;
+static int g_source_statfs_errno;
+static int g_target_statfs_errno;
 static int g_statfs_calls;
 /* umount2 的 flags 记账（快路径必须用 MNT_DETACH 一次摘整棵子树） */
 static int g_umount_flags[MAX_MOUNT_CALLS];
@@ -161,6 +164,15 @@ int __wrap_umount2(const char* target, int flags) {
 int __wrap_statfs(const char* path, struct statfs* buf) {
     g_statfs_calls++;
     memset(buf, 0, sizeof *buf);
+    const bool is_source = path && strcmp(path, "/mnt/nsp_global") == 0;
+    if (is_source && g_source_statfs_errno != 0) {
+        errno = g_source_statfs_errno;
+        return -1;
+    }
+    if (!is_source && g_target_statfs_errno != 0) {
+        errno = g_target_statfs_errno;
+        return -1;
+    }
     if (g_source_not_fuse && path && strcmp(path, "/mnt/nsp_global") == 0) {
         buf->f_type = TMPFS_MAGIC_FAKE;
         return 0;
@@ -291,6 +303,8 @@ static void reset_case(const char* fail_source, const char* family_root) {
     g_umount_calls = 0;
     g_source_not_fuse = false;
     g_target_not_fuse = false;
+    g_source_statfs_errno = 0;
+    g_target_statfs_errno = 0;
     g_statfs_calls = 0;
     g_private_result = 0;
     g_collect_single_calls = 0;
@@ -479,6 +493,30 @@ int main(void) {
     check("G7 后台通道不宣称「放弃」", !log_has("放弃") && log_has("暂缓"),
           "仍用权威尝试的失败措辞");
 
+    /* G8/G9. 源预检的第三条通道：statfs **自己失败**（不是"读到不是 FUSE"）。
+           旧实现把三种结果压成一个 false，于是"查询被 SELinux 挡住"（EACCES）在
+           后台通道上和"还没传播到位"一样只记 DEBUG——真机现场只剩挂着上不去，
+           连 errno 都没留。现在只有暂态 errno 才随通道降级。 */
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_source_statfs_errno = EACCES;
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("G8 后台通道源 statfs EACCES → 仍 ENODEV", rc == ENODEV,
+          rc == ENODEV ? "" : "未拒绝探测失败的源");
+    check("G8b 后台通道源 statfs EACCES 必须 loud（保留 errno）",
+          g_err_lines >= 1 && log_has("errno=13"),
+          g_err_lines >= 1 ? "error.log 缺 errno" : "被降成 DEBUG（真机现场无原因可查）");
+    check("G8c 源 statfs 失败时目标一点没动", g_mount_calls == 0 && g_umount_calls == 0,
+          "探测失败后仍动了目标");
+
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_source_statfs_errno = ENOENT; /* 源还没传播：暂态 */
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("G9 后台通道源 statfs 暂态 errno → 只记 DEBUG", rc == ENODEV && g_warn_lines == 0 &&
+                                                          g_err_lines == 0 && log_has("暂缓"),
+          "暂态探测失败被记成了失败");
+
     /* H. 挂载后校验：目标没有变成 FUSE 视图（源其实是普通目录/其它 fs）→
           卸载本次挂载 + 族根回滚 + EIO。绝不把"挂上了却什么都没有"留给应用。 */
     reset_case(nullptr, "/mnt/user/0/emulated");
@@ -501,6 +539,26 @@ int main(void) {
           rc == EIO ? "" : "未按校验失败返回 EIO");
     check("H5 后台通道校验失败不写 WARN/ERROR", g_warn_lines == 0 && g_err_lines == 0,
           "后台通道的瞬时校验失败被记成了 WARN/ERROR");
+
+    /* H6/H7. 复核那一侧同样分三态：挂载后 statfs 自己失败时，EIO/EACCES 这种
+           "复核没做成"在任何通道都必须 loud（照样回滚），只有暂态才静默。 */
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_target_statfs_errno = EIO;
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("H6 后台通道目标 statfs EIO → EIO 且已回滚", rc == EIO && g_mount_calls >= 2,
+          rc == EIO ? "" : "未按校验失败处理");
+    check("H6b 目标 statfs 非暂态失败必须 loud（保留 errno）",
+          g_err_lines >= 1 && log_has("errno=5"),
+          g_err_lines >= 1 ? "error.log 缺 errno" : "被降成 DEBUG");
+
+    reset_case(nullptr, "/mnt/user/0/emulated");
+    g_target_statfs_errno = ENOTCONN; /* FUSE 连接还没建立：暂态 */
+    errno = 0;
+    rc = run_combined_with(target, NSP_READINESS_QUIET);
+    check("H7 后台通道目标 statfs 暂态 errno → 只记 DEBUG 且仍回滚",
+          rc == EIO && g_mount_calls >= 2 && g_warn_lines == 0 && g_err_lines == 0,
+          "暂态复核失败被记成了失败");
 
     /* I. 传播隔离：MS_PRIVATE 必须**先于任何卸载**发出——共享挂载组上的卸载
           事件会传播到 zygote/其它应用的命名空间（真机表现为"整机存储都空了"）。 */
