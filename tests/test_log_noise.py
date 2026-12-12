@@ -33,6 +33,7 @@ FILES = {
     "mount_manager": "src/injector/mount_manager.c",
     "config_parser": "src/config/config_parser.c",
     "fw_acl": "src/daemon/fw_acl.c",
+    "common": "src/core/common.c",
 }
 
 fails = 0
@@ -226,19 +227,34 @@ def main():
 
     print("── I. 启动期体检的逐目录告警（fw_acl.c）──")
     fa = src["fw_acl"]
-    check("I1 非默认目录权限告警有折叠上限常量",
+    check("I1 用户目录异常告警有折叠上限常量",
           "#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX " in fa,
-          "没有上限：真机 27 个非默认目录就是 27 条 WRN")
+          "没有上限：真机异常目录一多就是成篇 WRN")
+    check("I2 用户目录判据不按 2770 硬比，只看属主 rwx 与 other 位",
+          "(cur & 0700) != 0700 || (cur & 0007) != 0" in fa,
+          "真机实测 0700/2700/0770/2770 都合法，按 2770 硬比一次启动刷 27 条 WRN")
     acl_body = func_body(fa, "void fw_acl_repair_storage_toplevel(")
-    check("I2 逐条 WRN 真的受上限约束（计数器在判据里自增）",
+    check("I3 逐条 WRN 真的受上限约束（计数器在判据里自增）",
           "++nondefault_offenders <= FW_ACL_TOPLEVEL_WRN_DETAIL_MAX" in acl_body,
           "常量定了却没拿来限流，折叠形同虚设")
-    check("I3 超出上限有一条汇总计数行（异常个数仍可得知）",
-          "另有 %u 个非默认顶层目录权限非期望值" in acl_body,
+    check("I4 超出上限有一条汇总计数行（异常个数仍可得知）",
+          "另有 %u 个用户顶层目录权限异常" in acl_body,
           "折叠后没有任何汇总，谁也说不清还有几个不合规")
-    check("I4 折叠只动输出：非默认目录仍只告警、不 chmod",
+    check("I5 折叠只动输出：用户目录仍只告警、不 chmod",
           acl_body.count("chmod(cpath") == 1,
           "把「不自动修正」改成修正了（用户自建目录的权限不归 daemon 管）")
+
+    print("── J. 落位属性重挂（common.c）：每次 rename 进共享存储都会走到 ──")
+    cm = src["common"]
+    check("J1 「落位条目重挂属性」不再用 LOG（INFO）",
+          'LOG("落位条目重挂属性' not in cm,
+          "每次保存/搬移文件都刷一行 INFO（真机样本 mode=0660 -> 0660，零信息量）")
+    check("J2 只在真改了属主或 mode 时才留痕",
+          "if (owner_changed || final_mode != want)" in cm,
+          "属性本来就对的绝大多数落位也照打一行")
+    check("J3 用 LOG_DBG_PERF 而不是 LOG_DBG（后者不受级别过滤，恒落盘）",
+          'LOG_DBG_PERF("落位条目重挂属性' in cm,
+          "LOG_DBG 在 log_internal 里 level != LOG_DEBUG 恒放行，生产照样落盘")
 
     if fails:
         print(f"\n结果: {fails} 项失败", file=sys.stderr)

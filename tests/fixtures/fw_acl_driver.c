@@ -370,14 +370,25 @@ static void case_repair_storage_toplevel(void) {
     } else {
         g_pass++;
     }
-    /* ---- 非默认目录权限告警的折叠：前 3 条带路径，其余并成一条汇总 ----
-       真机上这类目录按设备从 3 个到 27 个不等，除路径外内容完全一样。折叠只动
-       输出，判决（不自动修正）必须原样保留——所以同一次体检里再断言「一个都没被改」。 */
-    char offenders[5][512];
+    /* ---- 用户目录的判据与折叠：正常形态不报，真异常才报且按上限折叠 ----
+       真机实测 /data/media/0 下的用户目录就是 0700/2700/0770/2770（属主 rwx、other
+       零位），旧判据把 0770 也当不合规，一次启动刷 27 条 WRN。这里同时造两类：
+       4 个正常形态（一条都不许报）+ 5 个真异常（属主缺 w 或对 other 开放），
+       断言逐条只报前 FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 条、其余并成一条汇总，
+       且判决不变——一个目录都不许被 chmod。 */
+    static const mode_t user_normal[4] = {0700, 02700, 0770, 02770};
+    static const mode_t user_odd[5] = {0777, 0755, 0500, 0705, 0704};
+    char user_dirs[9][512];
     bool offenders_ok = true;
+    for (int i = 0; i < 4; i++) {
+        snprintf(user_dirs[i], sizeof(user_dirs[i]), "%s/0/UserDir%d", base, i);
+        if (mkdir(user_dirs[i], 0700) != 0 || chmod(user_dirs[i], user_normal[i]) != 0)
+            offenders_ok = false;
+    }
     for (int i = 0; i < 5; i++) {
-        snprintf(offenders[i], sizeof(offenders[i]), "%s/0/VendorDir%d", base, i);
-        if (mkdir(offenders[i], 0700) != 0) offenders_ok = false;
+        snprintf(user_dirs[4 + i], sizeof(user_dirs[4 + i]), "%s/0/OddDir%d", base, i);
+        if (mkdir(user_dirs[4 + i], 0700) != 0 || chmod(user_dirs[4 + i], user_odd[i]) != 0)
+            offenders_ok = false;
     }
     if (!offenders_ok) {
         g_fail++;
@@ -388,30 +399,47 @@ static void case_repair_storage_toplevel(void) {
         fw_acl_repair_storage_toplevel(base);
         unsigned detail = 0;
         for (const char* p = g_log_buf;
-             (p = strstr(p, "顶层目录权限非期望值（非默认目录")) != NULL; p++)
+             (p = strstr(p, "顶层目录权限异常（用户目录")) != NULL; p++)
             detail++;
         if (detail != FW_ACL_TOPLEVEL_WRN_DETAIL_MAX) {
             g_fail++;
-            printf("❌ 非默认目录告警未按上限折叠: 逐条 %u 条，期望 %d 条\n", detail,
+            printf("❌ 用户目录告警未按上限折叠: 逐条 %u 条，期望 %d 条\n", detail,
                    FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
-        } else if (!strstr(g_log_buf, "另有 2 个非默认顶层目录权限非期望值")) {
+        } else if (!strstr(g_log_buf, "另有 2 个用户顶层目录权限异常")) {
             g_fail++;
             printf("❌ 折叠后缺汇总计数行: %s\n", g_log_buf);
         } else {
             g_pass += 2;
         }
+        /* 正常形态（0700/2700/0770/2770）一条都不许报：旧判据在这里必红。 */
+        bool normal_quiet = true;
+        for (int i = 0; i < 4; i++)
+            if (strstr(g_log_buf, user_dirs[i])) normal_quiet = false;
+        if (normal_quiet) {
+            g_pass++;
+        } else {
+            g_fail++;
+            printf("❌ 正常形态的用户目录被报成异常（0700/2700/0770/2770 都合法）: %s\n",
+                   g_log_buf);
+        }
+        /* 判决不变：真异常也一个都不许改。 */
         bool untouched = true;
-        for (int i = 0; i < 5; i++) {
+        for (int i = 4; i < 9; i++) {
             struct stat ost;
-            if (stat(offenders[i], &ost) != 0 || (ost.st_mode & 07777) != 0700) untouched = false;
+            if (stat(user_dirs[i], &ost) != 0 ||
+                (ost.st_mode & 07777) != (user_odd[i - 4] & 07777))
+                untouched = false;
         }
         if (untouched) {
             g_pass++;
         } else {
             g_fail++;
-            printf("❌ 折叠后非默认目录被改动（应只告警不修正）\n");
+            printf("❌ 折叠后用户目录被改动（应只告警不修正）\n");
         }
-        for (int i = 0; i < 5; i++) rmdir(offenders[i]);
+        for (int i = 0; i < 9; i++) {
+            chmod(user_dirs[i], 0700); /* 0500/0704 之类先放开，rmdir 需要父目录可写 */
+            rmdir(user_dirs[i]);
+        }
     }
 cleanup:
     chmod(broken, 0700);

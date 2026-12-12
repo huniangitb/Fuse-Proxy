@@ -502,8 +502,11 @@ static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path)
         close(fd);
         return false;
     }
-    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid)
+    bool owner_changed = false;
+    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) {
         entry_set_owner_fd(fd, NULL, pst.st_uid, pst.st_gid);
+        owner_changed = true;
+    }
     mode_t want = est.st_mode & 07777;
     mode_t final_mode = shared_storage_mode(want, &pst, S_ISDIR(est.st_mode));
     bool mode_ok = true;
@@ -529,8 +532,14 @@ static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path)
     if (!mode_ok)
         LOG_WRN("落位条目改 mode 失败: path=%s mode=%04o errno=%d", log_path,
                 (unsigned)final_mode, mode_err);
-    LOG("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", log_path,
-        (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want, (unsigned)final_mode);
+    /* 只在**真改了东西**时留痕：每次 rename 落进共享存储都会走到这里，绝大多数
+       是属性本来就对（真机样本 mode=0660 -> 0660，一行信息量都没有）。级别也不能
+       用 LOG_DBG——log_internal 对 LOG_DEBUG 不做级别过滤（恒落盘），高频路径要
+       只在调试实例可见就用 LOG_DBG_PERF（g_min_log_level == LOG_DEBUG 才写）。 */
+    if (owner_changed || final_mode != want)
+        LOG_DBG_PERF("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", log_path,
+                     (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want,
+                     (unsigned)final_mode);
     return S_ISDIR(est.st_mode);
 }
 
