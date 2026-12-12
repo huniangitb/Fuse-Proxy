@@ -34,8 +34,46 @@
 /* 落点物化的日志预算：这条路径每写一个后端文件就跑一次（批量上传 = N 条），
    成功侧按"首个 + 每 1024 次"，失败侧按 5 分钟一条（同因折叠并计数）。 */
 enum { INGEST_FAIL_WRITE = 0, INGEST_FAIL_RENAME = 1, INGEST_FAIL_N };
-static NspLogGate g_ingest_fail_gate[INGEST_FAIL_N];
+/* errno 类别：同一个操作下不同 errno 是不同故障。旧实现一个操作一个闸门，先到的
+   哪一类就把它自己的 5 分钟静默窗口盖在其它类上——「本地没空间」和「后端连接
+   断了」互相吞日志，现场只剩其中一条，另一类的 folded 计数也被算进别人的账。
+   按 errno 分成四族各留一个闸门：同类（例如后端各种连接错误）仍应折叠，跨类
+   不再互相吞。 */
+enum {
+    INGEST_ERR_SPACE = 0,   /* ENOSPC/EDQUOT/EFBIG：写不下，本地不留副本 */
+    INGEST_ERR_ACCESS = 1,  /* EACCES/EPERM/EROFS：权限或只读挂载 */
+    INGEST_ERR_BACKEND = 2, /* EIO/ENOTCONN/ETIMEDOUT/ECONNREFUSED/ECONNRESET/ENOSYS */
+    INGEST_ERR_OTHER = 3,   /* 其余：各自成一条，但同族折叠 */
+    INGEST_ERR_CLASS_N
+};
+static NspLogGate g_ingest_fail_gate[INGEST_FAIL_N][INGEST_ERR_CLASS_N];
 static const char* const g_ingest_fail_what[INGEST_FAIL_N] = {"回读写入", "落点改名"};
+static const char* const g_ingest_fail_class[INGEST_ERR_CLASS_N] = {"空间不足", "权限/只读",
+                                                                    "后端不可用", "其它"};
+
+/* rc 两种符号都收：回读路径传 -errno（与返回值一致），改名路径传 errno 本身。 */
+static int ingest_err_class(int rc) {
+    const int err = rc < 0 ? -rc : rc;
+    switch (err) {
+        case ENOSPC:
+        case EDQUOT:
+        case EFBIG:
+            return INGEST_ERR_SPACE;
+        case EACCES:
+        case EPERM:
+        case EROFS:
+            return INGEST_ERR_ACCESS;
+        case EIO:
+        case ENOTCONN:
+        case ETIMEDOUT:
+        case ECONNREFUSED:
+        case ECONNRESET:
+        case ENOSYS:
+            return INGEST_ERR_BACKEND;
+        default:
+            return INGEST_ERR_OTHER;
+    }
+}
 /* nsp_log_gate 非线程安全（无同步地读写 last/suppressed），而这条路径由 FUSE 多
    worker 的 FLUSH/FSYNC 并发触发（fuse_loop_mt，默认 2 worker）：不加锁会让 last
    被回退（同因在 5 分钟内重复输出，限频失效）并丢 suppressed 更新（折叠条数少报）。
@@ -52,18 +90,20 @@ static bool ingest_ok_due(unsigned long* out_n) {
 /* 失败侧的唯一出口：闸门在锁内取，日志在锁外打（LOG_WRN 会走日志环，持锁打日志
    等于让其它 FUSE worker 排在这条 IO 后面）。kind 只取上面枚举值。 */
 static void ingest_fail_log(int kind, const char* real, const char* op, int rc) {
+    const int cls = ingest_err_class(rc);
     unsigned folded = 0;
     pthread_mutex_lock(&g_ingest_fail_mu);
-    bool emit = nsp_log_gate(&g_ingest_fail_gate[kind], nullptr, 300, &folded);
+    bool emit = nsp_log_gate(&g_ingest_fail_gate[kind][cls], nullptr, 300, &folded);
     pthread_mutex_unlock(&g_ingest_fail_mu);
     if (!emit) return;
     if (kind == INGEST_FAIL_RENAME)
-        LOG_WRN("后端落点物化改名失败：%s（errno=%d，%s侧 5 分钟内同因已折叠 %u 次）", real, rc,
-                g_ingest_fail_what[kind], folded);
+        LOG_WRN("后端落点物化改名失败：%s（errno=%d，%s侧 %s 5 分钟内同因已折叠 %u 次）", real, rc,
+                g_ingest_fail_what[kind], g_ingest_fail_class[cls], folded);
     else
-        LOG_WRN("后端落点物化失败：%s（%s rc=%d），本地不留副本（%s侧 5 分钟内同因已折叠 %u"
-                " 次）",
-                real, op, rc, g_ingest_fail_what[kind], folded);
+        LOG_WRN("后端落点物化失败：%s（%s rc=%d，%s），本地不留副本（%s侧 %s 5 分钟内同因已折叠"
+                " %u 次）",
+                real, op, rc, g_ingest_fail_class[cls], g_ingest_fail_what[kind],
+                g_ingest_fail_class[cls], folded);
 }
 
 static int ingest_write_all(int fd, const char* buf, size_t len) {
