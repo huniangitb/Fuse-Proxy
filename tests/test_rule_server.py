@@ -140,6 +140,19 @@ def main():
     with open(os.path.join(user10_dir, "com.user10.disabled.conf.disabled"), "w", encoding="utf-8") as f:
         f.write("HIDE /sdcard/u10_hidden\n")
 
+    # 判别性：垃圾用户目录名不得被解析成任何用户。收敛前 rule_server 的应用列表
+    # 用 atoi（App-rules-abc / App-rules- / App-rules-10x 分别静默变 uid 0、0、10，
+    # 这些目录里的 .conf 就混进用户 0/10 的应用表），用户列表用 strtol + 上界
+    # 100000（App-rules-5000 变成一个空用户，与 config 侧 1000 的口径漂移）。
+    for junk, pkg in (("App-rules-abc", "com.junk.alpha"),
+                      ("App-rules-", "com.junk.empty"),
+                      ("App-rules-10x", "com.junk.junk10"),
+                      ("App-rules-5000", "com.junk.big")):
+        junk_dir = os.path.join(conf_dir, junk)
+        os.makedirs(junk_dir, exist_ok=True)
+        with open(os.path.join(junk_dir, pkg + ".conf"), "w", encoding="utf-8") as f:
+            f.write("RO /sdcard/junk\n")
+
     proc = subprocess.Popen(
         [RULE_SERVER, "--foreground", "--config-dir", conf_dir, "--socket", sock_name],
         stdout=subprocess.DEVNULL,
@@ -489,6 +502,42 @@ def check(proc, sock_name, conf_dir):
     with open(mod_rules, "w", encoding="utf-8") as f:
         f.write('[FTP]\nformat = pair\nargc = 2\ndesc = FTP 存储映射：<虚拟前缀>|<段名>\ndesc.en = FTP storage mapping: <virtual prefix>|<section>\n')
 
+    # 1.5 argc 约束的完整口径（conf 段 key=value 形式）
+    #     argc 的解析收敛到 parse_argc_spec 后必须仍然接受 N / N:M / N:*，
+    #     并继续把负值、超 int 的数字、畸形上界整段判为「跳过」（取 format 默认值）。
+    def _ftp_type(reply):
+        return next((t for t in reply["data"]["rule_types"] if t["type"] == "FTP"), None)
+
+    for decl, want_min, want_max, tag in (
+            ("argc = 2:3", 2, 3, "N:M 区间"),
+            ("argc = 2:*", 2, -1, "N:* 不限上界"),
+            ("argc = 1:1", 1, 1, "N:N 退化"),
+            ("argc = -1", 2, 2, "负值跳过(取 pair 默认)"),
+            ("argc = 99999999999", 2, 2, "超 int 跳过(取 pair 默认)"),
+            ("argc = 2:abc", 2, 2, "畸形上界整段跳过(不注册 2:inf)")):
+        with open(mod_rules, "w", encoding="utf-8") as f:
+            f.write('[FTP]\nformat = pair\n%s\ndesc = argc 口径\n' % decl)
+        ft = _ftp_type(send_cmd(proc, sock_name, {"cmd": "PING"}))
+        expect("argc %s: %s" % (tag, decl),
+               ft is not None and ft.get("argc_min") == want_min
+               and ft.get("argc_max") == want_max, ft)
+
+    # 1.6 同一套口径的旧行格式（<TYPE> <FORMAT> [属性...]，走另一条解析路径）
+    with open(mod_rules, "w", encoding="utf-8") as f:
+        f.write('FTLX pair argc=2:3 desc="旧行格式区间"\n'
+                'FTLY pair argc=-1 desc="旧行格式负值"\n')
+    r_legacy = send_cmd(proc, sock_name, {"cmd": "PING"})
+    ftlx = next((t for t in r_legacy["data"]["rule_types"] if t["type"] == "FTLX"), None)
+    ftly = next((t for t in r_legacy["data"]["rule_types"] if t["type"] == "FTLY"), None)
+    expect("旧行格式 argc=2:3",
+           ftlx is not None and ftlx.get("argc_min") == 2 and ftlx.get("argc_max") == 3, ftlx)
+    expect("旧行格式 argc=-1 跳过(取 pair 默认)",
+           ftly is not None and ftly.get("argc_min") == 2 and ftly.get("argc_max") == 2, ftly)
+
+    # 恢复原预置声明
+    with open(mod_rules, "w", encoding="utf-8") as f:
+        f.write('[FTP]\nformat = pair\nargc = 2\ndesc = FTP 存储映射：<虚拟前缀>|<段名>\ndesc.en = FTP storage mapping: <virtual prefix>|<section>\n')
+
     # 2. ADD 模块类型规则（FTP <虚拟前缀>|<段名>）应成功
     r = send_cmd(proc, sock_name, {"cmd": "ADD", "pkg": "GLOBAL", "type": "FTP", "value": "/云盘|云盘"})
     expect("ADD 动态类型 FTP", r.get("status") == "ok", r)
@@ -677,6 +726,11 @@ def check(proc, sock_name, conf_dir):
     expect("USERS 含 uid 0 与 10", uids == [0, 10], users)
     u10 = next((u for u in users if u["uid"] == 10), None)
     expect("USERS uid10 app_count=2（含 .disabled）", u10 is not None and u10["app_count"] == 2, u10)
+    # 垃圾目录名（App-rules-abc / App-rules- / App-rules-10x / App-rules-5000）既不
+    # 能造出用户，也不能把其中的 .conf 混进用户 0/10 的应用表
+    r = send_cmd(proc, sock_name, {"cmd": "LIST"})
+    junk_pkgs = sorted(a["pkg"] for a in r["data"]["apps"] if a["pkg"].startswith("com.junk."))
+    expect("LIST 不含垃圾用户目录里的应用", junk_pkgs == [], junk_pkgs)
 
     # 2. GET uid 过滤：仅返回该用户的应用（不含 uid 0 的 com.example.app）
     r = send_cmd(proc, sock_name, {"cmd": "GET", "uid": 10})

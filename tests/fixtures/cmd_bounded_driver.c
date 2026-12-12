@@ -7,6 +7,8 @@
  * 断言口径：
  *   capture-*  —— 按行回调语义（含末行无换行）与「超预算即返回」；
  *   pm-users   —— scan_active_users() 在慢 pm 下必须按预算返回并回退推导；
+ *   users-scan —— 跳过 pm 的只读加载方：活跃用户表完全由磁盘目录推导（两处
+ *                 数字目录扫描收敛到同一实现，数字名才收、溢出/非数字/文件跳过）；
  *   pm-packages—— sys_pkg_init(true) 在慢 pm 下必须按预算返回（旧实现在这里
  *                 无限 fgets/pclose：注入器事件循环、daemon 热重载线程一起冻住）。
  */
@@ -76,6 +78,16 @@ int main(int argc, char** argv) {
         uint64_t elapsed = now_ms() - t0;
         printf("mode=pm-users elapsed_ms=%llu users=%d first=%d\n", (unsigned long long)elapsed,
                g_active_user_count, g_active_user_count > 0 ? g_active_users[0] : -1);
+        return 0;
+    }
+    if (strcmp(mode, "users-scan") == 0) {
+        /* 只读加载方（fuse_daemon 内建引擎、log_ctl）的实际路径：不跑 pm，
+           用户表全靠 CONFIG_DIR 下的 App-rules-<uid> 目录推导。 */
+        config_set_scan_users_skip_pm(true);
+        scan_active_users();
+        printf("mode=users-scan count=%d list=", g_active_user_count);
+        for (int i = 0; i < g_active_user_count; i++) printf(i ? ",%d" : "%d", g_active_users[i]);
+        printf("\n");
         return 0;
     }
     if (strcmp(mode, "pm-packages") == 0) {

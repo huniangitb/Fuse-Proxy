@@ -910,7 +910,10 @@ int ns_restore_app_fuse(int app_pid, const char* fuse_src, const char* backup_ro
     } else if (ret == 1) {
         LOG_DBG("应用还原跳过 (pid=%d) 顶层非项目 FUSE", app_pid);
     } else {
-        LOG_ERR("应用还原失败 (pid=%d, ret=%d, err=%d)", app_pid, ret, child_err);
+        /* 只记 DEBUG：还原失败的唯一 loud 出口是 perform_app_restore（它带着包名，
+           操作员要的是"哪个应用没还原"）。这里留着 ret/child_err 供诊断取根因；
+           独立工具 global_replace_ctl 自己打印返回值。 */
+        LOG_DBG("应用还原失败 (pid=%d, ret=%d, err=%d)", app_pid, ret, child_err);
     }
     return ret;
 }

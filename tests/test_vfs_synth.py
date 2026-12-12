@@ -209,7 +209,7 @@ def main():
             "-Wall", "-Wextra", "-Wno-unused-parameter",
             "-I", os.path.join(ROOT, "include"),
             "-I", os.path.join(ROOT, "src", "daemon"),
-            DRIVER, SOURCE, "-o", exe,
+            DRIVER, SOURCE, os.path.join(ROOT, "src", "core", "nsp_util.c"), "-o", exe,
         ]
         r = subprocess.run(cmd, capture_output=True, text=True)
         if r.returncode != 0:

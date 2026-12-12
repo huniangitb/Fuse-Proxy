@@ -11,6 +11,7 @@
 #include "uid_map.h"
 #include "fast_pid.h"
 #include "sys_pkg.h"
+#include "nsp_util.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -434,11 +435,6 @@ void init_uid_map_persist(void) {
     uid_cache_write_init(uid_map_snapshot);
 }
 
-bool is_isolated_uid(uid_t uid) {
-    uid_t app_id = uid % NSP_PER_USER_UID_STRIDE;
-    return (app_id >= 90000 && app_id <= 99999);
-}
-
 bool is_system_app(uid_t uid) {
     return (uid < NSP_SYSTEM_APP_UID_MIN);
 }
@@ -467,20 +463,9 @@ bool is_process_safe_to_inject(const char* cmdline) {
 }
 
 bool is_zygote_child(pid_t pid) {
-    char path[64];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
-    if (fd < 0) return false;
-    char buf[512] = {0};
-    ssize_t n = read(fd, buf, sizeof(buf) - 1);
-    close(fd);
-    if (n <= 0) return false;
-    char* close_paren = strrchr(buf, ')');
-    if (!close_paren) return false;
-    char* p = close_paren + 2;
-    if (*p) p++;
-    if (*p) p++;
-    int ppid = atoi(p);
+    /* PPid 从公共实现取：旧写法从最后一个 ')' 往后盲推两个字符再 atoi，
+       只要 stat 的空白排版与内核惯例不同就会取到状态字符后的垃圾 */
+    const int ppid = nsp_proc_ppid(pid);
     if (ppid <= 1) return false;
     char pcmd[64] = {0};
     if (!proc_get_cmdline(ppid, pcmd, sizeof(pcmd))) return false;
@@ -499,7 +484,7 @@ bool is_zygote_child(pid_t pid) {
    在到达这里之前就已经返回，不受这两个全局键影响。 */
 static bool global_scope_covers_locked(const char* cmdline, uid_t uid) {
     if (!(g_inject_method == INJECT_METHOD_V3) && !g_global_cfg.global_inject) return false;
-    if (is_isolated_uid(uid)) return false;
+    if (nsp_uid_is_isolated(uid)) return false;
     if (strstr(cmdline, "zygote")) return false;
     if (g_inject_method != INJECT_METHOD_V3 && g_global_cfg.skip_system_apps &&
         is_system_app_by_pkg(cmdline, uid))
@@ -557,7 +542,7 @@ void get_target_storage_path(uid_t uid, char* path, size_t size) {
  * 落盘请求在持 g_uid_map_mutex 时发出是安全的：uid_cache_write_request 只置位 +
  * 唤醒（不取表锁、不等待），快照由落盘线程自己取锁拷贝。 */
 static void update_uid_map_locked(uid_t uid, const char* pkg) {
-    if (uid < NSP_SYSTEM_APP_UID_MIN || is_isolated_uid(uid)) return;
+    if (uid < NSP_SYSTEM_APP_UID_MIN || nsp_uid_is_isolated(uid)) return;
     char clean_pkg[128];
     strncpy(clean_pkg, pkg, sizeof(clean_pkg) - 1);
     clean_pkg[sizeof(clean_pkg) - 1] = '\0';
@@ -624,12 +609,20 @@ void cleanup_app_mounts(int pid, const char* target_path, const char* backup_pat
          t++) {
         ns_umount_recursive(pid, backup_path);
     }
-    /* 原始注入方案：从备份恢复或从 init 命名空间重建 */
-    if (ns_is_mounted(pid, backup_path, nullptr) > 0) {
-        ns_bind_mount(pid, backup_path, target_path);
-        ns_umount_recursive(pid, backup_path);
+    /* 目标状态未知（mountinfo 读不出来）时不重建：此时"看起来没挂"可能只是看不到，
+       往活着的视图上再 bind 一层族根会把它埋掉，规则随之失效。保持原状，等下一轮。
+       这一判必须先于备份回绑：回绑本身就改写视图，先动手再发现结论未知等于没守住。 */
+    const int tgt_state = ns_is_mounted(pid, target_path, nullptr);
+    if (tgt_state < 0) {
+        LOG_DBG("应用清理: 目标挂载状态未知，保持原状不重建 (%s)", target_path);
+    } else {
+        /* 原始注入方案：从备份恢复或从 init 命名空间重建 */
+        if (ns_is_mounted(pid, backup_path, nullptr) > 0) {
+            ns_bind_mount(pid, backup_path, target_path);
+            ns_umount_recursive(pid, backup_path);
+        }
     }
-    if (ns_is_mounted(pid, target_path, nullptr) <= 0) {
+    if (tgt_state == 0) {
         /* 首选同 ns 族根重建：目标的系统视图就是族根的传播副本
            （/storage/emulated ← rbind /mnt/user/<uid>/emulated），族根在应用
            ns 内始终存活，直接 MS_REC bind 即可，完全不涉及跨 ns */
@@ -641,7 +634,7 @@ void cleanup_app_mounts(int pid, const char* target_path, const char* backup_pat
             LOG_DBG("应用清理: 应用 ns 内无 uid %u 对应族根(rc=%d)，走跨 ns 兜底重建",
                     (unsigned)uid, fr);
         }
-        if (ns_is_mounted(pid, target_path, nullptr) <= 0) {
+        if (ns_is_mounted(pid, target_path, nullptr) == 0) {
             /* 兜底：应用 ns 内无可用族根（异常态）→ 拉 init 视图。mount(2) 源
                穿越被内核拒绝（EINVAL），须走 open_tree+move_mount */
             char init_src[256];

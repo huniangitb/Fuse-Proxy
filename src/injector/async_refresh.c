@@ -1,6 +1,8 @@
 /* 异步刷新：把可能长达数秒的外部查询（如 pm 扫描）挪出调用线程。语义见 async_refresh.h。 */
 #include "async_refresh.h"
 
+#include "nsp_util.h"
+
 #include <errno.h>
 #include <pthread.h>
 #include <stdatomic.h>
@@ -27,12 +29,8 @@ static void* async_refresh_worker(void* arg) {
         pthread_mutex_lock(&g_ar_mu);
         while (!g_ar_pending && !g_ar_stopping) {
             struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_nsec += (long)ASYNC_REFRESH_IDLE_MS * 1000000L;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
+            if (!nsp_deadline_after_ms(CLOCK_REALTIME, ASYNC_REFRESH_IDLE_MS, &deadline))
+                break; /* 时钟读不到：当空闲到期处理，worker 退出 */
             /* 空闲到期 = 这一阵子没新请求：worker 自己退出，不常驻 */
             if (pthread_cond_timedwait(&g_ar_cv, &g_ar_mu, &deadline) == ETIMEDOUT) break;
         }

@@ -41,6 +41,8 @@ foreach abi : zygisk_abis
     command: [
       zygisk_cxx, zygisk_flags,
       '-I' + meson.current_source_dir(),
+      # isolated 区判据与框架同源（nsp_constants.h 是零依赖纯宏头，模块侧可直接引入）
+      '-I' + join_paths(meson.project_source_root(), 'include'),
       '@INPUT@', '-llog', '-o', '@OUTPUT@',
     ],
     build_by_default: true,

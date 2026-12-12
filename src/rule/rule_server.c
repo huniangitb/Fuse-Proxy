@@ -43,6 +43,7 @@
 #include <stddef.h>
 #include <ctype.h>
 #include <errno.h>
+#include <limits.h>
 #include <dirent.h>
 #include <poll.h>
 
@@ -293,6 +294,50 @@ static RuleType classify_line(const char* line) {
 /* 解析一行 .rules 声明："<TYPE> <FORMAT>"，追加进类型表（去重）。
    FORMAT: path|pair|switch|tokens，缺省为 path。
    builtin：声明来源是否内建（内嵌声明为 true，模块 .rules 为 false） */
+/* 解析 argc 约束 `N` / `N:M` / `N:*`（* 表示不限上界，内部用 -1 表示）。
+   成功返回 true，写回 min/max 与 `*consumed`（消耗的字节数，调用方据此推进游标）；
+   畸形返回 false，`*consumed` 是该 token 到空白/串尾的长度，调用方据此整段跳过——
+   `argc=2:abc` 的畸形上界必须让**整个属性**被跳过，不能退化成注册 `2:∞` 的错误约束。
+   负值与超出 int 的数字一律判畸形：旧实现直接 (int)v1 截断，会得到
+   `argc=-1` 这种没有意义的约束（文档里没有这种写法）。 */
+static bool parse_argc_spec(const char* s, int* min_out, int* max_out, size_t* consumed) {
+    const char* tok_end = s;
+    while (*tok_end && !isspace((unsigned char)*tok_end)) tok_end++;
+    const size_t token_len = (size_t)(tok_end - s);
+    const char* p = s;
+    char* end = nullptr;
+    errno = 0;
+    long v1 = strtol(p, &end, 10);
+    if (end == p || errno == ERANGE || v1 < 0 || v1 > INT_MAX) {
+        *consumed = token_len;
+        return false;
+    }
+    int new_min = (int)v1;
+    int new_max = new_min;
+    p = end;
+    if (*p == ':') {
+        p++;
+        if (*p == '*' || *p == '\0' || isspace((unsigned char)*p)) {
+            new_max = -1; /* 不限上界 */
+            if (*p == '*') p++;
+        } else {
+            char* end2 = nullptr;
+            errno = 0;
+            long v2 = strtol(p, &end2, 10);
+            if (end2 == p || errno == ERANGE || v2 < 0 || v2 > INT_MAX) {
+                *consumed = token_len;
+                return false;
+            }
+            new_max = (int)v2;
+            p = end2;
+        }
+    }
+    *consumed = (size_t)(p - s);
+    if (min_out) *min_out = new_min;
+    if (max_out) *max_out = new_max;
+    return true;
+}
+
 static void rule_types_parse_line(char* line, const char* module, bool builtin) {
     char* p = line;
     while (isspace((unsigned char)*p)) p++;
@@ -340,37 +385,16 @@ static void rule_types_parse_line(char* line, const char* module, bool builtin) 
                使该类型所有 ADD 被拒且错误信息误导调用方。
                畸形时跳过该属性（保持向前兼容），不注册错误约束 */
             p += 5;
-            char* end = nullptr;
-            errno = 0;
-            long v1 = strtol(p, &end, 10);
-            if (end == p || errno == ERANGE) { /* 非数字：跳过属性 */
-                while (*p && !isspace((unsigned char)*p)) p++;
+            int new_min = 0;
+            int new_max = 0;
+            size_t used = 0;
+            if (!parse_argc_spec(p, &new_min, &new_max, &used)) {
+                p += used; /* 畸形：整段跳过属性 */
                 continue;
-            }
-            /* 先完整解析 N 或 N:M（含畸形上界），全部成功后才提交：
-               argc=2:abc 的畸形上界使整个属性被跳过，不注册 2:∞ */
-            int new_min = (int)v1;
-            int new_max = new_min;
-            p = end;
-            if (*p == ':') {
-                p++;
-                if (*p == '*' || *p == '\0' || isspace((unsigned char)*p)) {
-                    new_max = -1; /* 不限上界 */
-                    if (*p == '*') p++;
-                } else {
-                    char* end2 = nullptr;
-                    errno = 0;
-                    long v2 = strtol(p, &end2, 10);
-                    if (end2 == p || errno == ERANGE) { /* 畸形上界：整体跳过属性 */
-                        while (*p && !isspace((unsigned char)*p)) p++;
-                        continue;
-                    }
-                    new_max = (int)v2;
-                    p = end2;
-                }
             }
             argc_min = new_min;
             argc_max = new_max;
+            p += used;
             continue;
         }
         if (strncasecmp(p, "global-only", 11) == 0) {
@@ -633,24 +657,10 @@ static void conf_section_apply_key(ConfSection* cs, const char* key, const char*
         /* 先完整解析 N 或 N:M（含畸形上界），全部成功后才提交到段状态：
            argc=2:abc 的畸形上界会使整个属性被跳过，而不是注册 2:∞
            错误约束（与文档"畸形声明被跳过"语义一致） */
-        char* end = nullptr;
-        errno = 0;
-        long v1 = strtol(val, &end, 10);
-        if (end == val || errno == ERANGE) return; /* 畸形：跳过 */
-        int new_min = (int)v1;
-        int new_max = new_min;
-        if (*end == ':') {
-            const char* up = end + 1;
-            if (*up == '*' || *up == '\0' || isspace((unsigned char)*up)) {
-                new_max = -1; /* 不限上界 */
-            } else {
-                char* end2 = nullptr;
-                errno = 0;
-                long v2 = strtol(up, &end2, 10);
-                if (end2 == up || errno == ERANGE) return; /* 畸形上界：整体跳过 */
-                new_max = (int)v2;
-            }
-        }
+        int new_min = 0;
+        int new_max = 0;
+        size_t used = 0;
+        if (!parse_argc_spec(val, &new_min, &new_max, &used)) return; /* 畸形：跳过 */
         cs->argc_min = new_min;
         cs->argc_max = new_max;
         cs->argc_set = true;
@@ -1169,15 +1179,10 @@ static json_object* build_apps_json_filtered(int uid_filter) {
     struct dirent* de;
     while ((de = readdir(d)) != NULL) {
         const char* name = de->d_name;
+        /* 目录名解析走公共出口：旧实现用 atoi，App-rules-abc / App-rules-10x
+           静默变 uid 0，把垃圾目录里的 .conf 混进用户 0 的应用表 */
         int uid = 0;
-        if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
-            uid = 0;
-        } else if (strncmp(name, NSP_APP_RULES_DIRNAME "-",
-                           sizeof(NSP_APP_RULES_DIRNAME "-") - 1) == 0) {
-            uid = atoi(name + sizeof(NSP_APP_RULES_DIRNAME "-") - 1);
-        } else {
-            continue;
-        }
+        if (!nsp_app_rules_dir_uid(name, &uid)) continue;
         if (uid_filter >= 0 && uid != uid_filter) continue;
         char dir[PATH_MAX];
         nsp_app_rule_dir(g_config_dir, uid, dir, sizeof(dir));
@@ -1226,16 +1231,11 @@ static json_object* build_users_json(void) {
     struct dirent* de;
     while ((de = readdir(d)) != NULL) {
         const char* name = de->d_name;
-        int uid = -1;
-        if (strcmp(name, NSP_APP_RULES_DIRNAME) == 0) {
-            uid = 0;
-        } else if (strncmp(name, NSP_APP_RULES_DIRNAME "-",
-                           sizeof(NSP_APP_RULES_DIRNAME "-") - 1) == 0) {
-            char* end = NULL;
-            long v = strtol(name + sizeof(NSP_APP_RULES_DIRNAME "-") - 1, &end, 10);
-            if (end && *end == '\0' && v >= 0 && v <= 100000) uid = (int)v;
-        }
-        if (uid < 0) continue;
+        /* 旧实现用 strtol + 自定上界 100000：空后缀 "App-rules-" 会判成 uid 0
+           （与裸 App-rules 重复列出），上界也与 config 侧 MAX_REASONABLE_UID
+           漂移。现在与 config 扫描共用同一条解析与同一条上界。 */
+        int uid = 0;
+        if (!nsp_app_rules_dir_uid(name, &uid)) continue;
         char dir[PATH_MAX];
         nsp_app_rule_dir(g_config_dir, uid, dir, sizeof(dir));
         int app_cnt = 0;
@@ -1336,7 +1336,7 @@ static void handle_uptime(int fd, json_object* req) {
     (void)req;
     struct timespec now;
     clock_gettime(CLOCK_MONOTONIC, &now);
-    long long secs = (long long)(now.tv_sec - g_start_mono.tv_sec);
+    long long secs = (long long)(nsp_timespec_delta_ms(&g_start_mono, &now) / 1000);
     if (secs < 0) secs = 0; /* 时钟异常兜底 */
     json_object* data = json_object_new_object();
     json_object_object_add(data, "uptime_seconds", json_object_new_int64(secs));
@@ -1667,9 +1667,7 @@ static bool path_within_config_dir(const char* path) {
     char real_dir[PATH_MAX], real_base[PATH_MAX];
     if (!realpath(dir, real_dir)) return true; /* 父目录不存在：无可穿越链接 */
     if (!realpath(g_config_dir, real_base)) return true;
-    size_t rlen = strlen(real_base);
-    if (strncmp(real_dir, real_base, rlen) != 0) return false;
-    return real_dir[rlen] == '\0' || real_dir[rlen] == '/';
+    return nsp_path_under_or_eq(real_dir, real_base);
 }
 
 /* 解析目标文件与作用域；返回 false 表示拼接结果越出配置根（拒绝操作）。
@@ -1823,79 +1821,24 @@ static int find_proc_pid(const char* name);
 static int find_injector_pid(void) {
     int pid = find_proc_pid("injector");
     if (pid <= 0) return pid;
-    char stat_path[64];
-    char buf[512];
-    snprintf(stat_path, sizeof(stat_path), "/proc/%d/stat", pid);
-    FILE* fp = fopen(stat_path, "r");
-    if (!fp) return pid;
-    int ppid = -1;
-    if (fgets(buf, sizeof(buf), fp)) {
-        char* rp = strrchr(buf, ')');
-        int field = 0;
-        if (rp && sscanf(rp + 1, " %*c %d", &field) == 1) ppid = field;
-    }
-    fclose(fp);
-    if (ppid <= 1) return pid;
-    char comm_path[64];
-    char comm[64] = {0};
-    snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", ppid);
-    fp = fopen(comm_path, "r");
-    if (!fp) return pid;
-    if (fgets(comm, sizeof(comm), fp)) {
-        size_t n = strlen(comm);
-        while (n > 0 && (comm[n - 1] == '\n' || comm[n - 1] == ' ')) comm[--n] = '\0';
-    }
-    fclose(fp);
-    if (strcmp(comm, "injector") != 0) return pid;
-    /* 命中子实例：扫描全部注入器，挑父进程不是注入器的那个 */
+    const int ppid = nsp_proc_ppid(pid);
+    if (ppid <= 1 || !nsp_proc_comm_is(ppid, "injector")) return pid;
+    /* 命中子实例：扫描全部注入器，挑父进程不是注入器的那个。
+       父进程 comm 读不到（已退出）也按「不是注入器」处理——那正是主实例该有的样子，
+       旧实现会跳过该候选，等于把主实例漏掉。 */
     DIR* d = opendir("/proc");
     if (!d) return pid;
     struct dirent* de;
     int top = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int cand = atoi(de->d_name);
-        if (cand <= 0 || cand == (int)getpid()) continue;
-        char cp[64];
-        snprintf(cp, sizeof(cp), "/proc/%d/comm", cand);
-        FILE* cf = fopen(cp, "r");
-        if (!cf) continue;
-        char cb[64] = {0};
-        bool is_inj = false;
-        if (fgets(cb, sizeof(cb), cf)) {
-            size_t n = strlen(cb);
-            while (n > 0 && (cb[n - 1] == '\n' || cb[n - 1] == ' ')) cb[--n] = '\0';
-            is_inj = (strcmp(cb, "injector") == 0);
-        }
-        fclose(cf);
-        if (!is_inj) continue;
-        char sp[64];
-        snprintf(sp, sizeof(sp), "/proc/%d/stat", cand);
-        FILE* sf = fopen(sp, "r");
-        if (!sf) continue;
-        char sb[512];
-        int cppid = -1;
-        if (fgets(sb, sizeof(sb), sf)) {
-            char* rp = strrchr(sb, ')');
-            int field = 0;
-            if (rp && sscanf(rp + 1, " %*c %d", &field) == 1) cppid = field;
-        }
-        fclose(sf);
-        if (cppid > 1) {
-            char pc[64];
-            snprintf(pc, sizeof(pc), "/proc/%d/comm", cppid);
-            FILE* pf = fopen(pc, "r");
-            if (pf) {
-                char pb[64] = {0};
-                bool par_inj = false;
-                if (fgets(pb, sizeof(pb), pf)) {
-                    size_t n = strlen(pb);
-                    while (n > 0 && (pb[n - 1] == '\n' || pb[n - 1] == ' ')) pb[--n] = '\0';
-                    par_inj = (strcmp(pb, "injector") == 0);
-                }
-                fclose(pf);
-                if (!par_inj) { top = cand; break; }
-            }
+        int cand;
+        if (!nsp_proc_pid_name(de->d_name, &cand)) continue;
+        if (cand == (int)getpid()) continue;
+        if (!nsp_proc_comm_is(cand, "injector")) continue;
+        const int cppid = nsp_proc_ppid(cand);
+        if (cppid > 1 && !nsp_proc_comm_is(cppid, "injector")) {
+            top = cand;
+            break;
         }
     }
     closedir(d);
@@ -1952,26 +1895,14 @@ static int find_proc_pid(const char* name) {
     struct dirent* de;
     int found = 0;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || pid == (int)getpid()) continue; /* 排除自身 */
-        char comm_path[64];
-        snprintf(comm_path, sizeof(comm_path), "/proc/%d/comm", pid);
-        FILE* fp = fopen(comm_path, "r");
-        if (!fp) continue;
-        char buf[64] = {0};
-        if (fgets(buf, sizeof(buf), fp)) {
-            buf[strcspn(buf, "\n")] = '\0';
-            if (strcmp(buf, name) == 0) {
-                fclose(fp);
-                if (proc_alive(pid)) {
-                    found = pid;
-                    break;
-                } /* 跳过僵尸，取存活实例 */
-                continue;
-            }
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (pid == (int)getpid()) continue; /* 排除自身 */
+        if (!nsp_proc_comm_is(pid, name)) continue;
+        if (proc_alive(pid)) { /* 跳过僵尸，取存活实例 */
+            found = pid;
+            break;
         }
-        fclose(fp);
     }
     closedir(d);
     return found;
@@ -2358,7 +2289,7 @@ static void handle_export_logs(int fd, json_object* req) {
         }
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long ms = (long)(now.tv_sec - t0.tv_sec) * 1000 + (now.tv_nsec - t0.tv_nsec) / 1000000;
+        long ms = (long)nsp_timespec_delta_ms(&t0, &now);
         if (ms >= LOG_EXPORT_TIMEOUT_MS || g_should_exit) {
             timed_out = true;
             kill(pid, SIGKILL);
@@ -3696,8 +3627,7 @@ static void handle_client(int client_fd) {
     while (total < MAX_REQ_LEN) {
         struct timespec now;
         clock_gettime(CLOCK_MONOTONIC, &now);
-        long long used = (long long)(now.tv_sec - t0.tv_sec) * 1000 +
-                         (now.tv_nsec - t0.tv_nsec) / 1000000;
+        long long used = (long long)nsp_timespec_delta_ms(&t0, &now);
         long long left = REQ_TOTAL_BUDGET_MS - used;
         if (left <= 0) {
             timed_out = true;

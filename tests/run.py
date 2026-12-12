@@ -62,6 +62,70 @@ SUITE_MAP = [
     (("test_functional.py", "test_crash_log.py", "test_docs_sync.py"), (), (),
      "通用回归基线"),
 
+    # ── /proc 名字与 status 字段解析（nsp_proc_pid_name / nsp_proc_status_int）──
+    # 收敛前这两件事各有 6 份和 3 份手写副本：fast_pid 只看首字符就把 /proc 里的
+    # 12abc 当 pid 12，status 行 strncmp + atoi 把溢出串/无数字行当解析成功。
+    # 单元套件直编 nsp_util.c 守口径，并加一段「旧口径必须变红」的判别性对照。
+    (("test_util_proc.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h"),
+     ("nsp_proc_pid_name", "nsp_proc_status_int"),
+     "/proc 名字与 status 字段解析(nsp_util) / 口径 + 旧口径判别性对照"),
+
+    # ── 路径前缀判定（nsp_path_under_or_eq）──
+    # 收敛前约 10 份手写副本，口径已漂移：log_monitor 的 IO 忽略规则只比 strlen
+    # 前缀（忽略 /x/Documents 会把 /x/Documents2 的事件一起吃掉），ns_mountinfo
+    # 自己缓存 blen 让 base=="/" 判成「不匹配任何子路径」。改动点分散在 config/
+    # core/injector/daemon/log/rule，所以只挂源码名会让改哪个文件都漏跑。
+    (("test_util_path.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/log/log_monitor.c",
+      "src/injector/mount_manager.c", "src/injector/ns_mountinfo.c"),
+     ("nsp_path_under_or_eq",),
+     "路径前缀判定(nsp_util) / 口径 + 旧口径判别性对照"),
+
+    # ── 单调时钟原语（nsp_mono_* / nsp_timespec_delta_*）──
+    # 收敛前「两个 timespec 相减」12 份手写副本（纳秒借位算成负数、long 与
+    # int64_t 混用），取当前时刻的副本里还有两份不看 clock_gettime 返回值。
+    # 改动点横跨 injector/daemon/core/log/rule。
+    (("test_util_time.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/injector.c",
+      "src/injector/ipc_server.c", "src/injector/ns_mnt_wait.c",
+      "src/injector/ns_utils.c", "src/log/log_monitor.c", "src/rule/rule_server.c",
+      "src/daemon/fw_pkg.c", "src/core/common.c"),
+     ("nsp_timespec_delta_ms", "nsp_timespec_delta_us"),
+     "单调时钟原语(nsp_util) / 差值口径 + 手写副本静态契约"),
+
+    # ── mountinfo 扫描（nsp_mountinfo_scan / nsp_mountinfo_scan_file）──
+    # /proc/<pid>/mountinfo 是 seq_file，读取循环与字段解析必须有唯一实现。收敛前
+    # 4 份各写一遍（行缓冲 512/2048/4096 不一，一份用整行 strstr 判项目视图）。
+    (("test_util_mountinfo.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/ns_utils.c",
+      "src/log/log_ctl.c"),
+     ("nsp_mountinfo_scan", "nsp_mountinfo_scan_file"),
+     "mountinfo 扫描(nsp_util) / 字段解析 + 消费点静态契约"),
+
+    # ── 日志预算（热路径必须限速/折叠，启动期不得刷屏）──
+    # 审计结论：src/core/common.c 的过滤是「level < g_min_log_level 且非 DEBUG」⇒
+    # 默认 INFO 级下 DEBUG 照样落 sys.log，"降级"止不住刷屏，只能删/合并/走闸门。
+    # 收敛点横跨 injector（合并挂载三出口、IPC 重复报错、对账失败）、daemon
+    # （内核普通 errno、属性丢弃、后端落点物化）与 config（启动期 pm 探测）。
+    (("test_log_noise.py",),
+     ("src/injector/ns_utils.c", "src/injector/ipc_server.c", "src/injector/injector.c",
+      "src/injector/ns_global_replace.c", "src/injector/mount_manager.c",
+      "src/daemon/fuse_daemon.c", "src/daemon/fw_ingest.c", "src/config/config_parser.c"),
+     ("nsp_log_gate", "combined_mount_is_quiet", "setattr_drop_due", "ingest_ok_due"),
+     "日志预算静态契约 / 通道分档 + 折叠闸门 + 启动期去噪"),
+
+    # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
+    # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
+    # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
+    # 判据分叉会让模块上报框架必丢的进程。改动点横跨 injector/zygisk/core。
+    (("test_uid_predicates.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "include/nsp_constants.h",
+      "src/injector/inject_target.c", "src/injector/ipc_server.c",
+      "src/injector/ns_utils.c", "src/zygisk/zygisk_module.cpp"),
+     ("nsp_uid_is_isolated", "nsp_uid_is_skipped"),
+     "uid 判据 isolated/skipped(nsp_util) / 口径 + 合成旧树判别性自检"),
+
     # ── AGENTS.md 映射表 ──
     # ── 访问控制判定表（fw_acl.c）：AOSP 语义的唯一执行点 ──
     # 直编 fw_acl.c + 纯逻辑驱动（桩掉 uid→包名/特权/隔离开关三个事实源），
@@ -691,6 +755,12 @@ LAYERS = {
         "静态/契约（无挂载无网络，可并行）",
         (
             "test_docs_sync.py",
+            "test_util_proc.py",
+            "test_util_path.py",
+            "test_uid_predicates.py",
+            "test_util_time.py",
+            "test_util_mountinfo.py",
+            "test_log_noise.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -945,6 +1015,12 @@ def layer_suites(layers):
 # 新套件默认按挂载类对待，要进白名单须先核对判据。
 PARALLEL_SAFE = frozenset({
     "test_docs_sync.py",          # 纯静态读文件（文档/台账一致性），无子进程/无挂载
+    "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
+    "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
+    "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
+    "test_util_time.py",          # 同上（时钟原语），cc 直编 + 只读源码契约
+    "test_util_mountinfo.py",     # 同上（mountinfo 扫描），cc 直编 + 只读源码契约
+    "test_log_noise.py",          # 纯静态读源码（日志预算契约），无子进程/无挂载
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*

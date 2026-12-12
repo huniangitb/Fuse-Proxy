@@ -143,7 +143,9 @@ def main():
 
     exe = os.path.join(tmp, "async_refresh")
     build = cc + ["-std=gnu2x", "-O2", "-pthread", "-I", os.path.join(ROOT, "include"),
-                  "-o", exe, DRIVER, module]
+                  "-o", exe, DRIVER, module,
+                  # async_refresh.c 的空闲 deadline 走 nsp_deadline_after_ms
+                  os.path.join(ROOT, "src", "core", "nsp_util.c")]
     proc = subprocess.run(build, capture_output=True, text=True)
     with open(os.path.join(tmp, "build.log"), "w", encoding="utf-8") as fh:
         fh.write(proc.stdout + proc.stderr)

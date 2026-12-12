@@ -32,8 +32,8 @@
  */
 #include "ns_global_replace.h"
 
-#include "common.h"      /* LOG_WRN */
-#include "fast_search.h" /* fast_strstr */
+#include "common.h"  /* LOG_WRN */
+#include "nsp_util.h" /* nsp_mono_us / nsp_mountinfo_scan */
 
 #include <errno.h>
 #include <stdbool.h>
@@ -44,12 +44,6 @@
 #include <sys/resource.h>
 #include <time.h>
 #include <unistd.h>
-
-static int64_t mi_now_us(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (int64_t)ts.tv_sec * 1000000 + ts.tv_nsec / 1000;
-}
 
 /* 本进程累计 CPU 时间（user+sys）与非自愿上下文切换：与墙钟一对照就能判定
    "慢在自己干活"还是"慢在被别人抢 CPU"——后者不是优化扫描能解决的。 */
@@ -73,86 +67,60 @@ void ns_mountinfo_last_stats(NsMountinfoStats* out) {
     if (out) *out = g_mi_last;
 }
 
-/* 前缀预筛：挂载点落在 prefixes[i] 子树内 ⇒ 该行必然包含该前缀子串，因此
-   「一个前缀都不含」的行可以完全跳过解析。空前缀 = 不过滤（保持旧语义）。 */
-static bool mi_prefilter_pass(const char* line, const char* const* prefixes, int nprefixes) {
-    if (!prefixes || nprefixes <= 0) return true;
-    for (int i = 0; i < nprefixes; i++) {
-        const char* p = prefixes[i];
-        if (!p || !p[0]) return true; /* 空前缀：调用方要全量（旧行为） */
-        if (fast_strstr(line, p)) return true;
-    }
-    return false;
+/* 公共扫描器的行结构 → 本模块历史结构：字段一一对应，只做类型搬运。 */
+struct MiScanCtx {
+    NsMountinfoLineFn cb;
+    void* ctx;
+};
+
+static int mi_line_cb(const NspMountLine* ln, void* vctx) {
+    const struct MiScanCtx* c = vctx;
+    const NsMountLine l = {.mount_point = ln->mount_point,
+                           .source = ln->source,
+                           .fstype = ln->fstype,
+                           .dev = ln->dev,
+                           .depth = ln->depth};
+    return c->cb(&l, c->ctx);
 }
 
 /* 扫描实现：prefixes 为 NULL/0 时逐行解析（全量读取，ns_read_mountinfo_pid 走这条），
-   否则先预筛再解析。返回已回调行数；-1 = 打开失败（errno 有效）。 */
+   否则先预筛再解析。返回已回调行数；-1 = 打开失败（errno 有效）。
+   解析/预筛/超长行丢弃的唯一实现在公共出口 nsp_mountinfo_scan（纯 libc，可脱离
+   common.c 直编），本层只补「规模快照 + 超长行告警」，判据一律取自公共实现。 */
 static int mi_scan(int pid, const char* const* prefixes, int nprefixes, NsMountinfoLineFn cb,
                    void* ctx, NsMountinfoStats* out_stats) {
     if (!cb) return -1;
-    char path[64];
-    /* 自身进程走 /proc/self：省一次 pid 复用竞态窗口，也是既有实现与测试桩
-       （--wrap=fopen 匹配 "/proc/self/mountinfo"）依赖的字面形态 */
-    if (pid == (int)getpid())
-        snprintf(path, sizeof path, "/proc/self/mountinfo");
-    else
-        snprintf(path, sizeof path, "/proc/%d/mountinfo", pid);
-    FILE* fp = fopen(path, "re");
-    if (!fp) return -1;
-    /* /proc/<pid>/mountinfo 是 seq_file：**每次 read() 都从挂载表头部重新走一遍**
-       （按字节偏移重放到当前位置），于是 read 次数直接决定总耗时——默认 4KB 缓冲
-       下真机 2.6MB 要 ~640 次 read，等价于 O(n²) 的重复遍历，实测单次 ~68ms。
-       缓冲拉到 256KB 后 read 降到个位数；逐行解析再由前缀预筛挡掉绝大多数。
-       用堆缓冲而非 static：v2 的后台还原线程与主循环可能并发扫描（static 会串内容）。 */
-    char* iobuf = malloc(1u << 18);
-    if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
-    int64_t t_begin = mi_now_us();
+    /* 空前缀在旧语义里是「不过滤」，公共扫描器把空串当「永不匹配」：先归一 */
+    for (int i = 0; prefixes && i < nprefixes; i++) {
+        if (!prefixes[i] || !prefixes[i][0]) {
+            prefixes = nullptr;
+            nprefixes = 0;
+            break;
+        }
+    }
+    struct MiScanCtx c = {.cb = cb, .ctx = ctx};
+    NspMountStats raw = {0};
+    const int64_t t_begin = nsp_mono_us();
     int64_t cpu_begin = 0;
     long csw_begin = 0;
     mi_rusage(&cpu_begin, &csw_begin);
-    NsMountinfoStats st;
-    memset(&st, 0, sizeof st);
-    int count = 0;
-    char line[4096];
-    while (fgets(line, sizeof line, fp)) {
-        /* 超长行（fgets 填满缓冲且未遇换行）：整行丢弃并吃掉残段，绝不把一行
-           裂成两条畸形条目——截断/碎片化的挂载点会 umount 到错误位置 */
-        size_t llen = strlen(line);
-        if (llen == sizeof line - 1 && line[llen - 1] != '\n') {
-            int c;
-            while ((c = fgetc(fp)) != EOF && c != '\n') {
-            }
-            LOG_WRN("mountinfo 行超长（≥ %zu 字节）已整行丢弃（pid=%d）", sizeof line - 1, pid);
-            st.truncated = true;
-            continue;
-        }
-        st.lines++;
-        st.bytes += (long)llen;
-        if (!mi_prefilter_pass(line, prefixes, nprefixes)) continue;
-        st.candidates++;
-        char mp[PATH_MAX] = {0};
-        char dev[64] = {0};
-        if (sscanf(line, "%*d %*d %63s %*s %4095s", dev, mp) != 2) continue;
-        char fstype[64] = {0};
-        char src[PATH_MAX] = {0};
-        const char* sep = fast_strstr(line, " - ");
-        if (sep && sscanf(sep + 3, "%63s %4095s", fstype, src) < 1) src[0] = '\0';
-        int depth = 0;
-        for (const char* p = mp; *p; p++)
-            if (*p == '/') depth++;
-        NsMountLine ln = {.mount_point = mp, .source = src, .fstype = fstype, .dev = dev,
-                          .depth = depth};
-        count++;
-        if (cb(&ln, ctx) != 0) break;
-    }
-    fclose(fp);
-    free(iobuf);
-    st.scan_us = mi_now_us() - t_begin;
+    const int count = nsp_mountinfo_scan(pid, prefixes, nprefixes, mi_line_cb, &c, &raw);
+    const int64_t t_end = nsp_mono_us();
     int64_t cpu_end = 0;
     long csw_end = 0;
     mi_rusage(&cpu_end, &csw_end);
-    st.cpu_us = cpu_end - cpu_begin;
-    st.csw = csw_end - csw_begin;
+    if (count < 0) return -1; /* 打开失败：errno 由公共实现保留 */
+    /* 超长行被整行丢弃 = 这份列表可能不完整，调用方必须能看见 */
+    if (raw.truncated) LOG_WRN("mountinfo 行超长（≥ 4095 字节）已整行丢弃（pid=%d）", pid);
+    const NsMountinfoStats st = {
+        .lines = raw.lines,
+        .bytes = raw.bytes,
+        .candidates = raw.candidates,
+        .scan_us = t_end - t_begin,
+        .cpu_us = cpu_end - cpu_begin,
+        .csw = csw_end - csw_begin,
+        .truncated = raw.truncated,
+    };
     g_mi_last = st;
     /* 调用方自带快照：全局 g_mi_last 会被并发扫描覆盖，判据（例如「这次有没有丢弃
        过超长行」）必须用本次扫描自己的那份 */
@@ -179,7 +147,6 @@ int ns_scan_mountinfo_prefixed(int pid, const char* const* prefixes, int nprefix
    「不含自身 / 严格子路径 / 容量触顶拒截断 / 超长跳过」判定完全同源。 */
 struct NsCollectCtx {
     const char* base;
-    size_t blen;
     char (*out)[NS_MOUNT_PATH_MAX];
     int max;
     int n;
@@ -191,7 +158,9 @@ struct NsCollectCtx {
 static int ns_collect_apply(struct NsCollectCtx* c, const char* mp) {
     if (c->full) return 1;
     if (strcmp(mp, c->base) == 0) return 0; /* 不含自身 */
-    if (strncmp(mp, c->base, c->blen) != 0 || mp[c->blen] != '/') return 0;
+    /* 严格子路径判定走公共出口：旧写法把 base=="/" 判成"不匹配任何子路径"，
+       与 mount_manager 的 overlap 版口径不一致 */
+    if (!nsp_path_under_or_eq(mp, c->base)) return 0;
     if (c->n >= c->max) {
         LOG_WRN("%s: %s 下匹配挂载点达到 %d 上限，拒绝静默截断", c->who, c->base, c->max);
         c->full = true;
@@ -215,7 +184,6 @@ int ns_collect_mounts_under_pid(int pid, const char* base, char (*out)[NS_MOUNT_
                                 int max, const char* who) {
     if (!base || !out || max <= 0) return 0;
     struct NsCollectCtx c = {.base = base,
-                             .blen = strlen(base),
                              .out = out,
                              .max = max,
                              .who = who ? who : "收集挂载点"};
@@ -260,7 +228,6 @@ int ns_collect_mounts_multi(int pid, NsCollectTarget* targets, int ntargets) {
             continue;
         }
         ctx[i] = (struct NsCollectCtx){.base = g->base,
-                                       .blen = strlen(g->base),
                                        .out = g->out,
                                        .max = g->max,
                                        .who = g->who ? g->who : "收集挂载点"};

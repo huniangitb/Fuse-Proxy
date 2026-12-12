@@ -28,6 +28,7 @@ def run(directory):
                     "-I" + str(ROOT / "include"), "-I" + str(ROOT / "src/daemon"),
                     str(source),
                     str(ROOT / "src/core/uid_map.c"), str(ROOT / "src/core/fast_pid.c"),
+                    str(ROOT / "src/core/nsp_util.c"),
                     str(ROOT / "tests/fixtures/pkg_map_lifetime.c"), "-pthread",
                     "-Wl,--gc-sections", "-Wl,--wrap=fopen", "-Wl,--wrap=uid_map_lookup",
                     "-Wl,--wrap=free", "-o", str(binary)]

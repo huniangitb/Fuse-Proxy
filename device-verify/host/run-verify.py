@@ -464,7 +464,12 @@ class Checker:
     def __init__(self, quiet=False):
         self.pass_n = 0
         self.fail_n = 0
+        self.skip_n = 0
         self.failures = []
+        self.skipped = []
+        # 事件通道上有没有活订阅者（"yes"/"no"；None=没等）。依赖下游的下游判据
+        # （今天只有「相册里看得见」）在 None/no 时不可观测，见 assert_media_visible。
+        self.subscriber = None
         self.quiet = quiet
 
     def check(self, name, cond, detail=""):
@@ -477,6 +482,16 @@ class Checker:
             self.failures.append((name, detail))
             if not self.quiet:
                 print("  ❌ %s%s" % (name, (": " + detail) if detail else ""))
+
+    def skip(self, name, reason=""):
+        """记一条「环境不具备」：前提不在场时判失败，会把环境缺口记成产品回归。
+
+        与 check 分开记账，**不**计入通过数（跳过不算通过），最终汇总里单独列出。
+        """
+        self.skip_n += 1
+        self.skipped.append((name, reason))
+        if not self.quiet:
+            print("  ⏭ %s%s" % (name, (": " + reason) if reason else ""))
 
 
 # --------------------------------------------------------------------- main
@@ -648,8 +663,10 @@ def main():
                     help="快速模式：只跑 ftp 一条上传链（就绪 + STOR + 后端落盘 + 媒体库）")
     ap.add_argument("--no-fail-fast", action="store_true",
                     help="探针没就绪也把全部用例跑完（默认早停：验证实例没起来时，剩下的用例只是重复同一个失败）")
-    ap.add_argument("--wait-subscriber", type=int, default=0, metavar="MS",
-                    help="起验证实例后等事件通道出现订阅者的上限毫秒数（0=不等）")
+    ap.add_argument("--wait-subscriber", type=int, default=25000, metavar="MS",
+                    help="起验证实例后等事件通道出现订阅者的上限毫秒数"
+                         "（默认 25000：下游按退避重连，实测约 12s 才登记，等不到就把"
+                         "「相册可见」这类下游判据记为跳过；0=不等，直接记跳过）")
     ap.add_argument("--no-ready-retry", action="store_true",
                     help="探针没等到 FUSE 视图时重起一次（默认开；关掉可看原始失败率）")
     ap.add_argument("--strict-race", action="store_true",
@@ -791,10 +808,14 @@ def main():
         if args.wait_subscriber > 0:
             sub = parse_kv(adb.sh_root("wait-subscriber", str(args.wait_subscriber),
                                        check=False).stdout)
+            checker.subscriber = sub.get("SUBSCRIBER")
             print("  事件通道订阅者：%s" % (sub.get("SUBSCRIBER", "?")))
-            if sub.get("SUBSCRIBER") != "yes":
-                print("  ⚠ %.1fs 内没有订阅者，这期间的 media_refresh 会被丢弃"
+            if checker.subscriber != "yes":
+                print("  ⚠ %.1fs 内没有订阅者：media_refresh 按设计丢弃（无活订阅者不排队），"
+                      "下游判据将记为跳过"
                       % (args.wait_subscriber / 1000.0))
+        else:
+            print("  事件通道订阅者：未等（--wait-subscriber 0，下游判据将记为跳过）")
 
         logdir = base / "logs"
         logdir.mkdir(parents=True, exist_ok=True)
@@ -963,7 +984,12 @@ def main():
             print("  设备侧日志：  %s" % dev_logs)
 
     print()
-    print("通过 %d，失败 %d" % (checker.pass_n, checker.fail_n))
+    print("通过 %d，失败 %d，跳过 %d" % (checker.pass_n, checker.fail_n, checker.skip_n))
+    if checker.skipped:
+        # 跳过不算通过：环境缺口必须留在结论里，否则「全绿」会被读成「全验过」。
+        print("  按环境不具备跳过（未计入通过）：")
+        for name, reason in checker.skipped:
+            print("    - %s%s" % (name, (": " + reason) if reason else ""))
     if checker.failures:
         for name, detail in checker.failures:
             print("  - %s%s" % (name, (": " + detail) if detail else ""))
@@ -1030,6 +1056,27 @@ def check_media_row(adb, checker, name, pattern, want=True, timeout=15.0):
     return out, rows
 
 
+def assert_media_visible(adb, checker, name, pattern, timeout=15.0):
+    """「上传后相册里看得见」的唯一判据：MediaStore 里有这一行。
+
+    这条链路的最后一跳在下游（跑在 MediaProvider 进程里的 MPM）手里：本仓库只发
+    media_refresh，**没有活订阅者时按设计丢弃、不排队**（见 fw_events.c 的
+    fw_events_note_media_refresh）。于是「订阅者还没连上就上传」必然查不到行，
+    而那是环境缺口，不是产品回归——因此没订阅者时记为跳过，不让它污染失败数。
+    有订阅者时照常轮询窗口内判定，缺行即失败（真回归）。
+    """
+    if checker.subscriber == "yes":
+        return check_media_row(adb, checker, name, pattern, True, timeout)
+    out, rows = media_rows(adb, pattern)
+    if rows:
+        # 有行就是有行：这条判据成立，与订阅者是否在场无关。
+        checker.check(name, True)
+        return out, rows
+    checker.skip(name, "事件通道无订阅者（MPM 未连上），media_refresh 按设计丢弃，"
+                       "这一跳不可观测；要覆盖它请加 --wait-subscriber 25000")
+    return out, rows
+
+
 def assert_smoke(adb, checker, phase_a, ftp):
     """smoke：只验 ftp 上传链（就绪 → STOR → 宿主后端 → 媒体库）。"""
     ms = ready_ms(phase_a, "ftp")
@@ -1051,8 +1098,8 @@ def assert_smoke(adb, checker, phase_a, ftp):
         checker.check("ftp 后端内容正确", body.startswith("NSP_PROBE:nsp.probe.ftp:"), body[:120])
     exists, size = device_file(adb, "%s/ftp_probe/probe_ftp.txt" % REAL_ROOT)
     checker.check("ftp 未侧漏到真实存储", not exists, "exists=%s size=%s" % (exists, size))
-    out, rows = check_media_row(adb, checker, "ftp 上传后媒体库出现该行（相册可见）",
-                                "ftp_probe", True, 15.0)
+    out, rows = assert_media_visible(adb, checker, "ftp 上传后媒体库出现该行（相册可见）",
+                                     "ftp_probe", 15.0)
     checker.check("ftp 媒体库查询本身可用", "MEDIA_QUERY_DONE" in out, (out or "")[-200:])
 
 
@@ -1083,8 +1130,8 @@ def assert_all(adb, checker, phase_a, phase_b, ftp, sftp):
         exists, size = device_file(adb, "%s/%s_probe/probe_%s.txt" % (REAL_ROOT, case, case))
         checker.check("%s 未侧漏到真实存储" % case, not exists, "exists=%s size=%s" % (exists, size))
         if case == "ftp":
-            check_media_row(adb, checker, "ftp 上传后媒体库出现该行（相册可见）",
-                            "ftp_probe", True, 15.0)
+            assert_media_visible(adb, checker, "ftp 上传后媒体库出现该行（相册可见）",
+                                 "ftp_probe", 15.0)
 
     # ---- iso：SANDBOX 隔离（真实共享目录零写入 + 文件落沙盒）
     for step in ("download", "pictures", "android_root", "android_list",
@@ -1365,6 +1412,36 @@ def self_test():
         checker.check("合成失败", False, "x")
     ck("Checker 计数", checker.pass_n == 1 and checker.fail_n == 1)
     ck("Checker 失败明细", checker.failures == [("合成失败", "x")])
+
+    skip_ck = Checker(quiet=True)
+    skip_ck.check("合成通过", True)
+    skip_ck.skip("合成跳过", "环境不具备")
+    ck("Checker 跳过单独记账（不计通过/失败）",
+       skip_ck.pass_n == 1 and skip_ck.fail_n == 0 and skip_ck.skip_n == 1
+       and skip_ck.skipped == [("合成跳过", "环境不具备")],
+       "pass=%d fail=%d skip=%d" % (skip_ck.pass_n, skip_ck.fail_n, skip_ck.skip_n))
+
+    # 下游判据（相册可见）的三态：有行即通过；没订阅者且没行=跳过；有订阅者没行=失败
+    class _FakeAdb:
+        def __init__(self, out):
+            self.out = out
+
+        def sh_root(self, *a, **k):
+            return type("R", (), {"stdout": self.out, "ok": True})()
+
+    hit = Checker(quiet=True)
+    assert_media_visible(_FakeAdb("Row: 1\nMEDIA_QUERY_DONE\n"), hit, "合成媒体行", "p")
+    ck("媒体行命中即通过（无订阅者也判通过）", hit.pass_n == 1 and hit.skip_n == 0,
+       "pass=%d fail=%d skip=%d" % (hit.pass_n, hit.fail_n, hit.skip_n))
+    nosub = Checker(quiet=True)
+    assert_media_visible(_FakeAdb("MEDIA_QUERY_DONE\n"), nosub, "合成媒体行", "p", timeout=0.1)
+    ck("无订阅者且无行 -> 跳过（不计失败）", nosub.skip_n == 1 and nosub.fail_n == 0,
+       "pass=%d fail=%d skip=%d" % (nosub.pass_n, nosub.fail_n, nosub.skip_n))
+    subs = Checker(quiet=True)
+    subs.subscriber = "yes"
+    assert_media_visible(_FakeAdb("MEDIA_QUERY_DONE\n"), subs, "合成媒体行", "p", timeout=0.1)
+    ck("有订阅者且无行 -> 判失败", subs.fail_n == 1 and subs.skip_n == 0,
+       "pass=%d fail=%d skip=%d" % (subs.pass_n, subs.fail_n, subs.skip_n))
 
     race_log = (
         "I NSP_PROBE: case=race|step=attempt|ok=1|detail=i=0 ms=5 fuse=0 a=EACCES b=EACCES\n"

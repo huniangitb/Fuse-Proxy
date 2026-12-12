@@ -72,6 +72,7 @@ EXTERNAL_PATHS = {
     "injector.conf": "运行期配置（CONFIG_DIR 下；conf/ 里是示例）",
     "ftp.conf": "同上，FTP 模块运行期配置",
     "persistent_io.log": "debug 构建下 persist_io_log 写的独立文件，非仓库文件",
+    "error.log": "运行期错误日志（LOG_DIR 下，唯一生产入口是 log_ns_error）",
     "shell-runtime-bash-env.sh": "宿主 CLI（WorkBuddy/CodeBuddy）注入的 BASH_ENV，不在本仓库",
     "fuse.c": "libfuse 子模块内的 lib/fuse.c（subprojects/libfuse，按上游路径提及）",
     "fuse_versionscript": "同上，libfuse 导出版本脚本",

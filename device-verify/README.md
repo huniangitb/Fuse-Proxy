@@ -53,8 +53,9 @@ python3 device-verify/host/run-verify.py --serial <serial>
 `--keep-apks`（保留探针 APK）、`--dry-run`（只打印配置与计划）、`--self-test`（离线自检）、
 `--ftp-port/--sftp-port/--pasv-base`、`--wait`、`--smoke`（只跑 FTP STOR 一条链）、
 `--no-fail-fast`（探针未就绪也把其余用例跑完）、`--no-ready-retry`（关掉首次未就绪时的自动重起）、
-`--wait-subscriber MS`（起验证实例后等事件通道出现订阅者再跑用例，0=不等）。
-退出码：`0` 全过 / `1` 有失败 / `77` 环境不满足（无设备等）。
+`--wait-subscriber MS`（起验证实例后等事件通道出现订阅者再跑用例，默认 25000，0=不等）。
+退出码：`0` 全过 / `1` 有失败 / `77` 环境不满足（无设备等）。**跳过不算通过**：等不到订阅者时
+「相册可见」这类下游判据记为 `⏭`（独立计数、不进 fail_n），汇总行会写「通过 X，失败 Y，跳过 Z」并逐条列出原因。
 
 每次运行结束都会打印各阶段墙钟（构建 / 设备准备 / 停生产+恢复视图+起验证 / 每个探针 /
 竞态 / 阶段 B / 断言 / 合计）——提速的对照数据直接取自这里，不靠人肉掐表。
@@ -183,6 +184,51 @@ zygisk post-specialize 重试」→ `Companion: POST ... → OK`。
 - FTP/SFTP 后端落盘内容一致；真实存储零侧漏。SANDBOX 真实共享目录零写入、沙盒内容正确。
   HIDE 两阶段 ENOENT 且真实夹具仍在；plain 对照正常；生产配置未变、服务已恢复。
 
+## 本次验收结果（2026-12-07，proto 4 + v1 逐应用挂载；两台设备）
+
+两次跑的都是**当前 HEAD 重建的验证版二进制**（`device-verify/build/build-verify-binaries.sh`，
+`BUILD-INFO.txt` 记 `HEAD 5e0bff4…`、构建时间 `2026-12-07T07:36:39+0800`，6 个产物
+`verify_hits≥1` 且 `prod_hits=0`；探针 7/7 APK 离线重建）——GPU 地址是仓库内的
+`device-verify/dist/`，不是历史遗留产物。
+
+| 设备 | 系统 | 结果 | 备注 |
+| --- | --- | --- | --- |
+| OPD2404（OnePlus，KernelSU） | Android 16 / SDK 36 | **135 通过 / 0 失败 / 0 跳过**，退出码 0 | 事件通道订阅者 12s 内登记（MPM 在位），走 `--wait-subscriber 25000` 时「相册可见」为真断言 |
+| xaga（Redmi 22041216C，KernelSU） | Android 15 / SDK 35 | **134 通过 / 0 失败 / 1 跳过**，退出码 0 | 25s 内无订阅者（该机未激活 MPM）→「相册可见」记为 `⏭` 环境不具备，不再假红 |
+
+收尾复跑（验证二进制按 `HEAD 7d5b76a` 重建，即带上顶层目录告警折叠，且**不传**
+`--wait-subscriber`、用新默认 25000）：OPD2404 **135 通过 / 0 失败 / 0 跳过**，
+退出码 0，墙钟 59.9s；`sys.log` 354 行 = DEBUG 277 / INFO 62 / WARN 15 / ERROR 0
+（同机上一轮 WARN 34 条，差值正是折叠掉的 19 条）。折叠现场：
+`12 个 → 3 条带路径 + 「另有 9 个」`、`15 个 → 3 条 + 「另有 12 个」`，
+两次启动共 8 行，旧实现同样场景是 27 行逐条。订阅者在起验证实例后 12s 登记
+（`07:58:44` vs 启动 `07:58:32`），故新默认等得住，「相册可见」走真断言通过。
+
+2026-12-12 复跑（验证二进制按 `HEAD 29ca992` 重建，同机 OPD2404）：**135 通过 / 0 失败 /
+0 跳过**，退出码 0，墙钟 63.6s。日志侧两项噪声已消：`落位条目重挂属性` **0 行**（旧实现
+每次 rename 落进共享存储都刷一行 INFO），`顶层目录权限异常（用户目录…）` 只剩 **1 行**，
+且是真异常——竞态夹具 `/data/media/0/nsp_race_b` 是 0777（other 可写）；验证自己建的
+0755/2775 夹具目录已静默（旧判据 5 行）。`sys.log` 338 行 = DEBUG 268 / INFO 62 / WARN 8 /
+ERROR 0（上一轮 354 行 = 277/62/15/0）。生产 `/data/media/0` 现网 19 个一级目录实测 mode
+全落在 0700/2700/0770/2770（`Android` 是 2771 厂商容器，豁免），按新判据 **0 条**告警——
+用户贴的那 11 行 WRN 来自旧判据拿 2770 硬比，不会再出现。
+
+- 两次的探针侧全绿：ftp/sftp 的 write+read+list+canary 与宿主后端内容一致、真实存储零侧漏；
+  iso 十步（沙盒共享目录 + /Android 整树 + 私有 obb/media + ALLOW 豁免）；hide 两阶段
+  （B 阶段 stat 与写均 ENOENT、列举只剩夹具）；unlink 七步（`new_hidden=0`、
+  `hidden_legacy` 仍可见）；竞态 3 轮（就绪后全部落沙盒、真实 Download 无文件）。
+- 就绪耗时：plain 15ms / hide-A 97ms / unlink 35ms / hide-B 99ms（OPD2404）。
+  墙钟合计 59.4s（OPD2404）/ 95.5s（xaga，多出的 25s 是等订阅者）。
+- 安全断言两条恒绿：生产配置 sha256 前后一致、生产 injector 已恢复。
+- 日志侧顺带核对（导出 `sys.log`）：两台都**没有**「活跃用户 pm 探测」行（已删）；
+  OPD2404 386 行 = DEBUG 290 / INFO 62 / WARN 34 / ERROR 0，xaga 358 行 = 286/59/12/1。
+  两处噪声都已定位：① WARN 里「顶层目录权限非期望值（非默认目录，不自动修正）」
+  OPD2404 27 条、xaga 3 条——已按上限折叠成「前 3 条 + 另有 N 个」（见 `fw_acl.c`
+  的 `FW_ACL_TOPLEVEL_WRN_DETAIL_MAX`）；② 155 条 `FUSE Passthrough` 是 `LOG_DBG_PERF`，
+  只在 debug 级实例（验证用）出现，生产 INFO 级不落盘，不需要处理。
+  xaga 唯一的 ERROR 是验证实例重启窗口里的「全局 FUSE 不可用，无法为 nsp.probe.hide 挂载」，
+  重试后挂上，断言全绿（这条属重启时序，不是回归）。
+
 ## 已知边界与排障
 
 - **注入时序**：ColorOS/OPD2404 上 vold 在进程启动后 0.6–0.9s 才把 `/storage/emulated` 装配进
@@ -217,12 +263,17 @@ zygisk post-specialize 重试」→ `Companion: POST ... → OK`。
   重定向/隐藏/只读/沙盒，FTP/SFTP 后端映射不在其中；只配 `FTP /ftp_probe ftp_probe` 的应用会被判
   「无规则冲突，保留原生视图」，于是根本不挂载、后端也就用不上（实测写入 `EACCES`）。
   验证配置因此给 ftp/sftp 段各加一条 `HIDE /nsp_verify/<case>_noop`，把应用拉进挂载范围。
-- **FTP 上传的 `media_refresh` 目前发不出来**：`src/daemon/fuse_daemon.c` 的
-  `vfs_backend_finish_data()` 用 `(fi->flags & O_ACCMODE) != O_RDONLY` 判「写意图」，而 FUSE 的
-  FLUSH/FSYNC 请求不带 open 标志，libfuse 填给回调的 `fi->flags` 是 0 ——实测 FLUSH 到达、
-  `backend_flush` 返回 0，但 `write_intent=0`，`fw_events_note_media_refresh()` 从未被调用，
-  事件通道侧一行都没有。这属于生产侧缺口（不是验证工具链），本仓库当前不改；
-  需要「上传即入相册」时按「open 时记录写意图、FLUSH 用记录值」修，影响面仅后端句柄。
+- **「上传即入相册」有两个前提，缺任何一个都会查不到行**（都不是验证工具链的缺陷）：
+  ① **写意图**：FLUSH/FSYNC 请求不带 open 标志（libfuse 填给回调的 `fi->flags` 是 0），所以判据
+  不能在 flush 时重算——现在 open 时把写意图记进句柄（`NSP_FH_WRITE_INTENT_FLAG`，见提交
+  1e43155），`vfs_flush` 传记录值给 `vfs_backend_finish_data()`，上传完成后才会调
+  `fw_events_note_media_refresh()`。② **事件通道上要有活订阅者**：`fw_events_note_media_refresh()`
+  在无订阅者时**按设计丢弃、不排队**（媒体扫描请求没有事后补发的意义），而下游（跑在
+  MediaProvider 进程里的 MPM）是退避重连的——实测守护进程起来后约 **12s** 才登记
+  （sys.log 里 `事件订阅已登记 (uid=10277, ...)`）。于是「订阅者还没连上就上传」必然查不到行。
+  编排器因此在起验证实例后默认等 25s（`--wait-subscriber`），等不到就把这条判据记为 `⏭`
+  跳过而不是失败——旧版把它判失败时，一台 MPM 未激活的设备会稳定报 1 个假红。
+  现场定位：`grep 事件订阅已登记 <保留目录>/logs/device/export/sys.log` 看登记时刻是否早于上传。
 - 排障：`--keep` 保留 `/tmp/nsp_dev_verify.*/`（含 `logs/`、后端目录、`device-dump.txt`）；
   `--keep-apks` 保留探针。**验证实例日志现在先回传再清理**：收尾时设备脚本 `export-logs` 把
   `/data/local/tmp/nsp_verify/config/log/`（`sys.log` / `module_errors.log` / `error.log` /

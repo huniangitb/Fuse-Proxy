@@ -4,7 +4,6 @@
 #include <sys/types.h>
 #include "config_parser.h"
 
-bool is_isolated_uid(uid_t uid);
 bool is_system_app(uid_t uid);
 bool is_system_app_by_pkg(const char* cmdline, uid_t uid);
 void init_system_pkg_cache(void);

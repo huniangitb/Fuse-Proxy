@@ -19,6 +19,7 @@
 #include "path_vars.h"     /* pkg_resolvable / has_path_var / expand_path_vars */
 #include "sys_pkg.h"       /* sys_pkg_is_system（SYSTEM_APPS 类别判定） */
 #include "common.h"        /* LOG 宏 / common_default_real_path / common_sandbox_path */
+#include "nsp_util.h"      /* nsp_path_under_or_eq */
 #include <errno.h>
 #include <stdatomic.h>
 #include <stdio.h>
@@ -799,10 +800,7 @@ static bool br_linear_match(char* const* rules, int count, const char* sub_path,
             match_str = normalized;
         }
         if (fnmatch(match_str, sub_path, 0) == 0) return true;
-        size_t len = strlen(match_str);
-        if (strncmp(sub_path, match_str, len) == 0 &&
-            (sub_path[len] == '\0' || sub_path[len] == '/'))
-            return true;
+        if (nsp_path_under_or_eq(sub_path, match_str)) return true;
     }
     return false;
 }
@@ -2296,13 +2294,9 @@ static void backing_norm_query(const char* p, char* out, size_t cap) {
     }
 }
 
-/* query 是否在 rule 之下（含相等；rule=="/" 覆盖一切） */
+/* query 是否在 rule 之下（含相等；rule=="/" 覆盖一切）：公共实现见 nsp_util.h */
 static bool backing_under_or_eq(const char* query, const char* rule) {
-    if (!query || !rule || !query[0] || !rule[0]) return false;
-    if (strcmp(rule, "/") == 0) return true;
-    size_t rl = strlen(rule);
-    if (strcmp(query, rule) == 0) return true;
-    return strncmp(query, rule, rl) == 0 && query[rl] == '/';
+    return nsp_path_under_or_eq(query, rule);
 }
 
 /* query 是否为 rule 的直接父目录（readdir 会列出受影响名） */

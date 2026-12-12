@@ -265,19 +265,41 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     return NSP_PATH_OWNED;
 }
 
-/* 用户根下一级目录的规范权限：drwxrws---（02770）。AOSP 的 /data/media/0
-   就是 2770：0770 的读写位之外还带 setgid，让同组进程新建内容自动继承 media_rw；
-   缺了 setgid 的 0770 不合规，0700 这类更是损坏。 */
+/* **默认目录**（k_default_toplevel 表内那 12 个）的规范权限：drwxrws---（02770）。
+   AOSP 的 /data/media/0 就是 2770：0770 的读写位之外还带 setgid，让同组进程新建
+   内容自动继承 media_rw；默认目录缺了 setgid 的 0770 不合规，0700 这类更是损坏，
+   会被体检改回来。用户自建目录不按这个值判（见 fw_acl_user_toplevel_odd）。 */
 #define NSP_ACL_TOPLEVEL_EXPECT_MODE 02770
 /* 厂商容器目录（vold/ROM 建）用 2771：setgid + 组执行位，典型是 Android、
    小米 HyperOS 的 HyperOS_Sandbox。这类不是用户目录，权限由厂商定，体检不告警。 */
 #define NSP_ACL_VENDOR_CONTAINER_MODE 02771
+/* 用户/应用自建目录的「正常形态」：真机实测 /data/media/0 下一级目录里，用户建的
+   就是 0700（应用私有）/ 2700（带 setgid）/ 0770（默认 umask 007）/ 2770（继承
+   /data/media/0 的 setgid）四种——差别只在有没有 setgid、组有没有权限，都是合法
+   选择，daemon 也没有依据替用户改。故判据不看「等不等于 2770」，只看两条真异常：
+   属主自己都不能 rwx（0500/0000 这类，目录等于废的）、other 有**写**位（0757/0777，
+   共享存储里等于允许任何应用往目录里投放文件）。只读暴露（0755/2755/2775，other
+   仅 r-x）不算异常：文件自身的权限仍然管得住内容，拿它报 WRN 只会给测试夹具和
+   用工具建目录的用户刷屏。实测两台设备 27 + 3 个用户目录全部落在正常形态内
+   （旧判据把 0770 也报成不合规，一次启动刷 27 条 WRN）。
+   真异常仍逐目录一条，故保留折叠上限：前 3 条带路径 + 一条汇总计数。 */
+#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 3
+
+/* 用户/应用自建目录的权限是否**真异常**（见上面的正常形态）。只认两条：
+   属主缺 rwx——目录对自己都进不去/写不了，等于废的；other 有写位——在共享存储里
+   等于允许任何应用往里投放/替换文件。setgid 有无、组权限多少、other 只读都不算。 */
+static bool fw_acl_user_toplevel_odd(mode_t cur) {
+    return (cur & 0700) != 0700 || (cur & 0002) != 0;
+}
 
 /* 启动期体检：<base>/<uid> 下一级目录的权限是否符合规范。
    - 名字在 k_default_toplevel 表内（Android 除外，见下）且 mode 不是 02770：
      记 WRN 并改回 02770——这些目录的权限是被写坏的，不是用户设的；
-   - 其余名字：只记 WRN 不自动改。非默认名字是用户自己建的目录，权限是用户/应用
-     的选择，daemon 没有依据替他改。
+   - 其余名字：不自动改，只在**真异常**时记 WRN（判据见下面
+     fw_acl_user_toplevel_odd()）。非默认名字是用户自己建的目录，权限是用户/应用
+     的选择，daemon 没有依据替他改；0700/2700/0770/2770 是实测的正常形态，
+     0755/2775 这类只读暴露也不算异常，都不报。
+     真异常仍逐条一条，故只报前 FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 条 + 一条汇总计数。
    厂商容器目录（vold/ROM 建，2771）不在修正范围内：它们是骨架/沙箱容器
    （如 Android 与 HyperOS_Sandbox），由厂商定权限，与那 12 个用户目录不是
    一回事。挂载点尚未就绪（opendir 失败）时静默跳过：这是体检，不是依赖。 */
@@ -285,6 +307,7 @@ void fw_acl_repair_storage_toplevel(const char* base) {
     if (!base || !base[0]) return;
     DIR* vol = opendir(base);
     if (!vol) return;
+    unsigned nondefault_offenders = 0;
     struct dirent* ve;
     while ((ve = readdir(vol)) != NULL) {
         /* 卷根下只有 <uid> 数字目录，其余（lost+found 之类）不归本模块管 */
@@ -313,11 +336,11 @@ void fw_acl_repair_storage_toplevel(const char* base) {
             if (!acl_is_default_toplevel(de->d_name, strlen(de->d_name))) {
                 /* 2771：vold/ROM 建的沙箱容器（如小米 HyperOS_Sandbox），权限由
                    厂商定，合法值，不告警。默认目录损坏成 2771 仍走下面的修正。 */
-                if (cur != NSP_ACL_TOPLEVEL_EXPECT_MODE &&
-                    cur != NSP_ACL_VENDOR_CONTAINER_MODE)
-                    LOG_WRN("顶层目录权限非期望值（非默认目录，不自动修正）: path=%s 当前=%04o "
-                            "期望=%04o",
-                            cpath, (unsigned)cur, (unsigned)NSP_ACL_TOPLEVEL_EXPECT_MODE);
+                if (cur != NSP_ACL_VENDOR_CONTAINER_MODE && fw_acl_user_toplevel_odd(cur) &&
+                    ++nondefault_offenders <= FW_ACL_TOPLEVEL_WRN_DETAIL_MAX)
+                    LOG_WRN("顶层目录权限异常（用户目录，不自动修正）: path=%s 当前=%04o "
+                            "（正常形态 0700/0770/2700/2770）",
+                            cpath, (unsigned)cur);
                 continue;
             }
             if (cur == NSP_ACL_TOPLEVEL_EXPECT_MODE) continue;
@@ -330,6 +353,9 @@ void fw_acl_repair_storage_toplevel(const char* base) {
         closedir(ud);
     }
     closedir(vol);
+    if (nondefault_offenders > FW_ACL_TOPLEVEL_WRN_DETAIL_MAX)
+        LOG_WRN("另有 %u 个用户顶层目录权限异常（同一体检，不自动修正、未逐条列出）",
+                nondefault_offenders - FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
 }
 
 /* 存储结构条目：卷根、用户根、/Android/{data,obb,media} 本身、用户根下一级条目。

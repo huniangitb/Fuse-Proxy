@@ -27,6 +27,13 @@ if target_os == 'android'
 else
   add_project_arguments('-DTARGET_GNU=1', '-D_GNU_SOURCE', language: 'c')
   target_triplet = host_machine.cpu_family() + '-' + host_machine.system()
+  # release 的编译期 -flto 产出的是 slim LTO 对象，只有 GNU ld 的
+  # liblto_plugin 能链接它们。collect2 按 PATH 顺序找 ld：PATH 里若有 lld
+  # （本机 Hexagon SDK / NDK 的 toolchains/llvm/.../bin 就排在 /usr/bin 前），
+  # 会被选中，链接报 'ld: error: undefined symbol: main'——而 meson 的链接器
+  # 探测同时报 ld.bfd，日志与现场对不上，极难定位。故显式钉住 bfd，让构建
+  # 结果不取决于 PATH 顺序（GNU 目标本来就依赖 binutils）。
+  add_project_link_arguments('-fuse-ld=bfd', language: 'c')
 endif
 
 is_clang = cc.get_id() == 'clang'

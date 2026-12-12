@@ -2,6 +2,7 @@
 #define _GNU_SOURCE
 #endif
 #include "sys_pkg.h"
+#include "nsp_util.h"
 #include "common.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -210,22 +211,15 @@ static SysPkgTmp* sys_pkg_collect_pm(bool* timed_out) {
     return c.head;
 }
 
-/* 单调毫秒；时钟不可用时返回 0（调用方按「不冷却」处理，宁可多试一次也不能卡死） */
-static uint64_t sys_pkg_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static bool sys_pkg_pm_cooling(void) {
     uint64_t until = atomic_load_explicit(&g_sys_pkg_pm_retry_at_ms, memory_order_acquire);
-    uint64_t now = sys_pkg_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (until == 0 || now == 0) return false;
     return now < until;
 }
 
 static void sys_pkg_set_pm_cooldown(void) {
-    uint64_t now = sys_pkg_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (now == 0) return;
     atomic_store_explicit(&g_sys_pkg_pm_retry_at_ms, now + SYS_PKG_PM_COOLDOWN_MS,
                           memory_order_release);
@@ -245,7 +239,7 @@ static bool sys_pkg_table_nonempty(const SysPkgTable* table) {
 #define SYS_PKG_CACHE_RETRY_MS 1000u
 
 static void sys_pkg_set_recheck(void) {
-    uint64_t now = sys_pkg_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (now == 0) return;
     atomic_store_explicit(&g_sys_pkg_recheck_at_ms, now + SYS_PKG_CACHE_RETRY_MS,
                           memory_order_release);
@@ -258,7 +252,7 @@ static void sys_pkg_clear_recheck(void) {
 static bool sys_pkg_recheck_due(void) {
     uint64_t at = atomic_load_explicit(&g_sys_pkg_recheck_at_ms, memory_order_acquire);
     if (at == 0) return false;
-    uint64_t now = sys_pkg_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (now == 0) return false;
     return now >= at;
 }

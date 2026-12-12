@@ -1,5 +1,6 @@
 #include "path_vars.h"
 #include "common.h"
+#include "nsp_util.h" /* nsp_path_under_or_eq */
 #include <ctype.h>
 #include <string.h>
 
@@ -13,13 +14,6 @@ bool pkg_resolvable(const char* pkg) {
     if (strcmp(pkg, "system") == 0) return false;
     if (strcmp(pkg, "unknown") == 0) return false;
     return true;
-}
-
-static bool starts_with_root(const char* path, const char* root) {
-    size_t rl = strlen(root);
-    if (strncmp(path, root, rl) != 0) return false;
-    char c = path[rl]; /* strncmp 已保证 strlen(path) >= rl，此处不越界 */
-    return c == '\0' || c == '/';
 }
 
 /* 存储根别名剥离：/storage/emulated/<N>、/sdcard、/mnt/sdcard 都指向
@@ -48,8 +42,8 @@ const char* nsp_strip_storage_prefix(const char* path) {
 
 bool is_system_abs_path(const char* path) {
     if (!path || path[0] != '/') return false;
-    return starts_with_root(path, "/data") || starts_with_root(path, "/mnt") ||
-           starts_with_root(path, "/storage");
+    return nsp_path_under_or_eq(path, "/data") || nsp_path_under_or_eq(path, "/mnt") ||
+           nsp_path_under_or_eq(path, "/storage");
 }
 
 int parse_var_assignment(const char* line, char* name, size_t nname, char* value, size_t nval) {

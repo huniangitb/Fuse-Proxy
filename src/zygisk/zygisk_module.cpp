@@ -38,6 +38,7 @@
 
 #include "zygisk.hpp"
 #include "post_wait.h"
+#include "nsp_constants.h"
 
 #define LOG_TAG   "Zygisk_NSProxy"
 #define LOGD(...) __android_log_print(ANDROID_LOG_DEBUG, LOG_TAG, __VA_ARGS__)
@@ -191,12 +192,13 @@ static long wait_storage_proxied(int budget_ms, bool* ready) {
  *
  * 这里只保留两种"必然无意义"的过滤，其余全部上报、由 injector 按配置裁决：
  *   - uid 0：init/kernel 线程 fork 出来的，不是应用进程；
- *   - isolated 区（app_id 90000–99999，与 injector 的 is_isolated_uid 对齐）：
- *     injector 必丢弃，提前过滤只是为了省一次 IPC 往返。 */
+ *   - isolated 区（app_id 落在 NSP_ISOLATED_APP_ID_MIN..MAX，与框架的
+ *     nsp_uid_is_isolated() 同源）：injector 必丢弃，提前过滤只是为了省一次
+ *     IPC 往返。 */
 static bool should_report(uint32_t uid) {
-    uint32_t app_id = uid % 100000;
     if (uid == 0) return false;
-    return app_id < 90000;
+    const uint32_t app_id = uid % NSP_PER_USER_UID_STRIDE;
+    return app_id < NSP_ISOLATED_APP_ID_MIN;
 }
 
 /* ============================ Companion（root 权限） ============================ */

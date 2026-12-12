@@ -145,6 +145,20 @@ static void check_snapshot(void) {
     ck(ar && streq(ar->real_target, "/data/media/0/AppDir"),
        "snapshot.[pkg] REDIRECT 系统绝对目标原样");
 
+    /* ---- 段头 uid 标记畸形：一律落 -1，绝不静默归 uid 0 ----
+       本组是解析口径的**行为锚**：config_parser 的段头 uid 解析已从手写
+       isdigit 循环 + strtol 收敛到 nsp_str_parse_uint_range，四条畸形/越界
+       写法必须仍判非法（判定为 -1 并告警），不许回退成 atoi 的「静默 0」。 */
+    AppConfig* bad_alpha = find_app("com.bad.uid", -1);
+    ck(bad_alpha && bad_alpha->hide_count == 1, "snapshot.[pkg:abc] 畸形 uid 标记按 -1");
+    ck(find_app("com.bad.uid", 0) == NULL, "snapshot.[pkg:abc] 不落 uid 0");
+    AppConfig* bad_over = find_app("com.bad.overflow", -1);
+    ck(bad_over && bad_over->hide_count == 1, "snapshot.[pkg:100000] 越界 uid 按 -1");
+    ck(find_app("com.bad.overflow", 0) == NULL, "snapshot.[pkg:100000] 不落 uid 0");
+    AppConfig* bad_empty = find_app("com.bad.empty", -1);
+    ck(bad_empty && bad_empty->hide_count == 1, "snapshot.[pkg:] 空 uid 按 -1");
+    ck(find_app("com.bad.empty", 0) == NULL, "snapshot.[pkg:] 不落 uid 0");
+
     AppConfig* app999 = find_app("com.example.app", 999);
     ck(app999 && app999->sandbox == true && app999->sandbox_explicit,
        "snapshot.[pkg:uid] 独立作用域 SANDBOX ON");
