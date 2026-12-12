@@ -61,15 +61,20 @@ static void mi_reset(void) {
     g_mountinfo_open_count = 0;
 }
 
-static void mi_add_fs(const char* dev, const char* mount_point, const char* fstype,
-                       const char* source) {
+static void mi_add_ids(int id, int parent, const char* dev, const char* mount_point,
+                       const char* fstype, const char* source) {
     char line[512];
-    int n = snprintf(line, sizeof line, "600 599 %s / %s rw,nosuid shared:9 - %s %s rw\n",
-                     dev, mount_point, fstype, source);
+    int n = snprintf(line, sizeof line, "%d %d %s / %s rw,nosuid shared:9 - %s %s rw\n", id,
+                     parent, dev, mount_point, fstype, source);
     if (n <= 0 || g_mountinfo_len + (size_t)n >= sizeof g_mountinfo) return;
     memcpy(g_mountinfo + g_mountinfo_len, line, (size_t)n);
     g_mountinfo_len += (size_t)n;
     g_mountinfo[g_mountinfo_len] = '\0';
+}
+
+static void mi_add_fs(const char* dev, const char* mount_point, const char* fstype,
+                       const char* source) {
+    mi_add_ids(600, 599, dev, mount_point, fstype, source);
 }
 static void mi_add(const char* dev, const char* mount_point) {
     mi_add_fs(dev, mount_point, "fuse", "fuse_daemon");
@@ -394,6 +399,32 @@ int main(void) {
              st.target_fuse_unverified ? 1 : 0);
     check("E4b_topmost_dev_fingerprint_wins",
           ok && st.target_is_mounted && st.target_has_fuse && st.target_fuse_unverified, detail);
+
+    /* E5：MS_MOVE 之后行序不再等于创建序——被移动的挂载可能排在**前面**。
+       mountinfo 的行序是 mnt_list 序，只有 parent 链能说明谁压在上面：783 的
+       parent 是 785（它盖住的那一行），所以 783 才是上层。按末行取值会挑到被
+       盖住的非项目视图，把「视图还在」判反。 */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add_ids(783, 785, "0:364", TARGET, "tmpfs", "tmpfs"); /* 上层：项目视图，排在前面 */
+    mi_add_ids(785, 461, "0:999", TARGET, "tmpfs", "tmpfs"); /* 下层：原生 */
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d unverified=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0,
+             st.target_fuse_unverified ? 1 : 0);
+    check("E5_moved_topmost_resolved_by_parent_chain",
+          ok && st.target_is_mounted && st.target_has_fuse && st.target_fuse_unverified, detail);
+
+    /* E6：同样只看 parent 链——项目视图在下、原生盖在上面时仍不算数 */
+    mi_reset();
+    mi_add("0:364", "/mnt/nsp_global");
+    mi_add_ids(601, 461, "0:364", TARGET, "tmpfs", "tmpfs"); /* 下层：项目视图 */
+    mi_add_ids(602, 601, "0:999", TARGET, "tmpfs", "tmpfs"); /* 上层：原生 */
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E6_native_mount_above_view_wins", ok && st.target_is_mounted && !st.target_has_fuse,
+          detail);
 
     printf(g_fail == 0 ? "===== mount state read driver: all cases passed =====\n"
                        : "===== mount state read driver: %d case(s) failed =====\n",

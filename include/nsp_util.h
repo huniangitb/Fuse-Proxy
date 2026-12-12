@@ -215,6 +215,11 @@ typedef struct {
     const char* fstype;
     const char* dev;
     int depth;
+    /* 第 1、2 字段。同一 mount_point 上叠了多层时，mount_id/parent_id 是唯一能
+       判断"谁盖着谁"的信息：mountinfo 的输出顺序是挂载表的链表顺序，MS_MOVE
+       不会把它重排（实测移动后的那条可以排在被它盖住的那条前面）。 */
+    int mount_id;
+    int parent_id;
 } NspMountLine;
 
 /* 返回非 0 表示「不用再看后面的行」。 */
@@ -231,7 +236,8 @@ typedef struct {
 
 /* 扫描 mountinfo。prefixes 是**必要非充分**预筛：命中任一前缀的行才做字段级
    解析（回调拿到的行与全量扫描完全一致，调用方仍须按 mount_point 精确判定）。
-   返回解析出的行数，打不开文件返回 -1。
+   返回解析出的行数；打不开文件或**读到一半失败**返回 -1（errno 保留读错值）。
+   被信号打断的 read 在内部重试，不向上报——只有非暂态读错才算「这份表不完整」。
    收敛动机：`/proc/<pid>/mountinfo` 是 seq_file，每次 read 都从挂载表头部重放，
    所以读缓冲与逐行开销直接决定耗时；收敛前 4 处各写一份读取循环（行缓冲
    512/2048/4096 不一、有的用 sscanf 有的用 strstr 子串判定），长 overlay 行会
