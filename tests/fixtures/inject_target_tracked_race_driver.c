@@ -107,16 +107,21 @@ int perform_app_restore(const char* pkg, int pid, uid_t uid) {
     return 0;
 }
 
+static int g_bind_calls; /* 清理路径真的发了 bind 才算重建 */
+static int g_mounted_rc; /* ns_is_mounted 的统一返回：0 未挂载 / 1 已挂载 / -1 未知 */
+
 int ns_bind_mount(int pid, const char* source, const char* target) {
     (void)pid;
     (void)source;
     (void)target;
+    g_bind_calls++;
     return 0;
 }
 int ns_bind_mount_cross(int pid, const char* source, const char* target) {
     (void)pid;
     (void)source;
     (void)target;
+    g_bind_calls++;
     return 0;
 }
 int ns_find_family_root(int pid, uid_t app_uid, char* out, size_t outsz) {
@@ -130,7 +135,7 @@ int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) 
     (void)pid;
     (void)target_mount;
     (void)match_fs_name;
-    return 0;
+    return g_mounted_rc;
 }
 int ns_umount_recursive(int pid, const char* target) {
     (void)pid;
@@ -299,6 +304,22 @@ static void case_no_race(void) {
        "对照：无并发变更时 remount 不丢节点", "有节点被误删");
 }
 
+/* E. 清理应用挂载时目标状态未知（mountinfo 读不出来）：一个 bind 都不许发。
+   未知被当成"没挂载"就会往活着的视图上再 bind 一层族根，视图被埋、规则失效。 */
+static void case_cleanup_unknown(void) {
+    g_mounted_rc = -1;
+    g_bind_calls = 0;
+    cleanup_app_mounts(PID_A, "/storage/emulated/0", "/mnt/nsp_backup/app", (uid_t)10234);
+    ck(g_bind_calls == 0, "目标状态未知时清理不重建挂载", "在未知状态上 bind 了视图");
+
+    /* 对照：确定"没挂载"时仍要重建，否则这条用例可以靠"什么都不做"通过 */
+    g_mounted_rc = 0;
+    g_bind_calls = 0;
+    cleanup_app_mounts(PID_A, "/storage/emulated/0", "", (uid_t)10234);
+    ck(g_bind_calls > 0, "对照：确定未挂载时清理仍重建系统视图", "确定态下反而不动手");
+    g_mounted_rc = 0;
+}
+
 int main(void) {
     /* 无缓冲：驱动被超时杀掉时也要能看清挂在哪一步（重定向到文件时
        默认全缓冲会把已打印的 PASS 行一起丢掉） */
@@ -307,6 +328,7 @@ int main(void) {
     case_remount();
     case_force_recover();
     case_no_race();
+    case_cleanup_unknown();
     printf("%s\n", g_fail ? "RESULT FAIL" : "RESULT OK");
     return g_fail;
 }

@@ -614,7 +614,12 @@ void cleanup_app_mounts(int pid, const char* target_path, const char* backup_pat
         ns_bind_mount(pid, backup_path, target_path);
         ns_umount_recursive(pid, backup_path);
     }
-    if (ns_is_mounted(pid, target_path, nullptr) <= 0) {
+    /* 目标状态未知（mountinfo 读不出来）时不重建：此时"看起来没挂"可能只是看不到，
+       往活着的视图上再 bind 一层族根会把它埋掉，规则随之失效。保持原状，等下一轮。 */
+    const int tgt_state = ns_is_mounted(pid, target_path, nullptr);
+    if (tgt_state < 0) {
+        LOG_DBG("应用清理: 目标挂载状态未知，保持原状不重建 (%s)", target_path);
+    } else if (tgt_state == 0) {
         /* 首选同 ns 族根重建：目标的系统视图就是族根的传播副本
            （/storage/emulated ← rbind /mnt/user/<uid>/emulated），族根在应用
            ns 内始终存活，直接 MS_REC bind 即可，完全不涉及跨 ns */
@@ -626,7 +631,7 @@ void cleanup_app_mounts(int pid, const char* target_path, const char* backup_pat
             LOG_DBG("应用清理: 应用 ns 内无 uid %u 对应族根(rc=%d)，走跨 ns 兜底重建",
                     (unsigned)uid, fr);
         }
-        if (ns_is_mounted(pid, target_path, nullptr) <= 0) {
+        if (ns_is_mounted(pid, target_path, nullptr) == 0) {
             /* 兜底：应用 ns 内无可用族根（异常态）→ 拉 init 视图。mount(2) 源
                穿越被内核拒绝（EINVAL），须走 open_tree+move_mount */
             char init_src[256];
