@@ -637,16 +637,20 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
     char* iobuf = malloc(1u << 18);
     if (iobuf) setvbuf(fp, iobuf, _IOFBF, 1u << 18);
     int count = 0;
+    int read_err = 0; /* 非 0 = 没读完：结论未知，绝不冒充完整挂载表 */
     char line[4096];
     for (;;) {
         if (!fgets(line, sizeof line, fp)) {
             /* 读失败与读到末尾必须分开：把「只读到半张表」当成「表里没有」，
-               上层就会在活着的视图上再挂一层（routing 绕过）。被信号打断的
-               read 可以接着读，其余错误一律上报给调用方。 */
-            if (ferror(fp) && errno == EINTR) {
-                clearerr(fp);
-                continue;
-            }
+               上层就会在活着的视图上再挂一层（路由规则随即失效）。
+               EINTR 同样算失败、不重试：stdio 在 read 出错时已经把攒下的半行
+               丢掉了，重试只能从下一行的中间续读，会静默漏掉一条记录还回报
+               「读完了」——挂载表判断最怕的就是这种"看起来成功"的残缺。
+               调用方拿到 -1 会保持原状，下一轮再看。errno 在出错这一刻就地保存：
+               fclose 等后续调用会覆盖它，而 ferror 置位却没写 errno 时容易拿到
+               上一次的残留值。 */
+            if (!ferror(fp)) break;
+            read_err = errno ? errno : EIO;
             break;
         }
         /* 超长行（填满缓冲且没遇换行）：整行丢弃并吃掉残段，绝不把一行裂成两条
@@ -688,8 +692,7 @@ int nsp_mountinfo_scan_file(const char* path, const char* const* prefixes, int n
         count++;
         if (cb(&ln, ctx) != 0) break;
     }
-    /* 早退（回调说不用看了）时 ferror 未置位，不会误报；只有真的读错才收场。 */
-    const int read_err = ferror(fp) ? (errno ? errno : EIO) : 0;
+    /* 早退（回调说不用看了）时不进错误分支，不会误报。 */
     fclose(fp);
     free(iobuf);
     if (out_stats) *out_stats = st;

@@ -59,8 +59,8 @@ def section_a(exe, work):
         if " ok=0 " in ln:
             print("❌", ln)
             fails += 1
-    if len(cases) < 19:
-        print("❌ A0 只看到 %d 个用例（期望 19）" % len(cases))
+    if len(cases) < 20:
+        print("❌ A0 只看到 %d 个用例（期望 20）" % len(cases))
         fails += 1
     if proc.returncode != 0:
         print("❌ 驱动退出码 %d" % proc.returncode)
