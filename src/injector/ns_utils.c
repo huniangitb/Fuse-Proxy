@@ -707,11 +707,18 @@ struct CombinedMountArgs {
    一个普通空目录，bind 照样"成功"但视图全空）、挂载后校验**目标**（必须真的变成
    FUSE 视图，否则立即回滚，绝不把"挂载成功但空"的状态留给应用）、以及稳态对账的
    族根快查（族根与源都必须还是 FUSE 视图）。 */
-bool ns_path_is_fuse_mount(const char* path) {
+int ns_path_fs_probe(const char* path, int* err_out) {
+    if (err_out) *err_out = 0;
     struct statfs sfs;
-    if (statfs(path, &sfs) != 0) return false;
-    return (unsigned long)sfs.f_type == (unsigned long)FUSE_SUPER_MAGIC;
+    if (statfs(path, &sfs) != 0) {
+        const int err = errno;
+        if (err_out) *err_out = err;
+        return NS_FS_PROBE_FAILED;
+    }
+    return (unsigned long)sfs.f_type == (unsigned long)FUSE_SUPER_MAGIC ? NS_FS_FUSE : NS_FS_NONFUSE;
 }
+
+bool ns_path_is_fuse_mount(const char* path) { return ns_path_fs_probe(path, nullptr) == NS_FS_FUSE; }
 
 /* 合并挂载失败/校验失败后的唯一回滚出口：用应用 ns 内始终存活的族根（
    /mnt/{user,androidwritable,installer}/<uid>/emulated）重新 bind 出原生视图。
@@ -854,9 +861,28 @@ static int do_combined_mount(void* raw_args) {
     /* 源预检（必须在任何卸载之前）：源要是本命名空间内真实的 FUSE 挂载。旧实现
        先卸载目标再 mount，源不可用就把应用的原生存储视图拆成空目录，回滚再失败
        就是"存储整个空了"。这里提前裁决，目标一点不动。 */
-    bool src_is_fuse = ns_path_is_fuse_mount(source);
+    int src_err = 0;
+    const int src_probe = ns_path_fs_probe(source, &src_err);
     SEG_MARK(NSP_SEG_PRE);
-    if (!src_is_fuse) {
+    if (src_probe == NS_FS_PROBE_FAILED) {
+        /* 连类型都读不到：只有暂态 errno（源还没传播，ENOENT/ENOTCONN）才随通道
+           降级。EACCES/EPERM（SELinux 挡住 statfs）、EIO（底层读错）在任何通道上
+           都必须 loud——旧实现只看返回 false，这两类在后台通道上连 error.log 都
+           进不去，真机现场只剩"挂不上"而没有原因。 */
+        if (combined_mount_is_quiet(args) && combined_mount_err_is_transient(src_err)) {
+            LOG_DBG("[%s] 合并挂载暂缓: 源 %s statfs 失败 errno=%d (%s)，保持原生视图", pkg,
+                    source, src_err, strerror(src_err));
+        } else {
+            log_ns_error("[ns_error] [%s] 合并挂载放弃: 源 %s 探测失败 errno=%d (%s)，保持原生视图\n",
+                         pkg, source, src_err, strerror(src_err));
+            log_internal(LOG_ERROR,
+                         "[ns_error] [%s] 合并挂载放弃: 源 %s statfs 探测失败 errno=%d (%s)，"
+                         "保持原生视图",
+                         pkg, source, src_err, strerror(src_err));
+        }
+        return ENODEV;
+    }
+    if (src_probe == NS_FS_NONFUSE) {
         if (combined_mount_is_quiet(args)) {
             /* 后台/就地快试通道：源的传播本来就要等 vold，重试队列会自己再来 */
             LOG_DBG("[%s] 合并挂载暂缓: 源 %s 在本命名空间还不是 FUSE 挂载，保持原生视图", pkg,
@@ -977,19 +1003,35 @@ static int do_combined_mount(void* raw_args) {
     /* 挂载后校验：目标必须真的变成 FUSE 视图。某些 ROM 的 /mnt 传播设置会让源在
        应用 ns 里只是一个普通空目录——bind 照样"成功"，但 /storage/emulated/0 全空。
        这种"挂上了却什么都没有"比挂不上更难排查，故校验失败一律回滚原生视图。 */
-    bool target_is_fuse = ns_path_is_fuse_mount(target);
+    int tgt_err = 0;
+    const int tgt_probe = ns_path_fs_probe(target, &tgt_err);
     SEG_MARK(NSP_SEG_VERIFY);
-    if (!target_is_fuse) {
-        if (combined_mount_is_quiet(args)) {
-            LOG_DBG("[%s] 合并挂载暂缓: %s 未变成 FUSE 视图（源 %s），已回滚原生视图", pkg, target,
-                    source);
+    if (tgt_probe != NS_FS_FUSE) {
+        /* 与源预检同一口径：读不到类型时只有暂态 errno 才随通道降级。EIO/EACCES
+           说明复核本身就没做成，按"视图没建立"处理（照样回滚），但结论必须 loud。 */
+        const bool probe_failed = tgt_probe == NS_FS_PROBE_FAILED;
+        const bool transient = !probe_failed || combined_mount_err_is_transient(tgt_err);
+        if (combined_mount_is_quiet(args) && transient) {
+            if (probe_failed)
+                LOG_DBG("[%s] 暂缓: %s statfs errno=%d，已回滚", pkg, target, tgt_err);
+            else
+                LOG_DBG("[%s] 暂缓: %s 未变成 FUSE 视图，已回滚", pkg, target);
         } else {
-            log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
-                         pkg, target, source);
-            log_internal(LOG_ERROR,
-                         "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
-                         "挂载），回滚原生视图",
-                         pkg, target, source);
+            if (probe_failed) {
+                log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s statfs 探测失败 errno=%d (%s)\n",
+                             pkg, target, tgt_err, strerror(tgt_err));
+                log_internal(LOG_ERROR,
+                             "[ns_error] [%s] 合并挂载校验失败: %s statfs 探测失败 errno=%d (%s)，"
+                             "回滚原生视图",
+                             pkg, target, tgt_err, strerror(tgt_err));
+            } else {
+                log_ns_error("[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE 挂载）\n",
+                             pkg, target, source);
+                log_internal(LOG_ERROR,
+                             "[ns_error] [%s] 合并挂载校验失败: %s 未变成 FUSE 视图（源 %s 在本命名空间不是 FUSE"
+                             "挂载），回滚原生视图",
+                             pkg, target, source);
+            }
         }
         ns_umount_detach(target);
         ns_rollback_to_family_root(pkg, target, args->app_uid, combined_mount_is_quiet(args));
