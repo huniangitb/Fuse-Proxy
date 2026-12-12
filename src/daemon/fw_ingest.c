@@ -51,9 +51,11 @@ static const char* const g_ingest_fail_what[INGEST_FAIL_N] = {"回读写入", "�
 static const char* const g_ingest_fail_class[INGEST_ERR_CLASS_N] = {"空间不足", "权限/只读",
                                                                     "后端不可用", "其它"};
 
-/* rc 两种符号都收：回读路径传 -errno（与返回值一致），改名路径传 errno 本身。 */
+/* rc 两种符号都收：回读路径传 -errno（与返回值一致），改名路径传 errno 本身。
+   取反前先挡住 INT_MIN：后端把失败码当 int 透传时可能给到这个值，-INT_MIN 是
+   signed 溢出（未定义行为），落到"其它"族即可——它不是合法 errno。 */
 static int ingest_err_class(int rc) {
-    const int err = rc < 0 ? -rc : rc;
+    const int err = (rc == INT_MIN) ? INT_MAX : (rc < 0 ? -rc : rc);
     switch (err) {
         case ENOSPC:
         case EDQUOT:
