@@ -200,6 +200,28 @@ def main():
           "pthread_mutex_lock(&g_ingest_fail_mu)" in fail_body and
           "pthread_mutex_unlock(&g_ingest_fail_mu)" in fail_body,
           "并发下 last 被回退（限频失效）且 suppressed 丢更新（折叠条数少报）")
+    # 闸门按「操作 × errno 类别」二维分槽：旧实现只按操作分槽，先到的哪一类
+    # （例如本地 ENOSPC）就把 5 分钟静默窗口盖在其它类（后端 ENOTCONN）上，
+    # 两类故障互相吞日志，另一端在现场什么都不留。
+    check("E4 闸门按「操作 × errno 类别」分槽（同类折叠、跨类不互吞）",
+          "static NspLogGate g_ingest_fail_gate[INGEST_FAIL_N][INGEST_ERR_CLASS_N];" in fi and
+          "nsp_log_gate(&g_ingest_fail_gate[kind][cls]" in fail_body and
+          "const int cls = ingest_err_class(rc);" in fail_body,
+          "仍是一维闸门（不同 errno 的故障互相吞日志）")
+    cls_body = func_body(fi, "static int ingest_err_class(int rc) {")
+    check("E5 errno 分类覆盖空间/权限/后端三族",
+          "case ENOSPC:" in cls_body and "case EDQUOT:" in cls_body and
+          "case EFBIG:" in cls_body and "return INGEST_ERR_SPACE;" in cls_body and
+          "case EACCES:" in cls_body and "case EPERM:" in cls_body and
+          "case EROFS:" in cls_body and "return INGEST_ERR_ACCESS;" in cls_body and
+          "case ENOTCONN:" in cls_body and "return INGEST_ERR_BACKEND;" in cls_body,
+          "分类缺一类（该族故障会并进别的槽）")
+    check("E6 未分类 errno 落到独占槽（不并进上面三族）",
+          "default:" in cls_body and "return INGEST_ERR_OTHER;" in cls_body,
+          "未知 errno 被并进已分类槽位，会顶掉那一族的窗口")
+    check("E7 日志正文标出错误类别（折叠计数按类可读）",
+          "g_ingest_fail_class[cls]" in fail_body,
+          "折叠计数看不出属于哪一类故障")
 
     print("── F. 对端可控输入与每进程恒定的日志（ipc_server.c）──")
     check("F1 非法 pid 拒绝经闸门（内容由对端决定）",
