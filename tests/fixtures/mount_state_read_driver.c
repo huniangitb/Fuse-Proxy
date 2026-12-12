@@ -74,7 +74,9 @@ static void mi_add_ids(int id, int parent, const char* dev, const char* mount_po
 
 static void mi_add_fs(const char* dev, const char* mount_point, const char* fstype,
                        const char* source) {
-    mi_add_ids(600, 599, dev, mount_point, fstype, source);
+    /* 兄弟挂载各有自己的 mount id，父挂载同一；批量喂表时不能复用同一个 id */
+    static int next_id = 600;
+    mi_add_ids(next_id++, 599, dev, mount_point, fstype, source);
 }
 static void mi_add(const char* dev, const char* mount_point) {
     mi_add_fs(dev, mount_point, "fuse", "fuse_daemon");
@@ -425,6 +427,38 @@ int main(void) {
              st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
     check("E6_native_mount_above_view_wins", ok && st.target_is_mounted && !st.target_has_fuse,
           detail);
+
+    /* E7：同一路径上两支互不为祖先的挂载（另有一层来自别处）。谁在上面取决于
+       本路径之外的挂载树，同路径这几行证明不了，结论必须是**未知**：返回 false
+       让调用方保持原状。猜错方向会拆掉活着的视图，比过期视图更难收拾。 */
+    mi_reset();
+    mi_add_ids(701, 661, "0:364", TARGET, "tmpfs", "tmpfs");
+    mi_add_ids(702, 662, "0:999", TARGET, "fuse.fuse_daemon", "fuse_daemon");
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E7_two_independent_stacks_report_unknown", !ok, detail);
+
+    /* E8：父链成环（同一行的 parent 指向另一行、反之亦然）——没有基点就没有层序 */
+    mi_reset();
+    mi_add_ids(801, 802, "0:364", TARGET, "tmpfs", "tmpfs");
+    mi_add_ids(802, 801, "0:999", TARGET, "fuse.fuse_daemon", "fuse_daemon");
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E8_cyclic_parent_chain_reports_unknown", !ok, detail);
+
+    /* E9：同一路径叠了 9 层（超过候选栈上限）。不解析也不能冒充「末行就是最上层」：
+       判别性在于旧实现照样返回 true 并按末行取标志。 */
+    mi_reset();
+    mi_add_ids(900, 700, "0:364", TARGET, "tmpfs", "tmpfs");
+    for (int i = 1; i <= 8; i++)
+        mi_add_ids(900 + i, (i == 1 ? 900 : 900 + i - 1), "0:999", TARGET, "fuse.fuse_daemon",
+                   "fuse_daemon");
+    ok = read_mount_state((int)getpid(), TARGET, "", &st);
+    snprintf(detail, sizeof detail, "ok=%d mounted=%d ours=%d", ok ? 1 : 0,
+             st.target_is_mounted ? 1 : 0, st.target_has_fuse ? 1 : 0);
+    check("E9_deep_stack_reports_unknown", !ok, detail);
 
     printf(g_fail == 0 ? "===== mount state read driver: all cases passed =====\n"
                        : "===== mount state read driver: %d case(s) failed =====\n",
