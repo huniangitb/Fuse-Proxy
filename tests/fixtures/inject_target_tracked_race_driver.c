@@ -109,6 +109,9 @@ int perform_app_restore(const char* pkg, int pid, uid_t uid) {
 
 static int g_bind_calls; /* 清理路径真的发了 bind 才算重建 */
 static int g_mounted_rc; /* ns_is_mounted 的统一返回：0 未挂载 / 1 已挂载 / -1 未知 */
+#define RC_UNSET 0x7fffffff
+static int g_target_rc = RC_UNSET; /* 只覆盖目标路径的返回，未设置时用 g_mounted_rc */
+static int g_backup_rc = RC_UNSET; /* 只覆盖备份路径的返回 */
 
 int ns_bind_mount(int pid, const char* source, const char* target) {
     (void)pid;
@@ -133,8 +136,14 @@ int ns_find_family_root(int pid, uid_t app_uid, char* out, size_t outsz) {
 }
 int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) {
     (void)pid;
-    (void)target_mount;
     (void)match_fs_name;
+    /* 目标与备份的结论可以来自不同次读取：真实扫描是逐行读的，中途被挂载表
+       改动切开时，备份看得见、目标却读不出来。 */
+    if (target_mount) {
+        const bool is_backup = strstr(target_mount, "nsp_backup") != nullptr;
+        if (is_backup && g_backup_rc != RC_UNSET) return g_backup_rc;
+        if (!is_backup && g_target_rc != RC_UNSET) return g_target_rc;
+    }
     return g_mounted_rc;
 }
 int ns_umount_recursive(int pid, const char* target) {
@@ -318,6 +327,17 @@ static void case_cleanup_unknown(void) {
     cleanup_app_mounts(PID_A, "/storage/emulated/0", "", (uid_t)10234);
     ck(g_bind_calls > 0, "对照：确定未挂载时清理仍重建系统视图", "确定态下反而不动手");
     g_mounted_rc = 0;
+
+    /* 目标读不出来、备份却看得见：未知结论必须挡在备份回绑之前。真实扫描是逐行
+       读的，这两条结论可以来自不同次读取。判别性：先回绑再判未知的实现会在这
+       里发一次 bind + 一次卸载，然后才"发现"目标状态未知。 */
+    g_target_rc = -1;
+    g_backup_rc = 1;
+    g_bind_calls = 0;
+    cleanup_app_mounts(PID_A, "/storage/emulated/0", "/mnt/nsp_backup/app", (uid_t)10234);
+    ck(g_bind_calls == 0, "目标状态未知时备份回绑也要让路", "未知态下先回绑了备份");
+    g_target_rc = RC_UNSET;
+    g_backup_rc = RC_UNSET;
 }
 
 int main(void) {
