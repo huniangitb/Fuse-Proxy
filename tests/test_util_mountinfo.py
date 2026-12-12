@@ -59,8 +59,8 @@ def section_a(exe, work):
         if " ok=0 " in ln:
             print("❌", ln)
             fails += 1
-    if len(cases) < 20:
-        print("❌ A0 只看到 %d 个用例（期望 20）" % len(cases))
+    if len(cases) < 21:
+        print("❌ A0 只看到 %d 个用例（期望 21）" % len(cases))
         fails += 1
     if proc.returncode != 0:
         print("❌ 驱动退出码 %d" % proc.returncode)
@@ -85,6 +85,11 @@ def section_b():
         fails += 1
     if re.search(r"fopen\(\s*path\s*,\s*\"re\"\s*\)", body):
         print("❌ B2 ns_is_mounted 仍自带 fopen(mountinfo) 循环")
+        fails += 1
+    # 目标那条记录超长被整行丢弃时扫描是"成功"的，表里却没有它——那是看不见，
+    # 不是没挂。判别性：只判扫描返回码的实现拿不到 truncated，会把该路径当未挂载。
+    if "st.truncated" not in body:
+        print("❌ B2b ns_is_mounted 把超长行丢弃后的缺席当成确定没挂")
         fails += 1
 
     log_ctl = strip_comments(LOG_CTL.read_text(encoding="utf-8"))

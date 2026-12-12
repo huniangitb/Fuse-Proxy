@@ -1390,7 +1390,11 @@ int ns_is_mounted(int pid, const char* target_mount, const char* match_fs_name) 
     const char* prefixes[1] = {target_mount};
     /* 读取循环与字段解析走 nsp_util 的唯一实现：收敛前这里有自己的一份
        fgets(line[2048]) + sscanf，行缓冲与 ns_mountinfo.c 的 4096 不一致。 */
-    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c, nullptr) < 0) return -1;
+    NspMountStats st;
+    if (nsp_mountinfo_scan(pid, prefixes, 1, is_mounted_cb, &c, &st) < 0) return -1;
+    /* 目标那条记录超长被整行丢弃时，扫描是"成功"的，但表里就是没有它——那是
+       看不见，不是没挂。上层据此重建会把活着的视图埋掉，所以按未知回报。 */
+    if (st.truncated) return -1;
     return c.found ? 1 : 0;
 }
 /* 核心优化：异步合并挂载完成后，用于回收父进程内存的全局回调 */
