@@ -75,9 +75,7 @@ python3 tests/run.py --all --strict    # 全量验收：跳过项计为失败
 scripts/acceptance.sh                 # 完整验收门（构建 + 全量测试 + 文档一致性 + 报告）
 ```
 
-前置：GNU 产物 `build_gnu/`、`fusermount3`、`/dev/fuse`、Python `sqlite3`；`tests/test_ftp.py` 另需本机 vsftpd 匿名服务。
-
-分层说明、套件映射表、退出码约定与环境坑见 [docs/testing.md](docs/testing.md)。
+测试前置、分层说明、套件映射表、退出码约定与环境坑见 [docs/testing.md](docs/testing.md)。
 
 ## 结构
 

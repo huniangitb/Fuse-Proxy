@@ -37,3 +37,15 @@ reports/
 # 设备端验证产物（本机生成，不入库）
 device-verify/dist/
 device-verify/build/.gen/
+
+# module-template 打包期注入的编译产物与配置（静态骨架见 git ls-files）
+module-template/bin/fuse_daemon
+module-template/bin/injector
+module-template/bin/log_ctl
+module-template/bin/log_monitor
+module-template/bin/rule_server
+module-template/bin/modules/*/*.so
+module-template/bin/modules/*/*.rules
+module-template/conf/*.conf
+module-template/conf/modules/
+module-template/zygisk/*.so

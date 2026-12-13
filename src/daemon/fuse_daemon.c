@@ -2601,27 +2601,34 @@ static int vfs_rename(const char* from, const char* to, unsigned int flags) {
                 p_to);
         return -ferr;
     }
-    /* 无 flags：走普通 rename + 跨设备(EXDEV)回退。strdup 须判 NULL（§A3） */
-    char* p_to_dup = strdup(p_to);
-    if (!p_to_dup) return -ENOMEM;
-    char* p_to_dir = dirname(p_to_dup);
-    /* 目标父目录补建走守卫出口：永不创建存储根一级条目（见 common.h） */
-    int mkdir_res = common_mkdir_within_storage(p_to_dir, 0775);
-    int mkdir_err = mkdir_res != 0 ? errno : 0;
-    free(p_to_dup); /* p_to_dir 随之失效：此后只许用 p_to 打日志 */
-    if (mkdir_res != 0) {
-        if (mkdir_err == 0) mkdir_err = EIO;
-        LOG_ERR("重命名创建目标父目录失败: %s (errno=%d)", p_to, mkdir_err);
-        return -mkdir_err; /* 旧实现 free 后用 p_to_dir 打日志（UAF）且取残留 errno */
+    /* 无 flags：先尝试直接 rename，仅 ENOENT 时再走守卫补建父目录并重试一次。
+       若无条件补父，目标位于存储根一级目录（如 /0/a -> /0/b，父为 /data/media/0）时
+       common_mkdir_within_storage 会因禁止创建一级条目而返回 ENOENT，导致 /sdcard 顶层改名失败。 */
+    int ren_rc = rename(p_from, p_to);
+    int err = ren_rc == 0 ? 0 : errno;
+    if (ren_rc != 0 && err == ENOENT) {
+        char* p_to_dup = strdup(p_to);
+        if (!p_to_dup) return -ENOMEM;
+        char* p_to_dir = dirname(p_to_dup);
+        int mkdir_res = common_mkdir_within_storage(p_to_dir, 0775);
+        int mkdir_err = mkdir_res != 0 ? errno : 0;
+        free(p_to_dup); /* p_to_dir 随之失效：此后只许用 p_to 打日志 */
+        if (mkdir_res != 0) {
+            if (mkdir_err == 0) mkdir_err = EIO;
+            LOG_ERR("重命名创建目标父目录失败: %s (errno=%d:%s)", p_to, mkdir_err,
+                    strerror(mkdir_err));
+            return -mkdir_err;
+        }
+        ren_rc = rename(p_from, p_to);
+        err = ren_rc == 0 ? 0 : errno;
     }
-    if (rename(p_from, p_to) == 0) {
+    if (ren_rc == 0) {
         /* 跨树搬移（应用私有树 -> /sdcard）落位后重挂属性：rename 不产生新条目，
            否则条目带着来源树的属主与 0600 落地，共享存储里除写入者谁也打不开 */
         nsp_rehome_moved_entry(p_to);
         vfs_rename_event(from, to, ctx->uid, ctx->pid);
         return 0;
     }
-    int err = errno;
     if (err == EXDEV) {
         struct stat st;
         if (lstat(p_from, &st) != 0) return -errno;
@@ -3728,18 +3735,22 @@ int main(int argc, char* argv[]) {
         LOG_ERR("FUSE: 缺少挂载点");
         fmain_rc = 2;
     } else if ((f = fuse_new(&fa, &vfs_ops, sizeof(struct fuse_operations), nullptr)) == NULL) {
-        LOG_ERR("FUSE 会话创建失败（fuse_new）");
+        LOG_ERR("FUSE 会话创建失败（fuse_new）: mountpoint=%s root=%s errno=%d(%s)",
+                fopts.mountpoint, g_real_root, errno, strerror(errno));
         fmain_rc = 3;
     } else if (fuse_mount(f, fopts.mountpoint) != 0) {
-        LOG_ERR("FUSE 挂载失败: %s", fopts.mountpoint);
+        LOG_ERR("FUSE 挂载失败: mountpoint=%s root=%s errno=%d(%s)", fopts.mountpoint, g_real_root,
+                errno, strerror(errno));
         fmain_rc = 4;
     } else if (fuse_daemonize(fopts.foreground) != 0) {
-        LOG_ERR("FUSE 后台化失败");
+        LOG_ERR("FUSE 后台化失败: mountpoint=%s errno=%d(%s)", fopts.mountpoint, errno,
+                strerror(errno));
         fmain_rc = 5;
     } else {
         struct fuse_session* se = fuse_get_session(f);
         if (fuse_set_signal_handlers(se) != 0) {
-            LOG_ERR("FUSE 信号处理器安装失败");
+            LOG_ERR("FUSE 信号处理器安装失败: mountpoint=%s errno=%d(%s)", fopts.mountpoint, errno,
+                    strerror(errno));
             fmain_rc = 6;
         } else {
             /* 关键：libfuse 刚接管故障信号（SIGSEGV/SIGBUS/SIGFPE/SIGILL/

@@ -112,7 +112,7 @@ static void sys_pkg_save_file(const SysPkgTable* table) {
     snprintf(tmp, sizeof tmp, "%s.tmp", path);
     FILE* fp = fopen(tmp, "w");
     if (!fp) {
-        LOG_WRN("sys_pkgs.cache 落盘失败: %s", tmp);
+        LOG_WRN("sys_pkgs.cache 落盘失败: path=%s errno=%d(%s)", tmp, errno, strerror(errno));
         return;
     }
     for (int i = 0; i < SYS_PKG_HASH_SIZE; i++) {
@@ -126,7 +126,8 @@ static void sys_pkg_save_file(const SysPkgTable* table) {
         return;
     }
     if (rename(tmp, path) != 0) {
-        LOG_WRN("sys_pkgs.cache 原子换入失败");
+        LOG_WRN("sys_pkgs.cache 原子换入失败: %s -> %s errno=%d(%s)", tmp, path, errno,
+                strerror(errno));
         unlink(tmp);
     }
 }

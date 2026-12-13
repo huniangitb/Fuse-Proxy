@@ -38,7 +38,6 @@
 #define ERROR_LOG_PATH       LOG_DIR "/error.log"
 #define INJECTOR_CONFIG_PATH CONFIG_DIR "/injector.conf"
 #define MONITOR_IGNORE_PATH  CONFIG_DIR "/monitor_ignore.conf"
-#define APP_RULES_DIR        CONFIG_DIR "/" NSP_APP_RULES_DIRNAME
 /* 运行期注入方法（v1|v2|v3）：存在时 SIGHUP 即按它切换，缺失/非法保持当前值 */
 #define INJECT_METHOD_PATH   CONFIG_DIR "/inject_method"
 /* 热插拔模块目录：模块 = 一个子目录，内含 <name>.so（规则/后端模块）与可选配置 */
@@ -52,7 +51,6 @@
 #define BACKUP_DIR   "/var/fuse-proxy/backup"
 #define MODULES_ROOT "/etc/fuse-proxy/modules"
 #endif
-#define REAL_STORAGE_PATH       STORAGE_BASE
 #define LOG_SOCKET_NAME         "nsp_log_socket"
 #define IPC_SOCKET_NAME         "nsp_ipc_socket"
 #define CONFIG_BROADCAST_SOCKET "nsp_config_broadcast"

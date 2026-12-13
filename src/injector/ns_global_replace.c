@@ -21,6 +21,7 @@
 #include <errno.h>
 #include <sys/mount.h>
 #include <sys/stat.h>
+#include <sys/vfs.h>
 
 /* ================= 全局替换式挂载方案（注入方法 v2/v3，卸载优先） =================
  * 对应 scripts/global.sh 的 replace/restore/status，injector 内建实现。
@@ -592,6 +593,15 @@ static int do_global_replace(void* raw) {
             LOG_ERR("全局替换: bind %s -> %s 失败: %s", fuse_src, root, strerror(errno));
             goto replace_failed;
         }
+        /* 先置 MS_PRIVATE 脱离 fuse_src 的 peer group，再置 MS_SHARED 独立建组：
+           防止 fuse_src 后续卸载/重启时通过同组传播连带清空族根与 /storage/emulated */
+        if (mount(nullptr, root, nullptr, MS_PRIVATE, nullptr) != 0) {
+            log_ns_error("[global_replace] MS_PRIVATE %s failed errno=%d (%s)\n", root, errno,
+                         strerror(errno));
+            LOG_ERR("全局替换: 置 MS_PRIVATE %s 失败: %s（无法脱离源传播组，替换视为失败）", root,
+                    strerror(errno));
+            goto replace_failed;
+        }
         if (mount(nullptr, root, nullptr, MS_SHARED, nullptr) != 0) {
             log_ns_error("[global_replace] MS_SHARED %s failed errno=%d (%s)\n", root, errno,
                          strerror(errno));
@@ -1052,7 +1062,21 @@ int ns_global_status(int mnt_ns_pid, const char* fuse_src) {
            不再用 fstype 兜底（陈旧 bind 同样带 fuse_daemon 字样） */
         if (strcmp(c.root_dev[i], c.src_dev) == 0) replaced++;
     }
-    if (replaced == c.total) return NSP_GLOBAL_STATUS_REPLACED;
+    if (replaced == c.total) {
+        /* 活性复核：快查失败回落到此路径时，挂载表 dev 相等但 FUSE 会话可能已死（ENOTCONN 等），
+           不得把死视图误判为 REPLACED 导致对账永久停摆。仅对明确的 FUSE 失活 errno 降为 UNKNOWN，
+           避免影响无真实挂载点的测试环境。 */
+        char src_probe[PATH_MAX];
+        int pn = snprintf(src_probe, sizeof src_probe, "/proc/%d/root%s", mnt_ns_pid, fuse_src);
+        if (pn > 0 && (size_t)pn < sizeof src_probe) {
+            struct statfs sf;
+            if (statfs(src_probe, &sf) != 0 &&
+                (errno == ENOTCONN || errno == ECONNREFUSED || errno == ESTALE || errno == EIO)) {
+                return NSP_GLOBAL_STATUS_UNKNOWN;
+            }
+        }
+        return NSP_GLOBAL_STATUS_REPLACED;
+    }
     if (replaced == 0) return NSP_GLOBAL_STATUS_NORMAL;
     return NSP_GLOBAL_STATUS_MIXED;
 }

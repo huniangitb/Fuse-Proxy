@@ -1468,7 +1468,12 @@ static void view_scan_one_module_conf(ViewAcc* va, const char* mod_name) {
     view_push(va, NSP_CFG_REC_MODULE_FILE, 0, -1, 0, path, nullptr, mod_name);
     int base = va->count; /* 标记之后的记录起点：超长时整段撤回到这里 */
     FILE* fp = fopen(path, "r");
-    if (!fp) return;
+    if (!fp) {
+        if (errno != ENOENT)
+            LOG_WRN("无法打开模块配置文件: module=%s path=%s errno=%d(%s)", mod_name, path, errno,
+                    strerror(errno));
+        return;
+    }
     char* line = nullptr;
     size_t line_cap = 0;
     int line_num = 0;

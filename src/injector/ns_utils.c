@@ -346,36 +346,63 @@ static int do_bind_mount(void* raw_args) {
     struct MountArgs* args = (struct MountArgs*)raw_args;
     if (access(args->src, F_OK) != 0) return errno;
     struct stat st;
-    if (stat(args->target, &st) != 0) mkdir(args->target, 0755);
+    if (stat(args->target, &st) != 0) {
+        if (mkdir(args->target, 0755) != 0 && errno != EEXIST) {
+            int err = errno;
+            log_ns_error("[bind_mount] mkdir %s failed errno=%d (%s)\n", args->target, err,
+                         strerror(err));
+            return err;
+        }
+    }
     if (mount(args->src, args->target, nullptr, MS_BIND | MS_REC, nullptr) != 0) return errno;
     return 0;
 }
 /* mountinfo 扫描的唯一实现已移至 src/injector/ns_mountinfo.c（C7 收口）：
    ns_scan_mountinfo / ns_collect_mounts_under_pid，声明见 ns_global_replace.h。 */
 
+static int umount_detach_retry(const char* path, const char* tag) {
+    int last_err = 0;
+    for (int t = 0; t < 8; t++) {
+        if (umount2(path, MNT_DETACH) == 0) return 0;
+        last_err = errno;
+        if (last_err == EINVAL || last_err == ENOENT) return 0;
+    }
+    log_ns_error("[%s] umount2(%s) failed after 8 tries errno=%d (%s)\n", tag, path, last_err,
+                 strerror(last_err));
+    return last_err ? last_err : EIO;
+}
+
 static int do_umount_recursive(void* raw_args) {
     const char* target = (const char*)raw_args;
     char mounts[128][NS_MOUNT_PATH_MAX];
     int count = ns_collect_mounts_under_pid(getpid(), target, mounts, 128, "递归卸载");
-    for (int i = count - 1; i >= 0; i--)
-        for (int t = 0; t < 8; t++)
-            if (umount2(mounts[i], MNT_DETACH) == 0) break;
-    for (int t = 0; t < 8; t++)
-        if (umount2(target, MNT_DETACH) == 0) break;
-    return 0;
+    int first_err = 0;
+    for (int i = count - 1; i >= 0; i--) {
+        int rc = umount_detach_retry(mounts[i], "umount_recursive");
+        if (rc != 0 && first_err == 0) first_err = rc;
+    }
+    int rc = umount_detach_retry(target, "umount_recursive");
+    if (rc != 0 && first_err == 0) first_err = rc;
+    return first_err;
 }
 static int do_umount_and_rmdir(void* raw_args) {
     const char* target = (const char*)raw_args;
     char mounts[64][NS_MOUNT_PATH_MAX];
     int count = ns_collect_mounts_under_pid(getpid(), target, mounts, 64, "卸载并删除");
-    for (int i = count - 1; i >= 0; i--)
-        for (int t = 0; t < 8; t++)
-            if (umount2(mounts[i], MNT_DETACH) == 0) break;
-    for (int t = 0; t < 8; t++) {
-        if (umount2(target, MNT_DETACH) == 0) break;
+    int first_err = 0;
+    for (int i = count - 1; i >= 0; i--) {
+        int rc = umount_detach_retry(mounts[i], "umount_rmdir");
+        if (rc != 0 && first_err == 0) first_err = rc;
     }
-    rmdir(target);
-    return 0;
+    int rc = umount_detach_retry(target, "umount_rmdir");
+    if (rc != 0 && first_err == 0) first_err = rc;
+    if (first_err == 0 && rmdir(target) != 0 && errno != ENOENT) {
+        int err = errno;
+        log_ns_error("[umount_rmdir] rmdir(%s) failed errno=%d (%s)\n", target, err,
+                     strerror(err));
+        return err;
+    }
+    return first_err;
 }
 
 /*

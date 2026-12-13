@@ -53,7 +53,7 @@ static inline bool inject_restore_nontarget(void) {
 
 const char* get_active_mnt_src(void);
 const char* get_media_mnt_src(void);
-void notify_fuses(int sig);
+
 
 /* 核心暴露：非阻塞异步控制接口 */
 void register_fuse_ready_pipe(int fd, void* ctx);

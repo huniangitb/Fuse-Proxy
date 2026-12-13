@@ -394,12 +394,7 @@ const char* get_media_mnt_src() {
     return g_media_fuse.mnt_path;
 }
 
-void notify_fuses(int sig) {
-    if (g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, sig) != 0 && errno != ESRCH)
-        LOG_ERR("通知全局 FUSE 失败");
-    if (g_media_fuse.fuse_pid > 0 && kill(g_media_fuse.fuse_pid, sig) != 0 && errno != ESRCH)
-        LOG_ERR("通知媒体 FUSE 失败");
-}
+
 
 /* 建监听并挂到 epoll。返回是否**全部**成功；失败 loud 告警（此前静默吞掉
    返回值 → 规则改了不生效且无任何提示）。
@@ -548,8 +543,10 @@ void handle_fuse_ready_event(void* ptr) {
     close(ctx->pipe_fd);
     if (r == 1) {
         LOG_DBG("FUSE 守护进程成功通知就绪，执行共享视图转换");
-        if (ns_make_shared(g_global_fuse.pid, g_global_fuse.mnt_path) != 0) {
-            LOG_ERR("FUSE 共享传播设置失败: make_shared(%s)", g_global_fuse.mnt_path);
+        int msrc = ns_make_shared(g_global_fuse.pid, g_global_fuse.mnt_path);
+        if (msrc != 0) {
+            LOG_ERR("FUSE 共享传播设置失败: pid=%d path=%s rc=%d errno=%d(%s)",
+                    g_global_fuse.pid, g_global_fuse.mnt_path, msrc, errno, strerror(errno));
         } else {
             if (faccessat(g_global_root_fd, g_global_fuse.mnt_path + 1, F_OK, 0) != 0) {
                 LOG_ERR("FUSE 就绪验证失败: stat(%s) → %s", g_global_fuse.mnt_path,
@@ -2382,9 +2379,10 @@ static void apply_inject_method_switch(void) {
     InjectMethod had = g_inject_method;
     if (want == INJECT_METHOD_V1) {
         if (inject_is_global_replace() && g_global_fuse.pid > 0) {
-            if (ns_global_restore_system(g_global_fuse.pid, GLOBAL_BACKUP_ROOT) != 0) {
-                LOG_ERR("注入方法切换 v%d -> v1: 系统视图还原失败，保持 v%d 不变", (int)had,
-                        (int)had);
+            int rrc = ns_global_restore_system(g_global_fuse.pid, GLOBAL_BACKUP_ROOT);
+            if (rrc != 0) {
+                LOG_ERR("注入方法切换 v%d -> v1: 系统视图还原失败(pid=%d rc=%d errno=%d:%s)，保持 v%d 不变",
+                        (int)had, g_global_fuse.pid, rrc, errno, strerror(errno), (int)had);
                 return;
             }
         }
