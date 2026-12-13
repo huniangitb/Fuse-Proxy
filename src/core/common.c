@@ -17,8 +17,6 @@
 #ifdef TARGET_ANDROID
 #include <sys/xattr.h>
 #endif
-#define FALLBACK_ERR_LOG ERROR_LOG_PATH
-
 LogLevel g_min_log_level = LOG_INFO;
 char g_real_root[PATH_MAX] = {0};
 bool g_persist_all_logs = false;
@@ -832,12 +830,17 @@ void log_close(void) {
 }
 
 void log_internal(LogLevel level, const char* format, ...) {
+    /* LOG_DEBUG 不受 g_min_log_level 拦截，统一由 LOG_DBG 宏按 g_debug_enabled 开关控制 */
     if (level < g_min_log_level && level != LOG_DEBUG) return;
     char msg_buf[NSP_LOG_MSG_MAX];
     va_list args;
     va_start(args, format);
-    vsnprintf(msg_buf, sizeof(msg_buf), format, args);
+    int n = vsnprintf(msg_buf, sizeof(msg_buf), format, args);
     va_end(args);
+    if (n >= (int)sizeof(msg_buf)) {
+        static const char trunc[] = "...[truncated]";
+        memcpy(msg_buf + sizeof(msg_buf) - sizeof(trunc), trunc, sizeof(trunc));
+    }
     size_t mlen = strlen(msg_buf);
     while (mlen > 0 && (msg_buf[mlen - 1] == '\n' || msg_buf[mlen - 1] == '\r'))
         msg_buf[--mlen] = '\0';
