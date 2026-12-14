@@ -1988,10 +1988,15 @@ static int spawn_daemon(const char* path, char* const argv[]) {
            父进程因此提前读到 EOF 并把启动失败当成功。先挪到 ≥3 再动手 */
         if (errp[1] <= 2) {
             int moved = fcntl(errp[1], F_DUPFD_CLOEXEC, 3);
-            if (moved >= 0) {
-                close(errp[1]);
-                errp[1] = moved;
+            if (moved < 0) {
+                /* 挪不动就无法保证写端不被 stdio 重定向盖掉：此时父进程只会读到
+                   EOF，而 EOF 在成功路径上同样出现——按启动失败如实报出 errno */
+                int e = errno;
+                (void)!write(errp[1], &e, sizeof e);
+                _exit(127);
             }
+            close(errp[1]);
+            errp[1] = moved;
         }
         setsid();
         pid_t pid2 = fork();
@@ -3841,6 +3846,7 @@ static int run_client(const char* cmd_json) {
     }
     size_t total = 0;
     bool read_failed = false; /* 读出错/扩容失败：手上的内容不完整，不能当响应输出 */
+    int read_errno = 0;       /* 失败原因在 close(sock) 之前存下：close 自己也会改 errno */
     struct pollfd pfd = {.fd = sock, .events = POLLIN};
     for (;;) {
         int pr = poll(&pfd, 1, 3000);
@@ -3856,6 +3862,7 @@ static int run_client(const char* cmd_json) {
             if (!tmp) {
                 /* 扩容失败不是「响应到此为止」：照原样输出就是半截 JSON，
                    脚本会把它当成完整结果解析 */
+                read_errno = ENOMEM;
                 read_failed = true;
                 break;
             }
@@ -3866,6 +3873,7 @@ static int run_client(const char* cmd_json) {
         if (n == 0) break; /* 对端关闭：响应结束 */
         if (n < 0) {
             if (errno == EINTR) continue;
+            read_errno = errno;
             read_failed = true;
             break;
         }
@@ -3874,7 +3882,7 @@ static int run_client(const char* cmd_json) {
     close(sock);
     if (read_failed) {
         /* 内容不完整：报错退出，不输出半截 JSON（脚本会把它当完整结果） */
-        fprintf(stderr, "读取响应失败: %s\n", strerror(errno));
+        fprintf(stderr, "读取响应失败: %s\n", strerror(read_errno));
         free(resp);
         return 1;
     }

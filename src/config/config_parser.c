@@ -1354,6 +1354,10 @@ static void view_scan_main_file(ViewAcc* va, const char* path) {
     fclose(fp);
 }
 
+/* 把视图截回 base 条（实现见模块配置一节）：应用规则文件在枚举后消失时，
+   要连带撤掉已上架的 APP_FILE 标记 */
+static void view_truncate(ViewAcc* va, int base);
+
 /* App-rules* 目录：<pkg>.conf → APP_FILE + 其内行；<pkg>.conf.disabled → APP_DISABLED */
 static void view_scan_app_rules(ViewAcc* va) {
     for (int i = 0; i < g_active_user_count; i++) {
@@ -1388,13 +1392,18 @@ static void view_scan_app_rules(ViewAcc* va) {
                 snprintf(app_conf_path, sizeof(app_conf_path), "%s/%s", app_rules_dir, de->d_name);
                 /* 存在 <pkg>.conf（未被重命名 .disabled）即启用该应用注入，不依赖段头 ON。
                    文件内若含 [pkg] OFF 段头会在后续 SECTION 记录处覆盖为 false */
+                int base = va->count; /* 撤回落点：文件此刻已不在时标记也要撤 */
                 view_push(va, NSP_CFG_REC_APP_FILE, 0, uid, 0, app_conf_path, nullptr, pkg);
                 FILE* afp = fopen(app_conf_path, "r");
                 if (!afp) {
                     /* APP_FILE 已上架（该应用被启用），却读不到内容：发布出去就是
                        「启用了但没有任何规则」，与文件里的真实规则相反 */
                     int open_err = errno;
-                    if (open_err != ENOENT) {
+                    if (open_err == ENOENT) {
+                        /* 枚举到之后被移走/悬空链接：留着 APP_FILE 会让应用被启用
+                           却没有任何规则，等于把它的配置全删 */
+                        view_truncate(va, base);
+                    } else {
                         LOG_ERR("无法打开应用规则文件: %s (%s)", app_conf_path,
                                 strerror(open_err));
                         va->failed = true;
@@ -1454,8 +1463,19 @@ static void view_scan_app_rules(ViewAcc* va) {
                     pkg[len] = '\0';
                     char conf_path[PATH_MAX];
                     snprintf(conf_path, sizeof(conf_path), "%s/%s.conf", app_rules_dir, pkg);
-                    if (access(conf_path, F_OK) != 0)
-                        view_push(va, NSP_CFG_REC_APP_DISABLED, 0, uid, 0, nullptr, nullptr, pkg);
+                    errno = 0;
+                    if (access(conf_path, F_OK) != 0) {
+                        if (errno == ENOENT) {
+                            view_push(va, NSP_CFG_REC_APP_DISABLED, 0, uid, 0, nullptr, nullptr,
+                                      pkg);
+                        } else {
+                            /* 查不出有没有 .conf（EIO/EACCES）：此时记「停用」会把
+                               一个启用中的应用判成停用并触发热卸载 */
+                            LOG_ERR("无法确认应用规则文件是否存在: %s (%s)", conf_path,
+                                    strerror(errno));
+                            va->failed = true;
+                        }
+                    }
                 }
             }
         }

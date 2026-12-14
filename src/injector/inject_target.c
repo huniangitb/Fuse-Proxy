@@ -290,6 +290,18 @@ void all_apps_upsert(int pid, uid_t uid, const char* cmdline) {
    它们是独立进程、各有自己的挂载命名空间，漏掉就等于该进程没挂上。 */
 static bool cmdline_matches_pkg(const char* pkg, const char* cmdline) {
     if (fnmatch(pkg, cmdline, 0) == 0) return true;
+    /* 通配模式要按「去掉 :子进程 后缀的基名」再比一次：com.*.chat 能命中
+       com.example.chat，却命中不了 com.example.chat:worker，而后者是独立进程 */
+    const char* colon = strrchr(cmdline, ':');
+    if (colon) {
+        char base[256];
+        size_t n = (size_t)(colon - cmdline);
+        if (n < sizeof base) {
+            memcpy(base, cmdline, n);
+            base[n] = '\0';
+            if (fnmatch(pkg, base, 0) == 0) return true;
+        }
+    }
     size_t n = strlen(pkg);
     return n > 0 && strncmp(cmdline, pkg, n) == 0 && cmdline[n] == ':';
 }
@@ -793,7 +805,7 @@ void audit_and_remount_specific_apps(ChangedPkg* changed, int count) {
             bool matched = false;
             for (int c = 0; c < count; c++) {
                 if ((changed[c].user_id == -1 || changed[c].user_id == user_id) &&
-                    (fnmatch(changed[c].pkg_name, cmd, 0) == 0)) {
+                    cmdline_matches_pkg(changed[c].pkg_name, cmd)) {
                     matched = true;
                     break;
                 }

@@ -1631,12 +1631,11 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
                            rr.virtual_kind == NSP_VK_TARGET);
         if (!no_backing) {
             log_fuse_err("READDIR", path, err);
-            /* 除 ENOENT 外都是真失败（fd 耗尽、I/O 错误、权限）：返回错误，
-               否则应用会把「一条都没读到」当成空目录继续删/覆盖。 */
-            if (err != ENOENT) {
-                vfs_hash_free(&d.ht);
-                VFS_RETURN(-err);
-            }
+            /* 所有失败都如实返回：普通目录在列举前消失也是失败（应用看到空目录
+               就会当成「里面没东西」继续删/覆盖），只有合成视图的路径可以没有
+               真实底层目录——那一种已在 no_backing 里放行 */
+            vfs_hash_free(&d.ht);
+            VFS_RETURN(-err);
         }
     } else {
         int scan_err = 0;

@@ -298,6 +298,11 @@ static bool recs_identical(const NspCfgRec* a, int an, const NspCfgRec* b, int b
     return true;
 }
 
+/* 非规则产物的轻量刷新（实现见「事件分流」一节）：规则视图读取失败时也要补做，
+   否则同批到达的 uid.map / sys_pkgs.cache 事件被消费掉，却没有任何人刷新它们 */
+static void reload_pkg_only(void);
+static void reload_sys_pkg_only(void);
+
 /* 读出主视图并换入；旧视图与旧过滤视图在推送完成后释放（见 publish）。
    also_nonrule：本批 inotify 事件里还含 uid.map / sys_pkgs.cache（非规则产物）——
    此时即便规则视图逐字未变也不能跳过：那两个全局表仍需刷新（见 C11 分流）。 */
@@ -307,6 +312,12 @@ static bool reload_once(bool also_nonrule) {
     if (config_read_view(g_rules_path, &new_recs, &new_count) < 0) {
         /* 半份视图会顶掉在用的完整配置（规则静默消失），宁可不发布 */
         LOG_ERR("规则视图读取失败，保留当前配置（%d 条）", g_rec_count);
+        /* 同批到达的 uid.map / sys_pkgs.cache 事件已被消费：它们的刷新与规则
+           重解析共用一次事件，这里不补做就再也没人做，两表会一直停在旧值 */
+        if (also_nonrule) {
+            reload_pkg_only();
+            reload_sys_pkg_only();
+        }
         return false;
     }
 

@@ -2290,6 +2290,11 @@ static int ftp_backend_upload(FtpBackendFile* f) {
     pthread_mutex_unlock(&f->f_lock);
 
     if (!have_curl) return -EIO;
+    /* 开推前丢弃「本轮开始前」的脏标记：全量路径从 0 读到 sz，这些改写必然被
+       这一轮读到，留着只会让本轮白推一遍（首轮结束仍判脏 → 再整份 STOR） */
+    pthread_mutex_lock(&f->f_lock);
+    f->dirty_lo = -1;
+    pthread_mutex_unlock(&f->f_lock);
     if (sz == 0) {
         /* 空文件：仍须发一次 STOR 截断（否则 TRUNC 到 0 的远端仍保留旧内容） */
         int r0 = ftp_stream_chunk(f, "", 0, false);
@@ -2317,6 +2322,7 @@ static int ftp_backend_upload(FtpBackendFile* f) {
     int rc = 0;
     off_t off = 0;
     bool first = true; /* 首块 STOR（截断创建），其后 APPE（追加） */
+    bool synced = false; /* 收尾已在轮内完成（判定与置位同临界区） */
     /* 全量路径同样是「读一遍 tmp 再发」：发完之前被原地改写的区段，远端拿到的是
        旧字节，而收尾会把 retransmit 清掉、置 uploaded——改写就此丢失。每轮结束
        复查脏水位，命中就再推一遍（有界，避免持续改写时无限重发） */
@@ -2349,10 +2355,24 @@ static int ftp_backend_upload(FtpBackendFile* f) {
         off += (off_t)got;
     }
     if (rc != 0) break;
+    /* 「无脏区」与「置已同步」必须在同一临界区：判定后放锁、再进收尾加锁，
+       中间落下的等长覆盖会被收尾当成已同步，远端留旧字节却报成功 */
     pthread_mutex_lock(&f->f_lock);
     bool dirty_hit = (f->dirty_lo >= 0 && f->dirty_lo < sz);
     f->dirty_lo = -1; /* 本轮到 sz 为止的改写已在此判出；更远的偏移由下一轮同步处理 */
     off_t grown = f->file_end;
+    if (!dirty_hit && off == sz) {
+        /* 全量覆盖成功：远端内容 == 本地内容，流式状态复位（此后增量走 APPE，
+           乱序/出错标记清除，流式上传可恢复） */
+        f->uploaded = true;
+        f->up_upto = off;
+        f->up_first = false;
+        f->retransmit = false;
+        f->up_error = false;
+        pthread_mutex_unlock(&f->f_lock);
+        synced = true;
+        break;
+    }
     pthread_mutex_unlock(&f->f_lock);
     if (!dirty_hit) break;
     if (pass >= 3) {
@@ -2364,15 +2384,7 @@ static int ftp_backend_upload(FtpBackendFile* f) {
     free(buf);
 
     pthread_mutex_lock(&f->f_lock);
-    if (rc == 0 && off == sz) {
-        /* 全量覆盖成功：远端内容 == 本地内容，流式状态复位（此后增量走 APPE，
-           乱序/出错标记清除，流式上传可恢复） */
-        f->uploaded = true;
-        f->up_upto = off;
-        f->up_first = false;
-        f->retransmit = false;
-        f->up_error = false;
-    } else {
+    if (!synced) {
         /* 中途失败（或未推完）：远端可能留下部分前缀。标记重传，让下一次
            同步再试；uploaded 保持 false，不谎报成功（否则收尾路径会走
            「零开销」早退，残缺文件被当成已同步） */

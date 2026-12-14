@@ -37,7 +37,7 @@ void all_apps_upsert(int pid, uid_t uid, const char* cmdline);
 /* 一次查询最多带回多少条匹配（同一包的多个进程/多用户/多开实例）。
    调用方按 pid 逐个过滤（是否目标应用、是否已挂载），上限压得太紧时
    在「一堆不匹配的进程排前面」的情况下可能一个都拿不到，故留足余量 */
-#define ALL_APPS_FIND_MAX 64
+#define ALL_APPS_FIND_MAX 256
 int all_apps_find_by_cmdline(const char* pkg, int* pids, uid_t* uids, int max);
 void all_apps_prune(void);
 void all_apps_cleanup(void);

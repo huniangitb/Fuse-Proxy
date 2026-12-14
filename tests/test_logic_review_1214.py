@@ -47,7 +47,8 @@ import sys
 import tempfile
 import threading
 
-SKIP_RC = 77
+SKIP_RC = 77        # 整套跳过（环境不具备）
+PARTIAL_SKIP_RC = 78  # 部分用例被跳过：跑过的那部分结果仍然有效
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 INI_DRIVER = os.path.join(ROOT, "tests", "fixtures", "logic_review_ini_driver.c")
@@ -123,6 +124,7 @@ def run_log_ctl_group():
         # 这不是被测行为，重试即可——真坏了会三次都失败
         ok = None
         last_rc = None
+        observed = False  # 有没有真连上过：只有一次都没连上才算跳过
         for _attempt in range(3):
             try:
                 stub = _StubLogServer(reply)
@@ -135,13 +137,14 @@ def run_log_ctl_group():
             finally:
                 stub.close()
             if stub.error is not None:
-                ok = None
+                # 这一轮桩没收到连接：保留此前已观察到的结论，别把它冲成跳过
                 continue
             last_rc = run.returncode
             ok = last_rc == 0
+            observed = True
             if ok == want_ok:
                 break
-        if ok is None:
+        if not observed:
             print("  [SKIP] 桩未收到连接（并行负载下地址被抢占）")
             skipped = True
             continue
@@ -274,9 +277,10 @@ def main():
         print(f"\n结果: {failed} 组失败")
         return 1
     if extra_skipped or rule_skipped:
-        # 用例被跳过＝这部分行为没验过：按整套跳过上报，--strict 下计失败
+        # 用例被跳过＝这部分行为没验过：按部分跳过上报（--strict 下计失败），
+        # 不能用 77——那会把已经跑过并通过的组也算成「整套没跑」
         print("\n结果: 有用例被跳过（未验证）")
-        return SKIP_RC
+        return PARTIAL_SKIP_RC
     print("\n结果: 全部通过")
     return 0
 
