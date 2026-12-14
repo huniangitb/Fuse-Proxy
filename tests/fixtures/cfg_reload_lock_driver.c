@@ -127,8 +127,16 @@ int main(int argc, char** argv) {
             unsigned long long t0 = now_ms();
             NspCfgRec* recs = NULL;
             int count = 0;
-            config_read_view(rules, &recs, &count);
+            int read_rc = config_read_view(rules, &recs, &count);
             unsigned long long read_ms = now_ms() - t0;
+            if (read_rc < 0) {
+                /* 生产的两段式路径读失败即放弃发布（半份/空视图会顶掉在用的
+                   完整配置）；夹具保持同一语义，否则这里会替真实缺陷背书 */
+                config_free_view(recs, count);
+                if (read_ms > max_read_ms) max_read_ms = read_ms;
+                sleep_ms(40);
+                continue;
+            }
             unsigned long long t1 = now_ms();
             config_lock_write();
             last_changed = config_commit_prepared(recs, count, changed, 128);

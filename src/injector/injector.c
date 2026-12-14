@@ -450,7 +450,13 @@ static void reload_injector_config() {
        成整进程无响应；锁内只做解析与 COW 发布。 */
     NspCfgRec* recs = nullptr;
     int count = 0;
-    config_read_view(INJECTOR_CONFIG_PATH, &recs, &count);
+    if (config_read_view(INJECTOR_CONFIG_PATH, &recs, &count) < 0) {
+        /* 读取失败时发布半份视图等于凭空删规则（挂载/注入判定随即翻转） */
+        LOG_ERR("注入器配置读取失败，保留当前配置: %s", INJECTOR_CONFIG_PATH);
+        /* 监听仍要装上：没有它，之后把配置改回来也不会触发重载 */
+        setup_inotify_watches();
+        return;
+    }
     config_lock_write();
     config_build_from_view(recs, count);
     config_unlock_write();
@@ -2661,7 +2667,10 @@ static void handle_pending_reload_begin(void) {
        宁可慢一次也不能丢重载——重载失败会让规则与运行视图长期不一致。 */
     NspCfgRec* reload_recs = nullptr;
     int reload_count = 0;
-    config_read_view(INJECTOR_CONFIG_PATH, &reload_recs, &reload_count);
+    if (config_read_view(INJECTOR_CONFIG_PATH, &reload_recs, &reload_count) < 0) {
+        LOG_ERR("配置重载读取失败，保留当前配置，等下次事件再试");
+        return;
+    }
     reload_apply_view(reload_recs, reload_count);
 }
 

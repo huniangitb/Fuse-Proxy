@@ -301,10 +301,14 @@ static bool recs_identical(const NspCfgRec* a, int an, const NspCfgRec* b, int b
 /* 读出主视图并换入；旧视图与旧过滤视图在推送完成后释放（见 publish）。
    also_nonrule：本批 inotify 事件里还含 uid.map / sys_pkgs.cache（非规则产物）——
    此时即便规则视图逐字未变也不能跳过：那两个全局表仍需刷新（见 C11 分流）。 */
-static void reload_once(bool also_nonrule) {
+static bool reload_once(bool also_nonrule) {
     NspCfgRec* new_recs = nullptr;
     int new_count = 0;
-    config_read_view(g_rules_path, &new_recs, &new_count);
+    if (config_read_view(g_rules_path, &new_recs, &new_count) < 0) {
+        /* 半份视图会顶掉在用的完整配置（规则静默消失），宁可不发布 */
+        LOG_ERR("规则视图读取失败，保留当前配置（%d 条）", g_rec_count);
+        return false;
+    }
 
     /* C11：重解析结果与当前发布视图逐字相同 → 整条发布路径（代际递增 / 索引
        重建 / 过滤视图重建 / 模块推送）都无意义，直接返回。首次装载
@@ -313,7 +317,7 @@ static void reload_once(bool also_nonrule) {
     if (!also_nonrule && g_recs != nullptr &&
         recs_identical(new_recs, new_count, g_recs, g_rec_count)) {
         config_free_view(new_recs, new_count);
-        return;
+        return true;
     }
 
     /* 先递增代际使框架侧派生缓存（monitor 决策）失效，再换入新索引：
@@ -353,6 +357,7 @@ static void reload_once(bool also_nonrule) {
     if (g_reload_hook) g_reload_hook();
 
     config_free_view(old_recs, old_count);
+    return true;
 }
 
 /* ---- 事件分流（C11）----
@@ -577,13 +582,19 @@ int fw_config_init(const char* rules_path) {
         LOG_WRN("未提供 --rules= 路径，框架配置视图为空（模块将收不到任何规则）");
         return 0;
     }
-    reload_once(false); /* 首次装载：g_recs == nullptr，必发布初始视图 */
+    /* 首次装载：g_recs == nullptr，必发布初始视图。读盘失败时视图仍为空，
+       此时不能宣布「已加载」——空视图下所有规则判定都退化成默认行为 */
+    bool first_ok = reload_once(false);
     g_stop = false;
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) g_wake[0] = g_wake[1] = -1;
     if (pthread_create(&g_monitor_tid, nullptr, config_monitor_thread, nullptr) == 0) {
         g_thread_started = true;
     } else {
         LOG_WRN("配置监控线程创建失败，规则热重载不可用");
+    }
+    if (!first_ok) {
+        LOG_ERR("框架配置首次加载失败，规则视图为空（等待热重载重试）: %s", g_rules_path);
+        return 0;
     }
     LOG("框架配置已加载: %d 条记录 (rules=%s)", g_rec_count, g_rules_path);
     return 0;
