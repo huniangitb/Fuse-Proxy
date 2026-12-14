@@ -1271,6 +1271,10 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
         /* 子进程：stdout 接管道、stderr 丢弃；这两个 fd 会在 exec 前被 dup2 到 0/1/2，
          * 故不能设 CLOEXEC（exec 后它们就是标准 fd），其余项目 fd 不在本进程里。 */
         if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+        /* fds[1] 恰好就是 1 时 dup2 是空操作，CLOEXEC 仍在：exec 会把标准输出关掉，
+           父进程只能读到 EOF（命令输出整段丢失）。显式清位兜住这一格。 */
+        int sflag = fcntl(STDOUT_FILENO, F_GETFD);
+        if (sflag < 0 || fcntl(STDOUT_FILENO, F_SETFD, sflag & ~FD_CLOEXEC) < 0) _exit(127);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             (void)dup2(devnull, STDERR_FILENO);

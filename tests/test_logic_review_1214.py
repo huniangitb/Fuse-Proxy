@@ -18,6 +18,11 @@
     A16-A17 半行 + 读错误：曾把已读到的半行当完整末行交付。
     A18-A19 动态格式化栈快道同样受 max 约束：曾只对纯堆路径检查上限。
 
+  D 组 rule_server 客户端（套接字桩）
+    D1 服务端给出响应：按成功返回并原样输出
+    D2 服务端接收后不应答：曾静默等 3 秒后按成功返回、什么都不打印，
+       脚本据此把「命令没执行」当执行完了。
+
   C 组 common.c
     B1-B5 FUSE 路径用户层：溢出数字只看「整段是否数字(后跟 /)」——数字前缀
           的一级名称曾被判非法而整目录 ENOENT。
@@ -53,6 +58,7 @@ COMMON_SRC = os.environ.get("LOGIC_REVIEW_COMMON_SRC", os.path.join(ROOT, "src",
 COMM_SRC = os.path.join(ROOT, "src", "core", "nsp_comm.c")
 RUN_TIMEOUT = 180
 LOG_CTL = os.environ.get("LOG_CTL") or os.path.join(ROOT, "build_gnu", "log_ctl")
+RULE_SERVER = os.environ.get("RULE_SERVER") or os.path.join(ROOT, "build_gnu", "rule_server")
 # 日志服务的抽象命名空间地址（与 include/common.h 的 LOG_SOCKET_NAME 一致）
 LOG_SOCKET = "\0nsp_log_socket"
 
@@ -112,25 +118,112 @@ def run_log_ctl_group():
     for reply, want_ok, desc in (
             (b"OK\n", True, "C1 收到回执按成功返回"),
             (None, False, "C2 服务端断开无回执按失败返回")):
+        # 日志服务地址是全机共享的固定名：并行跑全量套件时，别的用例的 log_ctl
+        # 可能抢先连到这个桩（被当成唯一一次命令消费掉），本用例随后拿到空回执。
+        # 这不是被测行为，重试即可——真坏了会三次都失败
+        ok = None
+        last_rc = None
+        for _attempt in range(3):
+            try:
+                stub = _StubLogServer(reply)
+            except OSError as exc:
+                print(f"  [SKIP] 无法占用日志服务地址：{exc}")
+                return failed, True
+            try:
+                run = subprocess.run([LOG_CTL, "clear-io"], capture_output=True, text=True,
+                                     timeout=RUN_TIMEOUT)
+            finally:
+                stub.close()
+            if stub.error is not None:
+                ok = None
+                continue
+            last_rc = run.returncode
+            ok = last_rc == 0
+            if ok == want_ok:
+                break
+        if ok is None:
+            print("  [SKIP] 桩未收到连接（并行负载下地址被抢占）")
+            skipped = True
+            continue
+        if ok == want_ok:
+            print(f"  [PASS] {desc}")
+        else:
+            print(f"  [FAIL] {desc}（rc={last_rc}）")
+            failed += 1
+    return failed, skipped
+
+
+class _StubRuleServer:
+    """最小的规则服务桩：接一条命令，按需回应或静默关闭。"""
+
+    def __init__(self, name, reply):
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind("\0" + name)
+        self.sock.listen(1)
+        self.error = None
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
         try:
-            stub = _StubLogServer(reply)
+            conn, _ = self.sock.accept()
         except OSError as exc:
-            print(f"  [SKIP] 无法占用日志服务地址：{exc}")
+            self.error = exc
+            return
+        try:
+            conn.recv(512)
+            if self.reply is not None:
+                conn.sendall(self.reply)
+        finally:
+            conn.close()
+
+    def close(self):
+        self.thread.join(timeout=RUN_TIMEOUT)
+        try:
+            self.sock.close()
+        except OSError:
+            pass
+
+
+def run_rule_client_group():
+    """D 组：规则服务客户端只能把「服务端应答」当成功。
+
+    返回 (failed, skipped)：跳过不等于通过——缺二进制或桩被抢占时若只打印
+    SKIP 就退出 0，本套件会在什么都没验的情况下报告「全部通过」。
+    """
+    print("── 规则服务客户端错误口径 ──")
+    if not os.access(RULE_SERVER, os.X_OK):
+        print(f"  [SKIP] 缺 {RULE_SERVER}（先构建 build_gnu）")
+        return 0, True
+    failed = 0
+    cases = (
+        (b'{"ok":true}\n', 0, True, "D1 服务端应答按成功返回并原样输出"),
+        (None, 1, False, "D2 服务端不应答不得报成功"),
+    )
+    skipped = False
+    for idx, (reply, want_rc, want_stdout, desc) in enumerate(cases):
+        name = f"nsp_rule_client_test_{os.getpid()}_{idx}"
+        try:
+            stub = _StubRuleServer(name, reply)
+        except OSError as exc:
+            print(f"  [SKIP] 无法占用测试套接字地址：{exc}")
             return failed, True
         try:
-            run = subprocess.run([LOG_CTL, "clear-io"], capture_output=True, text=True,
-                                 timeout=RUN_TIMEOUT)
+            run = subprocess.run([RULE_SERVER, "--socket", name, "-c", '{"cmd":"status"}'],
+                                 capture_output=True, text=True, timeout=RUN_TIMEOUT)
         finally:
             stub.close()
-        got_ok = run.returncode == 0
         if stub.error is not None:
             print(f"  [SKIP] 桩未收到连接：{stub.error}")
             skipped = True
             continue
-        if got_ok == want_ok:
+        ok = run.returncode == want_rc and bool(run.stdout.strip()) == want_stdout
+        if ok:
             print(f"  [PASS] {desc}")
         else:
-            print(f"  [FAIL] {desc}（rc={run.returncode}）")
+            print(f"  [FAIL] {desc}（rc={run.returncode}，stdout 非空="
+                  f"{bool(run.stdout.strip())}）")
             failed += 1
     return failed, skipped
 
@@ -172,12 +265,18 @@ def main():
             if run.stderr.strip():
                 print(f"  stderr: {run.stderr.strip()[:400]}")
 
-    extra_failed, _skipped = run_log_ctl_group()
+    extra_failed, extra_skipped = run_log_ctl_group()
     failed += extra_failed
+    rule_failed, rule_skipped = run_rule_client_group()
+    failed += rule_failed
 
     if failed:
         print(f"\n结果: {failed} 组失败")
         return 1
+    if extra_skipped or rule_skipped:
+        # 用例被跳过＝这部分行为没验过：按整套跳过上报，--strict 下计失败
+        print("\n结果: 有用例被跳过（未验证）")
+        return SKIP_RC
     print("\n结果: 全部通过")
     return 0
 

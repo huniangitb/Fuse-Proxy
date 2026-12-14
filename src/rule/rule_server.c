@@ -1970,12 +1970,36 @@ static int stop_proc(int pid, int sig) {
    argv 以 NULL 结尾；成功返回 >0，失败返回 -1 */
 static int spawn_daemon(const char* path, char* const argv[]) {
     if (!path || access(path, X_OK) != 0) return -1;
+    /* 中间子进程在 execv 之前就退出了，父进程原本无从知道孙进程到底起没起来
+       （路径可执行但 exec 仍可能失败：ENOEXEC/ETXTBSY/解释器缺失），于是「没启动」
+       被当成启动成功，调用方随即报 started。用一条 O_CLOEXEC 管道传递真实结果：
+       exec 成功时写端随映像替换关闭（父进程读到 EOF），失败时孙进程回写 errno */
+    int errp[2];
+    if (pipe2(errp, O_CLOEXEC) != 0) return -1;
     pid_t pid = fork();
-    if (pid < 0) return -1;
+    if (pid < 0) {
+        close(errp[0]);
+        close(errp[1]);
+        return -1;
+    }
     if (pid == 0) {
+        close(errp[0]);
+        /* 管道写端可能正好落在 1/2：下面把 stdio 重定向到 /dev/null 会盖掉它，
+           父进程因此提前读到 EOF 并把启动失败当成功。先挪到 ≥3 再动手 */
+        if (errp[1] <= 2) {
+            int moved = fcntl(errp[1], F_DUPFD_CLOEXEC, 3);
+            if (moved >= 0) {
+                close(errp[1]);
+                errp[1] = moved;
+            }
+        }
         setsid();
         pid_t pid2 = fork();
-        if (pid2 < 0) _exit(127);
+        if (pid2 < 0) {
+            int e = errno;
+            (void)!write(errp[1], &e, sizeof e);
+            _exit(127);
+        }
         if (pid2 > 0) _exit(0); /* 中间子进程退出，孙进程由 init 收养 */
         int nullfd = open("/dev/null", O_RDWR);
         if (nullfd >= 0) {
@@ -1985,11 +2009,34 @@ static int spawn_daemon(const char* path, char* const argv[]) {
             if (nullfd > 2) close(nullfd);
         }
         execv(path, argv);
+        int e = errno;
+        (void)!write(errp[1], &e, sizeof e);
         _exit(127);
     }
+    close(errp[1]);
     /* 回收中间子进程（不阻塞：其 setsid+fork 后立即退出） */
     int st;
     while (waitpid(pid, &st, 0) < 0 && errno == EINTR) {}
+    int child_errno = 0;
+    struct pollfd pfd = {.fd = errp[0], .events = POLLIN};
+    int pr = poll(&pfd, 1, 5000); /* 孙进程要么 exec（写端关闭）要么立刻回写 errno */
+    ssize_t r = 0;
+    if (pr > 0) {
+        do {
+            r = read(errp[0], &child_errno, sizeof child_errno);
+        } while (r < 0 && errno == EINTR);
+    }
+    close(errp[0]);
+    if (pr <= 0 || r < 0) {
+        /* 没拿到「写端已随 exec 关闭」的证据（超时/读错）：不能当启动成功——
+           那正是「exec 失败但 counted as started」的老问题 */
+        errno = (pr == 0) ? ETIMEDOUT : EIO;
+        return -1;
+    }
+    if (r == (ssize_t)sizeof child_errno && child_errno != 0) {
+        errno = child_errno;
+        return -1;
+    }
     return (int)pid;
 }
 
@@ -3778,7 +3825,11 @@ static int run_client(const char* cmd_json) {
     }
     char req[MAX_REQ_LEN];
     snprintf(req, sizeof(req), "%s\n", cmd_json);
-    nsp_send_all(sock, req, strlen(req));
+    if (!nsp_send_all(sock, req, strlen(req))) {
+        fprintf(stderr, "发送请求失败: %s\n", strerror(errno));
+        close(sock);
+        return 1;
+    }
     shutdown(sock, SHUT_WR);
 
     /* 响应动态扩容读取（LIST/GET 全量规则可能远超 8KB），杜绝静默截断 */
@@ -3789,26 +3840,59 @@ static int run_client(const char* cmd_json) {
         return 1;
     }
     size_t total = 0;
+    bool read_failed = false; /* 读出错/扩容失败：手上的内容不完整，不能当响应输出 */
     struct pollfd pfd = {.fd = sock, .events = POLLIN};
-    while (poll(&pfd, 1, 3000) > 0) {
+    for (;;) {
+        int pr = poll(&pfd, 1, 3000);
+        if (pr == 0) break; /* 静默 3s：按「服务端已说完」收尾（一个字节都没收到时下面按无响应处理） */
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            read_failed = true;
+            break;
+        }
         if (total >= cap - 1) {
             size_t new_cap = cap * 2;
             char* tmp = realloc(resp, new_cap);
-            if (!tmp) break;
+            if (!tmp) {
+                /* 扩容失败不是「响应到此为止」：照原样输出就是半截 JSON，
+                   脚本会把它当成完整结果解析 */
+                read_failed = true;
+                break;
+            }
             resp = tmp;
             cap = new_cap;
         }
         ssize_t n = read(sock, resp + total, cap - 1 - total);
-        if (n <= 0) break;
+        if (n == 0) break; /* 对端关闭：响应结束 */
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            read_failed = true;
+            break;
+        }
         total += (size_t)n;
     }
-    if (total > 0) {
-        resp[total] = '\0';
-        fwrite(resp, 1, total, stdout);
-        if (resp[total - 1] != '\n') fputc('\n', stdout);
-    }
-    free(resp);
     close(sock);
+    if (read_failed) {
+        /* 内容不完整：报错退出，不输出半截 JSON（脚本会把它当完整结果） */
+        fprintf(stderr, "读取响应失败: %s\n", strerror(errno));
+        free(resp);
+        return 1;
+    }
+    if (total == 0) {
+        fprintf(stderr, "服务端无响应\n");
+        free(resp);
+        return 1;
+    }
+    /* 应答以换行收尾（服务端始终补 \n）：缺换行说明只收到前缀就断了，
+       照原样输出会让调用方把半截 JSON 当完整结果（解析失败或读到错字段） */
+    if (resp[total - 1] != '\n') {
+        fprintf(stderr, "响应不完整（缺结束换行，收到 %zu 字节）\n", total);
+        free(resp);
+        return 1;
+    }
+    resp[total] = '\0';
+    fwrite(resp, 1, total, stdout);
+    free(resp);
     return 0;
 }
 

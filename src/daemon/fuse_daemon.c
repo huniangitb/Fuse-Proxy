@@ -1623,10 +1623,20 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
     DIR* dp = opendir(p);
     if (!dp) {
         int err = errno;
-        /* 骨架/虚拟目录允许无真实底层目录，不视为错误 */
-        if (!is_android_skel_dir(sub_path) &&
-            !(err == ENOENT && (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET))) {
+        /* 骨架目录与祖先/目标虚拟路径允许没有真实底层目录，不视为错误；
+           但只有「真的不存在」才算——EACCES/EMFILE/EIO 是实打实的列举失败，
+           按空目录放过去，应用会据此删/覆盖看不见的内容 */
+        bool no_backing = (err == ENOENT) &&
+                          (is_android_skel_dir(sub_path) || rr.virtual_kind == NSP_VK_ANCESTOR ||
+                           rr.virtual_kind == NSP_VK_TARGET);
+        if (!no_backing) {
             log_fuse_err("READDIR", path, err);
+            /* 除 ENOENT 外都是真失败（fd 耗尽、I/O 错误、权限）：返回错误，
+               否则应用会把「一条都没读到」当成空目录继续删/覆盖。 */
+            if (err != ENOENT) {
+                vfs_hash_free(&d.ht);
+                VFS_RETURN(-err);
+            }
         }
     } else {
         int scan_err = 0;

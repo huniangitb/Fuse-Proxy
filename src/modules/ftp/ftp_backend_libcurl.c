@@ -353,6 +353,7 @@ typedef struct FtpBackendFile {
     bool up_first;          /* 下一块用 STOR（首块截断）而非 APPE（追加） */
     off_t up_upto;          /* 已流式上传字节数（f_lock 保护） */
     off_t file_end;         /* 已写最大偏移（写模式跟踪，f_lock 保护） */
+    off_t dirty_lo;         /* 上次上传取快照后被写过的最小偏移，-1 = 无（f_lock 保护） */
     /* ---- 句柄生命周期（见 ftp_handle_get/put）----
        框架保证 FLUSH 与 RELEASE 不会对同一 h 并发（见 fuse_daemon 的
        "FLUSH 必须早于 RELEASE 且不并发"契约），但防御性地支持乱序/重入：
@@ -1616,14 +1617,16 @@ static size_t write_fd_cb(char* ptr, size_t size, size_t nmemb, void* userdata) 
         }
         done += (size_t)w;
     }
+    c->pos += (off_t)total; /* 落盘游标：调用方据此拿到真实下载到的字节数 */
     return total;
 }
 
 /* 把远端内容整体下载进 f->tmp_fd（复用池化读句柄，选项集与下载线程一致）。
    返回 0 成功；负 errno 失败。调用方须在 open 的写模式分支内、上传线程启动前调用。 */
-static int ftp_write_backfill(FtpBackend* bk, FtpBackendFile* f) {
+static int ftp_write_backfill(FtpBackend* bk, FtpBackendFile* f, off_t* got) {
     CURL* c = ftp_read_curl_acquire(bk);
     if (!c) return -EIO;
+    if (got) *got = 0;
     struct FdWriteCtx ctx = {.fd = f->tmp_fd, .pos = 0};
     char range[32];
     snprintf(range, sizeof range, "0-");
@@ -1638,6 +1641,7 @@ static int ftp_write_backfill(FtpBackend* bk, FtpBackendFile* f) {
     CURLcode res = curl_easy_perform(c);
     ftp_read_curl_release(bk, c); /* 内部已重置操作选项，防 RANGE/WRITEDATA 残留 */
     if (res != CURLE_OK) return -EIO;
+    if (got) *got = ctx.pos;
     return 0;
 }
 
@@ -1654,6 +1658,7 @@ int ftp_backend_open(const char* path, int flags, uint64_t* h) {
     if (!f) return -ENOMEM;
     f->bk = bk;
     f->tmp_fd = -1;
+    f->dirty_lo = -1;
     atomic_store_explicit(&f->refs, 0, memory_order_relaxed); /* 表内登记后才可能被 get */
     f->dead = false;
     pthread_mutex_init(&f->f_lock, NULL); /* 保护读缓冲状态 */
@@ -1714,7 +1719,8 @@ int ftp_backend_open(const char* path, int flags, uint64_t* h) {
                 free(f);
                 return grc;
             } else if (S_ISREG(rst.st_mode) && rst.st_size > 0) {
-                int brc = ftp_write_backfill(bk, f);
+                off_t got = 0;
+                int brc = ftp_write_backfill(bk, f, &got);
                 if (brc != 0) {
                     close(tfd);
                     f->tmp_fd = -1;
@@ -1723,8 +1729,11 @@ int ftp_backend_open(const char* path, int flags, uint64_t* h) {
                     free(f);
                     return brc;
                 }
-                f->file_end = rst.st_size;
-                f->up_upto = rst.st_size;
+                /* 以实际下载到的字节为准：SIZE 与 RETR 之间远端可能变长/变短，
+                   按元数据记账会让尾部对不上——变长时后续 APPE 追加在真实尾部之后
+                   （旧尾部残留），变短时把没下载到的区段当成已同步 */
+                f->file_end = got;
+                f->up_upto = got;
                 f->up_first = false;
             }
         }
@@ -2082,6 +2091,10 @@ int ftp_backend_write(uint64_t h, const char* buf, size_t size, off_t off, size_
        流式无法覆盖，置 retransmit 转全量重传（flush STOR 覆盖）；
        off >= up_upto 的随机写仍由 tmp_fd 兜底（未上传区域可继续 APPE） */
     if (off < f->up_upto) f->retransmit = true;
+    /* 上传线程已经取走块快照、但还没推进 up_upto 时，落在 [up_upto, up_upto+len)
+       的改写逃过上面那条判断：旧字节发走后 up_upto 照样追平，远端留着旧内容却
+       显示「已同步」。脏水位让线程在推进前发现这一段被改过，转全量重传 */
+    if (f->dirty_lo < 0 || off < f->dirty_lo) f->dirty_lo = off;
     /* 本轮写使本地内容再次领先远端：清除同步标记。FLUSH 在 dup/fork 下会被
        多次调用（每次 close 一次），FLUSH 之后仍可从存活的 fd 继续写，那些
        数据同样必须上传——旧实现只置位不清除，第二次 FLUSH 会被全量补传的
@@ -2094,17 +2107,17 @@ int ftp_backend_write(uint64_t h, const char* buf, size_t size, off_t off, size_
         f->up_stop = false;
         if (pthread_create(&f->up_tid, NULL, ftp_up_thread, f) == 0) f->up_started = true;
     }
-    pthread_mutex_unlock(&f->f_lock);
-
+    /* 落盘与脏标记同处一个临界区：上传线程在锁内取块快照，若先标记后落盘，
+       会出现「标记已被快照消费、数据还没到」的窗口——那一块按旧内容发走后
+       up_upto 照旧追平，改写就此丢失（远端旧、本地新，且报成功） */
     ssize_t n = pwrite(f->tmp_fd, buf, size, off);
     if (n < 0) {
         int e = errno;
+        pthread_mutex_unlock(&f->f_lock);
         ftp_handle_put(h, f);
         return -e;
     }
     *wrote = (size_t)n;
-
-    pthread_mutex_lock(&f->f_lock);
     off_t end = off + (off_t)n;
     if (end > f->file_end) f->file_end = end;
     pthread_cond_broadcast(&f->up_cond); /* 唤醒上传线程推新数据 */
@@ -2156,6 +2169,9 @@ static int ftp_stream_chunk(FtpBackendFile* f, const char* data, size_t len, boo
         curl_easy_setopt(f->write_curl, CURLOPT_UPLOAD, 0L);
         curl_easy_setopt(f->write_curl, CURLOPT_APPEND, 0L);
         if (res == CURLE_OK) return 0;
+        /* APPE 重放会重复追加：本次已交给 curl 的字节可能已经落到远端，服务器
+           无法告知该回退多少。改由收尾的全量 STOR 重建（截断后整份覆盖，幂等） */
+        if (append && rb.pos > 0) break;
         if (f->bk->silent) break; /* 静默模式：无网络空转，不再重试 */
     }
     long resp = 0;
@@ -2196,6 +2212,7 @@ static void* ftp_up_thread(void* arg) {
             break;
         } /* 追平（含 up_stop） */
         off_t off = f->up_upto;
+        f->dirty_lo = -1; /* 快照点：此后的改写由下面的复查捕获 */
         size_t want = (size_t)(f->file_end - off);
         if (want > FTP_UP_CHUNK) want = FTP_UP_CHUNK;
         /* 首块 STOR（截断创建）、其后 APPE：标记存在句柄上而非线程局部量。
@@ -2220,6 +2237,14 @@ static void* ftp_up_thread(void* arg) {
             break;
         }
         pthread_mutex_lock(&f->f_lock);
+        if (f->dirty_lo >= 0 && f->dirty_lo < off + (off_t)got) {
+            /* 本块发出去的内容已被改写：不能把 up_upto 追过去（那等于宣布远端
+               与本地一致），交给收尾的全量 STOR 重建 */
+            f->retransmit = true;
+            pthread_cond_broadcast(&f->up_cond);
+            pthread_mutex_unlock(&f->f_lock);
+            break;
+        }
         f->up_first = false; /* 首块已推：后续增量一律 APPE */
         f->up_upto = off + (off_t)got;
         pthread_cond_broadcast(&f->up_cond); /* 背压解除 / flush 追平通知 */
@@ -2292,6 +2317,13 @@ static int ftp_backend_upload(FtpBackendFile* f) {
     int rc = 0;
     off_t off = 0;
     bool first = true; /* 首块 STOR（截断创建），其后 APPE（追加） */
+    /* 全量路径同样是「读一遍 tmp 再发」：发完之前被原地改写的区段，远端拿到的是
+       旧字节，而收尾会把 retransmit 清掉、置 uploaded——改写就此丢失。每轮结束
+       复查脏水位，命中就再推一遍（有界，避免持续改写时无限重发） */
+    for (int pass = 0;; pass++) {
+    off = 0;
+    first = true;
+    rc = 0;
     while (off < sz) {
         size_t want = (size_t)(sz - off);
         if (want > FTP_UP_CHUNK) want = FTP_UP_CHUNK;
@@ -2315,6 +2347,19 @@ static int ftp_backend_upload(FtpBackendFile* f) {
         }
         first = false;
         off += (off_t)got;
+    }
+    if (rc != 0) break;
+    pthread_mutex_lock(&f->f_lock);
+    bool dirty_hit = (f->dirty_lo >= 0 && f->dirty_lo < sz);
+    f->dirty_lo = -1; /* 本轮到 sz 为止的改写已在此判出；更远的偏移由下一轮同步处理 */
+    off_t grown = f->file_end;
+    pthread_mutex_unlock(&f->f_lock);
+    if (!dirty_hit) break;
+    if (pass >= 3) {
+        rc = -EIO; /* 反复被改写：如实报失败，收尾会再试，绝不宣称已同步 */
+        break;
+    }
+    if (grown > sz) sz = grown; /* 期间追加的尾部一并推上去 */
     }
     free(buf);
 
