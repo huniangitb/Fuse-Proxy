@@ -157,6 +157,15 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     char tmp[PATH_MAX + sizeof(FW_INGEST_TMP_SUFFIX) + 8];
     wn = snprintf(tmp, sizeof tmp, "%s%s.XXXXXX", real, FW_INGEST_TMP_SUFFIX);
     if (wn < 0 || (size_t)wn >= sizeof tmp) return -ENAMETOOLONG;
+    /* 单个文件名组件上限 255：落点名本身接近上限时，临时名会超长而被 mkstemp
+       以 ENAMETOOLONG 拒绝——后端已上传成功却拿不到本地副本。此时把临时名挪到
+       同目录的固定前缀上（同一文件系统，rename 仍是原子的）。 */
+    const char* base = strrchr(real, '/');
+    base = base ? base + 1 : real;
+    if (strlen(base) + strlen(FW_INGEST_TMP_SUFFIX) + 6 >= NAME_MAX) {
+        wn = snprintf(tmp, sizeof tmp, "%s/.nsp-ingest.XXXXXX", dir);
+        if (wn < 0 || (size_t)wn >= sizeof tmp) return -ENAMETOOLONG;
+    }
 
     const NspModuleOps* bops = NULL;
     if (module_backend_acquire_slot(slot, &bops) != 0) return -EIO;
@@ -170,11 +179,13 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
         rc = nsp_fence_backend_open(slot, op, bops->backend_open, sub_path, O_RDONLY, &h);
     }
     int fd = -1;
+    bool created = false;
     if (rc == 0) {
         fd = mkstemp(tmp);
         if (fd < 0) {
             rc = -errno;
         } else {
+            created = true;
             (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
         }
     }
@@ -211,7 +222,9 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
         if (close(fd) != 0 && rc == 0) rc = -errno;
     }
     if (rc != 0) {
-        unlink(tmp);
+        /* 只删自己建出来的临时文件：失败可能发生在 mkstemp 之前（后端打不开），
+           此时 tmp 只是模板，unlink 掉的是同名的**别人的**文件 */
+        if (created) unlink(tmp);
         ingest_fail_log(INGEST_FAIL_WRITE, real, op, rc);
         return rc;
     }

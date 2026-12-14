@@ -185,6 +185,7 @@ static void sys_pkg_free_tmp(SysPkgTmp* head); /* 前置声明：失败路径回
 typedef struct {
     SysPkgTmp* head;
     int count;
+    bool oom; /* 有一条包名入链失败：整轮结果缺条目，不能当成完整表 */
 } SysPkgPmCtx;
 
 /* 逐行解析 pm 输出（旧实现 fgets 逐行，语义一致；切行由 common_run_cmd_lines 做） */
@@ -200,7 +201,11 @@ static void sys_pkg_pm_line(const char* line, void* ctx) {
     if (colon) *colon = '\0';
     if (!pkg[0]) return;
     SysPkgTmp* n = malloc(sizeof(SysPkgTmp));
-    if (!n) return;
+    if (!n) {
+        /* 少一条包名就是少一个系统应用：由收集侧整轮作废，别让残缺表发布出去 */
+        c->oom = true;
+        return;
+    }
     strncpy(n->pkg, pkg, sizeof(n->pkg) - 1);
     n->pkg[sizeof(n->pkg) - 1] = '\0';
     n->next = c->head;
@@ -209,7 +214,7 @@ static void sys_pkg_pm_line(const char* line, void* ctx) {
 }
 
 static SysPkgTmp* sys_pkg_collect_pm(bool* timed_out) {
-    SysPkgPmCtx c = {.head = NULL, .count = 0};
+    SysPkgPmCtx c = {.head = NULL, .count = 0, .oom = false};
     if (timed_out) *timed_out = false;
     if (common_run_cmd_lines("pm list packages -s 2>/dev/null", SYS_PKG_PM_BUDGET_MS, sys_pkg_pm_line,
                              &c, timed_out) != 0) {
@@ -219,6 +224,11 @@ static SysPkgTmp* sys_pkg_collect_pm(bool* timed_out) {
     }
     if (timed_out && *timed_out) {
         /* 半截输出不可信：丢弃并返回 NULL（绝不给调用方一个已释放的 head） */
+        sys_pkg_free_tmp(c.head);
+        return NULL;
+    }
+    if (c.oom) {
+        LOG_WRN("sys_pkg: pm 结果节点分配失败，本轮丢弃（避免残缺表把系统应用判成普通应用）");
         sys_pkg_free_tmp(c.head);
         return NULL;
     }

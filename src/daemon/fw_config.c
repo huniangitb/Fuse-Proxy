@@ -330,6 +330,9 @@ static void reload_once(bool also_nonrule) {
        一起冻住。sys 表有自己的锁与代际发布，与规则视图不需要同刻可见——
        reload_sys_pkg_only() 本来就是无锁调用，这里与之同口径。 */
     sys_pkg_refresh(); /* 重读 sys_pkgs.cache（injector 可能已更新落盘） */
+    /* 系统包表换了就作废 monitor 槽：本轮的规则代际与 aux 都可能和上一轮相同，
+       槽若只按代际命中，会把「按旧系统包表算出的类别」继续用下去 */
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
     /* 内建规则引擎的 uid→AppConfig 指针缓存不在这里作废：容器会在发布临界区
        （旧读者已排空、新读者仍封锁）内经 config_set_publish_invalidate_hook
        自动作废——发布后补调会留出「命中已释放指针」的窗口 */

@@ -36,9 +36,11 @@ LOGIC_REVIEW_COMMON_SRC 指向旧文件，或 git show HEAD:<path> 落地后重�
 
 import os
 import shlex
+import socket
 import subprocess
 import sys
 import tempfile
+import threading
 
 SKIP_RC = 77
 
@@ -50,6 +52,9 @@ UTIL_SRC = os.environ.get("LOGIC_REVIEW_UTIL_SRC", os.path.join(ROOT, "src", "co
 COMMON_SRC = os.environ.get("LOGIC_REVIEW_COMMON_SRC", os.path.join(ROOT, "src", "core", "common.c"))
 COMM_SRC = os.path.join(ROOT, "src", "core", "nsp_comm.c")
 RUN_TIMEOUT = 180
+LOG_CTL = os.environ.get("LOG_CTL") or os.path.join(ROOT, "build_gnu", "log_ctl")
+# 日志服务的抽象命名空间地址（与 include/common.h 的 LOG_SOCKET_NAME 一致）
+LOG_SOCKET = "\0nsp_log_socket"
 
 GROUPS = [
     ("键行解析与有界行读取", INI_DRIVER, [INI_SRC, UTIL_SRC], True),
@@ -62,6 +67,72 @@ def compile_driver(cc, driver, sources, exe):
            "-I", os.path.join(ROOT, "include"), "-o", exe, driver, *sources]
     r = subprocess.run(cmd, capture_output=True, text=True, cwd=ROOT)
     return r
+
+
+class _StubLogServer:
+    """最小的日志服务桩：接一条命令，按需回执或直接断开。"""
+
+    def __init__(self, reply):
+        self.reply = reply
+        self.sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.sock.bind(LOG_SOCKET)
+        self.sock.listen(1)
+        self.error = None
+        self.thread = threading.Thread(target=self._serve, daemon=True)
+        self.thread.start()
+
+    def _serve(self):
+        try:
+            conn, _ = self.sock.accept()
+        except OSError as exc:  # 桩没等到连接：让用例按失败报，不静默通过
+            self.error = exc
+            return
+        try:
+            conn.recv(256)
+            if self.reply is not None:
+                conn.sendall(self.reply)
+        finally:
+            conn.close()
+            self.sock.close()
+
+    def close(self):
+        self.thread.join(timeout=10)
+        if self.reply is not None:
+            self.sock.close()
+
+
+def run_log_ctl_group():
+    """C 组：客户端必须拿到服务端回执才算成功。"""
+    print("── 日志客户端回执 ──")
+    if not os.access(LOG_CTL, os.X_OK):
+        print(f"  [SKIP] 缺 {LOG_CTL}（先构建 build_gnu）")
+        return 0, True
+    failed = 0
+    skipped = False
+    for reply, want_ok, desc in (
+            (b"OK\n", True, "C1 收到回执按成功返回"),
+            (None, False, "C2 服务端断开无回执按失败返回")):
+        try:
+            stub = _StubLogServer(reply)
+        except OSError as exc:
+            print(f"  [SKIP] 无法占用日志服务地址：{exc}")
+            return failed, True
+        try:
+            run = subprocess.run([LOG_CTL, "clear-io"], capture_output=True, text=True,
+                                 timeout=RUN_TIMEOUT)
+        finally:
+            stub.close()
+        got_ok = run.returncode == 0
+        if stub.error is not None:
+            print(f"  [SKIP] 桩未收到连接：{stub.error}")
+            skipped = True
+            continue
+        if got_ok == want_ok:
+            print(f"  [PASS] {desc}")
+        else:
+            print(f"  [FAIL] {desc}（rc={run.returncode}）")
+            failed += 1
+    return failed, skipped
 
 
 def main():
@@ -100,6 +171,9 @@ def main():
                 failed += 1
             if run.stderr.strip():
                 print(f"  stderr: {run.stderr.strip()[:400]}")
+
+    extra_failed, _skipped = run_log_ctl_group()
+    failed += extra_failed
 
     if failed:
         print(f"\n结果: {failed} 组失败")

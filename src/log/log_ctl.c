@@ -1572,6 +1572,7 @@ int main(int argc, char* argv[]) {
     }
     size_t total = 0;
     ssize_t n;
+    bool read_err = false;
     while ((n = read(sock, resp + total, cap - 1 - total)) > 0) {
         total += (size_t)n;
         if (total >= cap - 1) {
@@ -1584,6 +1585,20 @@ int main(int argc, char* argv[]) {
             }
             resp = tmp;
         }
+    }
+    if (n < 0) read_err = true;
+    /* 没有收到任何响应（含对端在处理命令前断开、读到一半出错）不能算成功：
+       清空/查询都靠服务端回执确认，凭「写进去了」就报成功会把没执行的清空
+       记成已执行（清理脚本据此继续往下走）。 */
+    if (total == 0 || read_err) {
+        if (read_err) {
+            fprintf(stderr, "读取响应失败：%s\n", strerror(errno));
+        } else {
+            fprintf(stderr, "服务端无响应\n");
+        }
+        free(resp);
+        close(sock);
+        return 1;
     }
     if (total > 0) {
         resp[total] = '\0';
