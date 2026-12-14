@@ -1191,8 +1191,10 @@ int common_mkdir_within_storage(const char* dir, mode_t mode) {
  * 语义必须逐行一致——现共用本函数。三点约定：
  *   - 只有「完整 user_id 目录」才剥离：数字序列后是结尾或 '/'（/0、/10/…）；
  *     数字前缀文件名（/1_abc.txt、/12_34）不剥离（见 vfs_readdir 的 uid_dir 判定）；
- *   - 数字串超出 int 范围返回 -1（非法用户层）：atoi 溢出是 UB，实测
- *     /4294967296/x 会被别名成 /0/x——把别人的存储当成本用户，必须 fail-closed；
+ *   - 数字串超出 int 范围只有两种结局：整段就是数字（或数字后紧跟 '/'）→ -1
+ *     （非法用户层；atoi 溢出是 UB，实测 /4294967296/x 会被别名成 /0/x——把别人
+ *     的存储当成本用户，必须 fail-closed）；数字后跟其它字符（/1_abc.txt、
+ *     /2147483648_notes）→ 0（它本来就不是用户层，判非法会让真实目录 ENOENT）；
  *   - 返回值：1=命中（*user_id 与 *sub_path 有效）、0=无用户层（*sub_path 指回原
  *     路径）、-1=非法（调用方按 ENOENT 处理）。 */
 int common_parse_user_layer(const char* path, int* user_id, const char** sub_path) {
@@ -1203,7 +1205,13 @@ int common_parse_user_layer(const char* path, int* user_id, const char** sub_pat
     long v = 0;
     while (*d >= '0' && *d <= '9') {
         int digit = *d - '0';
-        if (v > (INT_MAX - digit) / 10) return -1; /* 超出 int：非法用户层 */
+        if (v > (INT_MAX - digit) / 10) {
+            /* 数字溢出：只有整段就是「数字」或「数字/…」时才算非法用户层。
+               /2147483648_notes 这类一级名称不是用户层，判非法会让这个真实目录
+               在 FUSE 视图里变成 ENOENT。 */
+            while (*d >= '0' && *d <= '9') d++;
+            return (*d == '\0' || *d == '/') ? -1 : 0;
+        }
         v = v * 10 + digit;
         d++;
     }
@@ -1268,8 +1276,10 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
             (void)dup2(devnull, STDERR_FILENO);
             if (devnull != STDERR_FILENO) close(devnull);
         }
-        close(fds[0]);
-        close(fds[1]);
+        /* 不能无条件关两端：调用方的 stdout 原本关着时 pipe 会拿到 fd 1，
+           dup2 之后它已经是本次的标准输出，再 close 就把输出关掉了 */
+        if (fds[0] != STDOUT_FILENO) close(fds[0]);
+        if (fds[1] != STDOUT_FILENO) close(fds[1]);
         execl("/bin/sh", "sh", "-c", shell_cmd, (char*)NULL);
         execl("/system/bin/sh", "sh", "-c", shell_cmd, (char*)NULL);
         _exit(127);
@@ -1279,6 +1289,7 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     size_t used = 0;
     bool timed = false;
     bool failed = false;
+    bool eof = false;
     uint64_t start = nsp_mono_ms();
     for (;;) {
         if (start == 0) { /* 单调钟不可用：不能把「量不了时间」当成「命令很快完成」 */
@@ -1308,7 +1319,10 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
             failed = true;
             break;
         }
-        if (got == 0) break; /* EOF：命令自己退出 */
+        if (got == 0) {
+            eof = true; /* EOF 只说明输出关掉了，命令本身可能还在跑 */
+            break;
+        }
         size_t pos = 0;
         size_t end = used + (size_t)got;
         while (pos < end) {
@@ -1319,12 +1333,17 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
             if (on_line) on_line(line + pos, ctx);
             pos += len + 1;
         }
-        /* 剩余部分（含被截断的超长行）搬回行首，等下一段补齐 */
+        /* 剩余部分（含被截断的超长行）搬回行首，等下一段补齐。
+           只有缓冲**真的写满**（512 字节）才按块交付：旧实现在 511 字节时就写
+           line[511]='\0'，第 512 个字节被丢弃；也不能整块清零，那样未交付的
+           最后一个字节要留到下一轮。 */
         used = end - pos;
-        if (used >= sizeof line - 1) {
+        if (used >= sizeof line) {
+            char tail = line[sizeof line - 1];
             line[sizeof line - 1] = '\0';
             if (on_line) on_line(line, ctx); /* fgets 语义：超长行按块返回 */
-            used = 0;
+            line[0] = tail;
+            used = 1;
         } else if (used > 0) {
             memmove(line, line + pos, used);
         }
@@ -1332,6 +1351,19 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     if (used > 0 && !timed) { /* 末行无换行：fgets 同样返回 */
         line[used] = '\0';
         if (on_line) on_line(line, ctx);
+    }
+    if (!timed && !failed && eof) {
+        /* 输出比命令先结束（后台子命令、提前关 stdout）：预算覆盖的是整条命令，
+           必须确认它真的在预算内退出，否则调用方会把仍在跑的命令当成功 */
+        for (;;) {
+            if (common_cmd_reaped(pid)) break;
+            uint64_t now = nsp_mono_ms();
+            if (now == 0 || (int)(now - start) >= budget_ms) {
+                timed = true;
+                break;
+            }
+            usleep(5000);
+        }
     }
     if (timed && timed_out) *timed_out = true;
     /* 超时或读管道失败都不能把子进程留在跑：只在「尚未 wait 到退出」时才 kill

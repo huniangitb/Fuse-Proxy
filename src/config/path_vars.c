@@ -393,5 +393,7 @@ bool build_real_base_from_target(const char* target, int user_id, char* real_bas
     strncpy(with_slash + 1, rest, sizeof(with_slash) - 2);
     with_slash[sizeof(with_slash) - 1] = '\0';
     common_default_real_path(user_id, with_slash, real_base, sz);
-    return true;
+    /* 该出口合成失败时清空输出：必须按失败返回，否则调用方拿到「成功 + 空基
+       路径」，空路径会继续被当成合法目标展开 */
+    return real_base[0] != '\0';
 }

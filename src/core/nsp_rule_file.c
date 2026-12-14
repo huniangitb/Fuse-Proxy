@@ -60,7 +60,15 @@ char** nsp_rule_file_read_ex(const char* path, int* out_count, int* out_cap, int
         int r = nsp_getline_capped(fp, &line, &line_cap, NSP_DYN_FORMAT_MAX, NULL);
         if (r == 0) break;
         if (r == -2) continue; /* 超长整行丢弃，不参与匹配（与配置语义对齐） */
-        if (r < 0) break;
+        if (r < 0) {
+            /* 读错误拿到的不是完整文件：半份行表不能当完整内容交出去——编辑路径
+               会用它整文件回写，未读到的行就此永久消失 */
+            nsp_rule_file_free(lines, count);
+            free(line);
+            fclose(fp);
+            if (out_err) *out_err = errno ? errno : EIO;
+            return NULL;
+        }
         if (count >= cap) {
             int ncap = cap == 0 ? NSP_RULE_LINES_INIT_CAP : cap * 2;
             char** grown = realloc(lines, (size_t)ncap * sizeof(char*));

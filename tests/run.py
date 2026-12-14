@@ -731,6 +731,17 @@ SUITE_MAP = [
      ("src/core/common.c", "include/common.h", "src/daemon/fuse_daemon.c"),
      ("nsp_rehome_moved_entry", "nsp_new_entry_attrs"),
      "跨树搬移的落位属性(rename 后按目标父目录重挂属主/mode)"),
+
+    # 读入/跑出的口径：键行解析（整行注释与超长行不算键）、有界行读取（CRLF 与
+    # 读错误）、FUSE 路径用户层溢出、有界命令执行（跨读边界的 512 字节、输出先
+    # 结束不等于命令结束、调用方 stdout 关闭时管道抢 fd 1）。四件事都是「静默
+    # 丢数据/静默判成功」，症状不出现在报错里，只能靠用例挡住。
+    (("test_logic_review_1214.py",),
+     ("src/core/nsp_ini_store.c", "include/nsp_ini_store.h", "src/core/nsp_util.c",
+      "include/nsp_util.h", "src/core/common.c", "include/common.h"),
+     ("nsp_ini_key_count", "nsp_getline_capped", "nsp_snprintf_dyn",
+      "common_parse_user_layer", "common_run_cmd_lines"),
+     "读入/跑出口径(nsp_ini_store/nsp_util/common：键行、有界行、用户层、有界命令)"),
 ]
 
 
@@ -774,6 +785,7 @@ LAYERS = {
             "test_acl_whitelist_lifetime.py",
             "test_sys_pkg_isolation.py",
             "test_cmd_bounded_pm.py",
+            "test_logic_review_1214.py",
             "test_cfg_reload_lock.py",
             "test_async_refresh.py",
             "test_reload_stage.py",

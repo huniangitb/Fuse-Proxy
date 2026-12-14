@@ -390,6 +390,13 @@ int nsp_snprintf_dyn(char* fixed, size_t fixed_sz, char** heap_out, size_t max,
         return -1;
     }
     if ((size_t)need < fixed_sz) {
+        /* 装得进栈缓冲不等于合法：上限对两条路径必须同口径，否则同一个字符串
+           走堆路径报 ENAMETOOLONG、走栈路径却被接受 */
+        if ((size_t)need >= nsp_dyn_limit(max)) {
+            va_end(aq);
+            errno = ENAMETOOLONG;
+            return -1;
+        }
         va_end(aq);
         return need;
     }
@@ -436,7 +443,13 @@ int nsp_getline_capped(FILE* fp, char** buf, size_t* cap, size_t max, size_t* ou
     (*buf)[0] = '\0';
     for (;;) {
         if (!fgets(*buf + len, *cap - len, fp)) {
-            /* 读失败但已有内容 = 末行无换行：仍算一行 */
+            /* 读错误不是行结束：已读到的半行是**半行**，不能当完整末行交给
+               调用方（规则读取会据此丢弃后面本来有效的行） */
+            if (ferror(fp)) {
+                errno = EIO;
+                return -1;
+            }
+            /* 文件到此结束但已有内容 = 末行无换行：仍算一行 */
             if (len > 0) {
                 if (max > 0 && len > max) return -2;
                 if (out_len) *out_len = len;
@@ -469,7 +482,10 @@ int nsp_getline_capped(FILE* fp, char** buf, size_t* cap, size_t max, size_t* ou
             return ferror(fp) ? -1 : -2;
         }
         size_t ncap = *cap * 2;
-        if (max > 0 && ncap > max + 2) ncap = max + 2;
+        /* 上限要给「正文 + CR + LF + NUL」留满：只留 max+2 时，正文正好 max
+           字节并以 CRLF 结尾的行会在见到 LF 之前就填满缓冲，被判成超长丢掉，
+           而同样的正文用 LF 结尾却合法。 */
+        if (max > 0 && ncap > max + 3) ncap = max + 3;
         if (max == 0 && ncap > NSP_DYN_FORMAT_MAX) {
             errno = EFBIG;
             return -1;

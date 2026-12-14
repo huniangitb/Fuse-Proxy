@@ -69,14 +69,21 @@ static void (*g_reload_hook)(void) = nullptr;
    槽的代际标签是配置发布代际（config_current_gen）：它随配置原子换代，槽无需
    遍历清理即整体失效，也不会出现「标签已新、内容还是旧」的窗口。 */
 #define FW_MON_CACHE_SIZE 2048
+/* 槽位字段全部走原子访问：写者由 g_mon_fill_lock 串行化，读者只用 seq 做
+   seqlock 判撕裂；若负载是普通字段，写者一开始填就会与读者构成数据竞争。
+   代际标签是二维的：gen = 配置发布代际（config_current_gen），aux = 非规则
+   产物（uid.map / sys_pkgs.cache）重装计数——后者不会触发配置发布，只靠
+   gen 无法让槽失效。 */
 typedef struct {
     _Atomic uint64_t seq; /* 奇数 = 写者进行中 */
-    uint64_t gen;
-    uid_t uid;
-    bool monitor;
+    _Atomic uint64_t gen;
+    _Atomic uint64_t aux;
+    _Atomic uint32_t uid;
+    _Atomic bool monitor;
 } FwMonSlot;
 
 static FwMonSlot g_mon_slots[FW_MON_CACHE_SIZE];
+static _Atomic uint64_t g_mon_aux = 0;
 static pthread_mutex_t g_mon_fill_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* 三层合并：应用显式 > 类别显式 > 全局（模块侧 config_parser 的 print_active_rules
@@ -122,15 +129,17 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
        （见 reload_once 的先后顺序），拿它当标签会把「按旧配置算出的结果」记成新
        代际，此后每次重载都继续命中，结果永久不生效。 */
     uint64_t cur_gen = config_current_gen();
+    uint64_t cur_aux = atomic_load_explicit(&g_mon_aux, memory_order_relaxed);
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 填充进行中：重试 */
-        uid_t suid = s->uid;
-        uint64_t sgen = s->gen;
-        bool smon = s->monitor;
+        uid_t suid = (uid_t)atomic_load_explicit(&s->uid, memory_order_relaxed);
+        uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
+        uint64_t saux = atomic_load_explicit(&s->aux, memory_order_relaxed);
+        bool smon = atomic_load_explicit(&s->monitor, memory_order_relaxed);
         uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 != s2) continue; /* 快照撕裂：重试 */
-        if (suid == uid && sgen == cur_gen) return smon;
+        if (suid == uid && sgen == cur_gen && saux == cur_aux) return smon;
         break;
     }
 
@@ -139,9 +148,10 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
     pthread_mutex_lock(&g_mon_fill_lock);
     uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 1, memory_order_release);
-    s->uid = uid;
-    s->gen = read_gen;
-    s->monitor = on;
+    atomic_store_explicit(&s->uid, (uint32_t)uid, memory_order_relaxed);
+    atomic_store_explicit(&s->gen, read_gen, memory_order_relaxed);
+    atomic_store_explicit(&s->aux, cur_aux, memory_order_relaxed);
+    atomic_store_explicit(&s->monitor, on, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
     pthread_mutex_unlock(&g_mon_fill_lock);
     return on;
@@ -368,11 +378,15 @@ static CfgEvKind cfg_ev_classify(const char* name) {
 static void reload_pkg_only(void) {
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_release);
     fw_pkg_reload();
+    /* 配置视图没换代，monitor 槽的 gen 标签不变：靠 aux 让既有的三层合并
+       结果（应用/类别/全局）重算，否则改了 uid.map 也一直命中旧决策 */
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
 }
 
 static void reload_sys_pkg_only(void) {
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_release);
     sys_pkg_refresh();
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
 }
 
 /* 模块目录 watch 对账。模块目录**可能不存在**（部署里没有模块），此时无 watch
@@ -515,10 +529,12 @@ static void* config_monitor_thread(void* arg) {
                uid.map / sys_pkgs.cache 事件则即便规则视图未变也不跳过
                （那两个全局表仍需刷新） */
             reload_once(ev_pkg || ev_sys);
-        else if (ev_pkg)
-            reload_pkg_only();
-        else if (ev_sys)
-            reload_sys_pkg_only();
+        else if (ev_pkg || ev_sys) {
+            /* 同批里两种非规则产物都可能各自到达：两个表各刷一次，不能二选一
+               （先命中的那一支会把另一张表的需求吞掉） */
+            if (ev_pkg) reload_pkg_only();
+            if (ev_sys) reload_sys_pkg_only();
+        }
         if (inval_wd == wd) wd = -1;
         if (inval_wd == wd_mod) wd_mod = -1;
         for (int i = 0; i < appn; i++)

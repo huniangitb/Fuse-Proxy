@@ -7,6 +7,7 @@
 #include <fcntl.h>
 #include <limits.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <unistd.h>
@@ -149,8 +150,12 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     /* 父目录补建走守卫出口：存储根一级组件（/data/media 下的 0/999/obb）永不创建 */
     if (common_mkdir_within_storage(dir, 0775) != 0) return -errno;
 
-    char tmp[PATH_MAX + sizeof(FW_INGEST_TMP_SUFFIX)];
-    wn = snprintf(tmp, sizeof tmp, "%s%s", real, FW_INGEST_TMP_SUFFIX);
+    /* 临时名每次唯一：同一落点的并发物化（两个 worker 同时 close）靠它互不
+       覆盖，固定名会让两份回读交错写进同一文件、再原子改名成半成品。不可预测
+       同样防住对落点目录可写的应用预置同名符号链接。真正创建用 O_EXCL，
+       由 mkstemp 保证。 */
+    char tmp[PATH_MAX + sizeof(FW_INGEST_TMP_SUFFIX) + 8];
+    wn = snprintf(tmp, sizeof tmp, "%s%s.XXXXXX", real, FW_INGEST_TMP_SUFFIX);
     if (wn < 0 || (size_t)wn >= sizeof tmp) return -ENAMETOOLONG;
 
     const NspModuleOps* bops = NULL;
@@ -166,8 +171,12 @@ int fw_ingest_materialize(int slot, const char* fuse_path, uid_t uid, pid_t pid)
     }
     int fd = -1;
     if (rc == 0) {
-        fd = open(tmp, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0664);
-        if (fd < 0) rc = -errno;
+        fd = mkstemp(tmp);
+        if (fd < 0) {
+            rc = -errno;
+        } else {
+            (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        }
     }
     off_t off = 0;
     char buf[FW_INGEST_CHUNK];

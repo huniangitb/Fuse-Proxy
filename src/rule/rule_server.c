@@ -2185,8 +2185,10 @@ static bool export_logs_is_pkg(const char* name) {
 }
 
 /* 按宽前缀扫描，删除最旧的使剩余 ≤ keep 份；返回实际删除数。
-   循环删除而非只删一份：目录里堆积 N 份时一次调用即收敛（§A7-2）。 */
-static int export_logs_prune(const char* dir, int keep) {
+   循环删除而非只删一份：目录里堆积 N 份时一次调用即收敛（§A7-2）。
+   keep_name 是本次刚产出的包，绝不参与淘汰：同秒内 _9/_10 的字典序、以及时钟
+   回拨都会把它选成「最旧」，删完再走成功路径就是交出一个已经不存在的文件。 */
+static int export_logs_prune(const char* dir, int keep, const char* keep_name) {
     int removed = 0;
     for (;;) {
         DIR* d = opendir(dir);
@@ -2202,6 +2204,7 @@ static int export_logs_prune(const char* dir, int keep) {
             struct stat st;
             if (lstat(p, &st) != 0) continue; /* 不跟随软链 */
             count++;
+            if (keep_name && strcmp(p, keep_name) == 0) continue;
             if (!oldest[0] || st.st_mtime < oldest_mtime ||
                 (st.st_mtime == oldest_mtime && strcmp(p, oldest) < 0)) {
                 oldest_mtime = st.st_mtime;
@@ -2341,7 +2344,7 @@ static void handle_export_logs(int fd, json_object* req) {
     close(rfd);
 
     /* 成功发布后按宽前缀收敛到 LOG_EXPORT_KEEP 份（含本次） */
-    int pruned = export_logs_prune(exp_dir, LOG_EXPORT_KEEP);
+    int pruned = export_logs_prune(exp_dir, LOG_EXPORT_KEEP, out);
 
     json_object* data = json_object_new_object();
     json_object_object_add(data, "file", json_object_new_string(out));
