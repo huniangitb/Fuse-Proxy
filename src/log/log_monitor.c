@@ -1318,7 +1318,23 @@ static bool search_hit(int level, const char* msg, const char* key, int level_fi
            (!key || key[0] == '\0' || strstr(msg, key));
 }
 
-static void search_emit_line(int fd, time_t t, int level, const char* msg, const char* log_type) {
+/* 缓冲区套接字上的短写必须补写：漏掉的行会让 DONE 里的 remaining 与实际
+   发出的行数对不上，客户端翻页就会跳过记录。返回 false = 对端已不接收。 */
+static bool search_write_all(int fd, const char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+static bool search_emit_line(int fd, time_t t, int level, const char* msg, const char* log_type) {
     char line[MAX_MSG_LEN + 128];
     struct tm tm_info;
     localtime_r(&t, &tm_info);
@@ -1332,7 +1348,8 @@ static void search_emit_line(int fd, time_t t, int level, const char* msg, const
     } else {
         len = snprintf(line, sizeof(line), "%s|%s\n", time_buf, msg);
     }
-    write(fd, line, len);
+    if (len < 0 || (size_t)len >= sizeof(line)) return false;
+    return search_write_all(fd, line, (size_t)len);
 }
 
 /* 分页查询：内存环（newest→oldest）在前、落盘快照（newest→oldest）在后，
@@ -1362,8 +1379,9 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
             if (skip_count < offset)
                 skip_count++;
             else {
-                search_emit_line(fd, buf->data[idx].t, buf->data[idx].level, buf->data[idx].msg,
-                                 log_type);
+                if (!search_emit_line(fd, buf->data[idx].t, buf->data[idx].level,
+                                      buf->data[idx].msg, log_type))
+                    return; /* 对端已断：不再往下数，也不发 DONE */
                 sent_count++;
             }
         }
@@ -1375,8 +1393,9 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
                 if (skip_count < offset)
                     skip_count++;
                 else {
-                    search_emit_line(fd, disk->data[i].t, disk->data[i].level, disk->data[i].msg,
-                                     log_type);
+                    if (!search_emit_line(fd, disk->data[i].t, disk->data[i].level,
+                                          disk->data[i].msg, log_type))
+                        return;
                     sent_count++;
                 }
             }
@@ -1385,8 +1404,8 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
     (void)log_type; /* 保留参数供行格式分支使用；overflow 查询已移除 */
     int remaining = total_matched - (offset + sent_count);
     if (remaining < 0) remaining = 0;
-    snprintf(line, sizeof(line), "DONE|%d|%d\n", total_matched, remaining);
-    write(fd, line, strlen(line));
+    int dlen = snprintf(line, sizeof(line), "DONE|%d|%d\n", total_matched, remaining);
+    if (dlen > 0 && (size_t)dlen < sizeof(line)) (void)search_write_all(fd, line, (size_t)dlen);
 }
 static void add_active_client(ClientCtx* ctx) {
     ctx->next = g_active_clients;

@@ -69,14 +69,21 @@ static void (*g_reload_hook)(void) = nullptr;
    槽的代际标签是配置发布代际（config_current_gen）：它随配置原子换代，槽无需
    遍历清理即整体失效，也不会出现「标签已新、内容还是旧」的窗口。 */
 #define FW_MON_CACHE_SIZE 2048
+/* 槽位字段全部走原子访问：写者由 g_mon_fill_lock 串行化，读者只用 seq 做
+   seqlock 判撕裂；若负载是普通字段，写者一开始填就会与读者构成数据竞争。
+   代际标签是二维的：gen = 配置发布代际（config_current_gen），aux = 非规则
+   产物（uid.map / sys_pkgs.cache）重装计数——后者不会触发配置发布，只靠
+   gen 无法让槽失效。 */
 typedef struct {
     _Atomic uint64_t seq; /* 奇数 = 写者进行中 */
-    uint64_t gen;
-    uid_t uid;
-    bool monitor;
+    _Atomic uint64_t gen;
+    _Atomic uint64_t aux;
+    _Atomic uint32_t uid;
+    _Atomic bool monitor;
 } FwMonSlot;
 
 static FwMonSlot g_mon_slots[FW_MON_CACHE_SIZE];
+static _Atomic uint64_t g_mon_aux = 0;
 static pthread_mutex_t g_mon_fill_lock = PTHREAD_MUTEX_INITIALIZER;
 
 /* 三层合并：应用显式 > 类别显式 > 全局（模块侧 config_parser 的 print_active_rules
@@ -122,15 +129,17 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
        （见 reload_once 的先后顺序），拿它当标签会把「按旧配置算出的结果」记成新
        代际，此后每次重载都继续命中，结果永久不生效。 */
     uint64_t cur_gen = config_current_gen();
+    uint64_t cur_aux = atomic_load_explicit(&g_mon_aux, memory_order_relaxed);
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 填充进行中：重试 */
-        uid_t suid = s->uid;
-        uint64_t sgen = s->gen;
-        bool smon = s->monitor;
+        uid_t suid = (uid_t)atomic_load_explicit(&s->uid, memory_order_relaxed);
+        uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
+        uint64_t saux = atomic_load_explicit(&s->aux, memory_order_relaxed);
+        bool smon = atomic_load_explicit(&s->monitor, memory_order_relaxed);
         uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 != s2) continue; /* 快照撕裂：重试 */
-        if (suid == uid && sgen == cur_gen) return smon;
+        if (suid == uid && sgen == cur_gen && saux == cur_aux) return smon;
         break;
     }
 
@@ -139,9 +148,10 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
     pthread_mutex_lock(&g_mon_fill_lock);
     uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 1, memory_order_release);
-    s->uid = uid;
-    s->gen = read_gen;
-    s->monitor = on;
+    atomic_store_explicit(&s->uid, (uint32_t)uid, memory_order_relaxed);
+    atomic_store_explicit(&s->gen, read_gen, memory_order_relaxed);
+    atomic_store_explicit(&s->aux, cur_aux, memory_order_relaxed);
+    atomic_store_explicit(&s->monitor, on, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
     pthread_mutex_unlock(&g_mon_fill_lock);
     return on;
@@ -288,13 +298,28 @@ static bool recs_identical(const NspCfgRec* a, int an, const NspCfgRec* b, int b
     return true;
 }
 
+/* 非规则产物的轻量刷新（实现见「事件分流」一节）：规则视图读取失败时也要补做，
+   否则同批到达的 uid.map / sys_pkgs.cache 事件被消费掉，却没有任何人刷新它们 */
+static void reload_pkg_only(void);
+static void reload_sys_pkg_only(void);
+
 /* 读出主视图并换入；旧视图与旧过滤视图在推送完成后释放（见 publish）。
    also_nonrule：本批 inotify 事件里还含 uid.map / sys_pkgs.cache（非规则产物）——
    此时即便规则视图逐字未变也不能跳过：那两个全局表仍需刷新（见 C11 分流）。 */
-static void reload_once(bool also_nonrule) {
+static bool reload_once(bool also_nonrule) {
     NspCfgRec* new_recs = nullptr;
     int new_count = 0;
-    config_read_view(g_rules_path, &new_recs, &new_count);
+    if (config_read_view(g_rules_path, &new_recs, &new_count) < 0) {
+        /* 半份视图会顶掉在用的完整配置（规则静默消失），宁可不发布 */
+        LOG_ERR("规则视图读取失败，保留当前配置（%d 条）", g_rec_count);
+        /* 同批到达的 uid.map / sys_pkgs.cache 事件已被消费：它们的刷新与规则
+           重解析共用一次事件，这里不补做就再也没人做，两表会一直停在旧值 */
+        if (also_nonrule) {
+            reload_pkg_only();
+            reload_sys_pkg_only();
+        }
+        return false;
+    }
 
     /* C11：重解析结果与当前发布视图逐字相同 → 整条发布路径（代际递增 / 索引
        重建 / 过滤视图重建 / 模块推送）都无意义，直接返回。首次装载
@@ -303,7 +328,7 @@ static void reload_once(bool also_nonrule) {
     if (!also_nonrule && g_recs != nullptr &&
         recs_identical(new_recs, new_count, g_recs, g_rec_count)) {
         config_free_view(new_recs, new_count);
-        return;
+        return true;
     }
 
     /* 先递增代际使框架侧派生缓存（monitor 决策）失效，再换入新索引：
@@ -320,6 +345,9 @@ static void reload_once(bool also_nonrule) {
        一起冻住。sys 表有自己的锁与代际发布，与规则视图不需要同刻可见——
        reload_sys_pkg_only() 本来就是无锁调用，这里与之同口径。 */
     sys_pkg_refresh(); /* 重读 sys_pkgs.cache（injector 可能已更新落盘） */
+    /* 系统包表换了就作废 monitor 槽：本轮的规则代际与 aux 都可能和上一轮相同，
+       槽若只按代际命中，会把「按旧系统包表算出的类别」继续用下去 */
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
     /* 内建规则引擎的 uid→AppConfig 指针缓存不在这里作废：容器会在发布临界区
        （旧读者已排空、新读者仍封锁）内经 config_set_publish_invalidate_hook
        自动作废——发布后补调会留出「命中已释放指针」的窗口 */
@@ -340,6 +368,7 @@ static void reload_once(bool also_nonrule) {
     if (g_reload_hook) g_reload_hook();
 
     config_free_view(old_recs, old_count);
+    return true;
 }
 
 /* ---- 事件分流（C11）----
@@ -368,11 +397,15 @@ static CfgEvKind cfg_ev_classify(const char* name) {
 static void reload_pkg_only(void) {
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_release);
     fw_pkg_reload();
+    /* 配置视图没换代，monitor 槽的 gen 标签不变：靠 aux 让既有的三层合并
+       结果（应用/类别/全局）重算，否则改了 uid.map 也一直命中旧决策 */
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
 }
 
 static void reload_sys_pkg_only(void) {
     atomic_fetch_add_explicit(&g_gen, 1, memory_order_release);
     sys_pkg_refresh();
+    atomic_fetch_add_explicit(&g_mon_aux, 1, memory_order_release);
 }
 
 /* 模块目录 watch 对账。模块目录**可能不存在**（部署里没有模块），此时无 watch
@@ -515,10 +548,12 @@ static void* config_monitor_thread(void* arg) {
                uid.map / sys_pkgs.cache 事件则即便规则视图未变也不跳过
                （那两个全局表仍需刷新） */
             reload_once(ev_pkg || ev_sys);
-        else if (ev_pkg)
-            reload_pkg_only();
-        else if (ev_sys)
-            reload_sys_pkg_only();
+        else if (ev_pkg || ev_sys) {
+            /* 同批里两种非规则产物都可能各自到达：两个表各刷一次，不能二选一
+               （先命中的那一支会把另一张表的需求吞掉） */
+            if (ev_pkg) reload_pkg_only();
+            if (ev_sys) reload_sys_pkg_only();
+        }
         if (inval_wd == wd) wd = -1;
         if (inval_wd == wd_mod) wd_mod = -1;
         for (int i = 0; i < appn; i++)
@@ -558,13 +593,19 @@ int fw_config_init(const char* rules_path) {
         LOG_WRN("未提供 --rules= 路径，框架配置视图为空（模块将收不到任何规则）");
         return 0;
     }
-    reload_once(false); /* 首次装载：g_recs == nullptr，必发布初始视图 */
+    /* 首次装载：g_recs == nullptr，必发布初始视图。读盘失败时视图仍为空，
+       此时不能宣布「已加载」——空视图下所有规则判定都退化成默认行为 */
+    bool first_ok = reload_once(false);
     g_stop = false;
     if (pipe2(g_wake, O_NONBLOCK | O_CLOEXEC) != 0) g_wake[0] = g_wake[1] = -1;
     if (pthread_create(&g_monitor_tid, nullptr, config_monitor_thread, nullptr) == 0) {
         g_thread_started = true;
     } else {
         LOG_WRN("配置监控线程创建失败，规则热重载不可用");
+    }
+    if (!first_ok) {
+        LOG_ERR("框架配置首次加载失败，规则视图为空（等待热重载重试）: %s", g_rules_path);
+        return 0;
     }
     LOG("框架配置已加载: %d 条记录 (rules=%s)", g_rec_count, g_rules_path);
     return 0;

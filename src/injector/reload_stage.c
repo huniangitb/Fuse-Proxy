@@ -71,8 +71,13 @@ static void* rs_worker(void* arg) {
         pthread_mutex_unlock(&g_rs_mu);
         NspCfgRec* recs = nullptr;
         int count = 0;
-        (void)config_read_view(path, &recs, &count);
+        int read_rc = config_read_view(path, &recs, &count);
         pthread_mutex_lock(&g_rs_mu);
+        if (read_rc < 0) {
+            /* 读取失败不发布：槽里保持上一份完整视图，主循环不会拿着半份配置重建 */
+            if (g_rs_stop) break;
+            continue;
+        }
         if (g_rs_stop) { /* 退出优先：本轮结果丢弃，不发布也不留槽 */
             if (recs) config_free_view(recs, count);
             break;

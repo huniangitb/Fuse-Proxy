@@ -493,6 +493,10 @@ static int fw_exists_lookup(const char* fuse_path, const char* real_path) {
         unsigned v2 = atomic_load_explicit(&s->ver, memory_order_relaxed);
         if (v1 == v2) return hit ? 1 : 0;
     }
+    /* 版本必须在 lstat **之前**取：失效可能正好落在这两步之间，用 lstat 之后的
+       版本当 CAS 期望值就能把「失效前算出的旧答案」重新认领回缓存，此后 TTL 内
+       一直回答一个已经被推翻的结果。先取版本，中间发生失效 CAS 必然失败。 */
+    unsigned v_pre = atomic_load_explicit(&s->ver, memory_order_relaxed);
     int ex = 0;
     if (real_path && real_path[0]) {
         struct stat st;
@@ -507,7 +511,7 @@ static int fw_exists_lookup(const char* fuse_path, const char* real_path) {
     if (strnlen(fuse_path, FW_EVENTS_PATH_MAX) >= FW_EVENTS_PATH_MAX ||
         strnlen(real_path ? real_path : "", FW_EVENTS_PATH_MAX) >= FW_EVENTS_PATH_MAX)
         return ex;
-    unsigned v = atomic_load_explicit(&s->ver, memory_order_relaxed);
+    unsigned v = v_pre;
     if (!(v & 1u) &&
         atomic_compare_exchange_strong_explicit(&s->ver, &v, v | 1u, memory_order_acq_rel,
                                                memory_order_relaxed)) {
@@ -828,7 +832,10 @@ static void fw_coalesce_push(const FwEventRec* rec) {
         if (g_coalesce[i].used) {
             /* 同路径同类别才合并：write_done 与 media_refresh 对同一文件是两件事
                （一个说"写了"，一个说"现在必须进媒体库"），合并会吃掉后者 */
-            if (g_coalesce[i].rec.kind == rec->kind &&
+            /* 键必须含 uid：同一条 fuse 路径对不同调用方可能解析到不同落点
+               （沙盒/私有树），只按 (kind, fuse_path) 合并会让后一条覆盖前一条，
+               前一个 uid 的事件就此消失 */
+            if (g_coalesce[i].rec.kind == rec->kind && g_coalesce[i].rec.uid == rec->uid &&
                 strcmp(g_coalesce[i].rec.fuse_path, rec->fuse_path) == 0) {
                 g_coalesce[i].rec = *rec;
                 return;

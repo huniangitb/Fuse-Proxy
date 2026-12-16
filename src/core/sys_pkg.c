@@ -62,18 +62,19 @@ static void sys_pkg_free_table(SysPkgTable* table) {
     free(table);
 }
 
-static void sys_pkg_add(SysPkgTable* table, const char* pkg) {
-    if (!pkg || !pkg[0]) return;
+static bool sys_pkg_add(SysPkgTable* table, const char* pkg) {
+    if (!pkg || !pkg[0]) return true;
     unsigned int h = sys_pkg_hash(pkg);
     for (SysPkgEntry* e = table->hash[h]; e; e = e->next) {
-        if (strcmp(e->pkg, pkg) == 0) return;
+        if (strcmp(e->pkg, pkg) == 0) return true;
     }
     SysPkgEntry* n = malloc(sizeof(SysPkgEntry));
-    if (!n) return;
+    if (!n) return false;
     strncpy(n->pkg, pkg, sizeof(n->pkg) - 1);
     n->pkg[sizeof(n->pkg) - 1] = '\0';
     n->next = table->hash[h];
     table->hash[h] = n;
+    return true;
 }
 
 static void sys_pkg_cache_path(char* out, size_t sz) {
@@ -115,10 +116,23 @@ static void sys_pkg_save_file(const SysPkgTable* table) {
         LOG_WRN("sys_pkgs.cache 落盘失败: path=%s errno=%d(%s)", tmp, errno, strerror(errno));
         return;
     }
-    for (int i = 0; i < SYS_PKG_HASH_SIZE; i++) {
-        for (SysPkgEntry* e = table->hash[i]; e; e = e->next) fprintf(fp, "%s\n", e->pkg);
+    bool wrote = true;
+    for (int i = 0; i < SYS_PKG_HASH_SIZE && wrote; i++) {
+        for (SysPkgEntry* e = table->hash[i]; e; e = e->next) {
+            if (fprintf(fp, "%s\n", e->pkg) < 0) {
+                wrote = false;
+                break;
+            }
+        }
     }
-    fclose(fp);
+    /* 缓冲刷盘失败只在 close 报出：不检查就会把残缺缓存 rename 覆盖旧文件，
+       之后依赖磁盘缓存的进程整片漏判系统包 */
+    if (fclose(fp) != 0) wrote = false;
+    if (!wrote) {
+        LOG_WRN("sys_pkgs.cache 写入失败: %s errno=%d(%s)", tmp, errno, strerror(errno));
+        unlink(tmp);
+        return;
+    }
     /* 内容与目标一致则不动目标文件：避免「刷新 → 落盘 → inotify 事件 → 再刷新」的
        自激环（fw_config 按 ev->name 把 sys_pkgs.cache 事件分流为「只刷新」，见 C11） */
     if (sys_pkg_same_content(tmp, path)) {
@@ -143,7 +157,7 @@ static void sys_pkg_load_file(SysPkgTable* table) {
         size_t len = strlen(line);
         while (len > 0 && (line[len - 1] == '\n' || line[len - 1] == '\r')) line[--len] = '\0';
         if (line[0]) {
-            sys_pkg_add(table, line);
+            (void)sys_pkg_add(table, line); /* cache 装载是降级路径：单条分配失败只少一条 hint */
             n++;
         }
     }
@@ -171,6 +185,7 @@ static void sys_pkg_free_tmp(SysPkgTmp* head); /* 前置声明：失败路径回
 typedef struct {
     SysPkgTmp* head;
     int count;
+    bool oom; /* 有一条包名入链失败：整轮结果缺条目，不能当成完整表 */
 } SysPkgPmCtx;
 
 /* 逐行解析 pm 输出（旧实现 fgets 逐行，语义一致；切行由 common_run_cmd_lines 做） */
@@ -186,7 +201,11 @@ static void sys_pkg_pm_line(const char* line, void* ctx) {
     if (colon) *colon = '\0';
     if (!pkg[0]) return;
     SysPkgTmp* n = malloc(sizeof(SysPkgTmp));
-    if (!n) return;
+    if (!n) {
+        /* 少一条包名就是少一个系统应用：由收集侧整轮作废，别让残缺表发布出去 */
+        c->oom = true;
+        return;
+    }
     strncpy(n->pkg, pkg, sizeof(n->pkg) - 1);
     n->pkg[sizeof(n->pkg) - 1] = '\0';
     n->next = c->head;
@@ -195,7 +214,7 @@ static void sys_pkg_pm_line(const char* line, void* ctx) {
 }
 
 static SysPkgTmp* sys_pkg_collect_pm(bool* timed_out) {
-    SysPkgPmCtx c = {.head = NULL, .count = 0};
+    SysPkgPmCtx c = {.head = NULL, .count = 0, .oom = false};
     if (timed_out) *timed_out = false;
     if (common_run_cmd_lines("pm list packages -s 2>/dev/null", SYS_PKG_PM_BUDGET_MS, sys_pkg_pm_line,
                              &c, timed_out) != 0) {
@@ -205,6 +224,11 @@ static SysPkgTmp* sys_pkg_collect_pm(bool* timed_out) {
     }
     if (timed_out && *timed_out) {
         /* 半截输出不可信：丢弃并返回 NULL（绝不给调用方一个已释放的 head） */
+        sys_pkg_free_tmp(c.head);
+        return NULL;
+    }
+    if (c.oom) {
+        LOG_WRN("sys_pkg: pm 结果节点分配失败，本轮丢弃（避免残缺表把系统应用判成普通应用）");
         sys_pkg_free_tmp(c.head);
         return NULL;
     }
@@ -267,8 +291,11 @@ static void sys_pkg_free_tmp(SysPkgTmp* head) {
 }
 
 /* 构建者独占候选表，无需读者锁。 */
-static void sys_pkg_merge_tmp(SysPkgTable* table, SysPkgTmp* head) {
-    for (SysPkgTmp* t = head; t; t = t->next) sys_pkg_add(table, t->pkg);
+static bool sys_pkg_merge_tmp(SysPkgTable* table, SysPkgTmp* head) {
+    for (SysPkgTmp* t = head; t; t = t->next) {
+        if (!sys_pkg_add(table, t->pkg)) return false;
+    }
+    return true;
 }
 
 /* from_query：构建由查询侧（sys_pkg_is_system，生产里在 config_lock_read 内）触发。
@@ -302,8 +329,14 @@ static void sys_pkg_build_and_publish(uint64_t epoch, bool allow_pm, bool from_q
                 sys_pkg_load_file(table);
                 degraded = true;
                 cache_empty = !sys_pkg_table_nonempty(table);
+            } else if (!sys_pkg_merge_tmp(table, tmp)) {
+                /* 合并期节点分配失败 = 表缺条目：发布出去会把系统应用判成普通应用
+                   （类别段、SYSTEM_APPS 判定、包名归属全错），比"这一轮没有新表"
+                   更糟。丢弃本轮并登记复查，等下一轮重建。 */
+                LOG_WRN("sys_pkg: 合并候选表分配失败，本轮不发布");
+                sys_pkg_free_table(table);
+                table = NULL;
             } else {
-                sys_pkg_merge_tmp(table, tmp);
                 pthread_mutex_lock(&g_sys_pkg_save_mutex);
                 pthread_mutex_lock(&g_sys_pkg_mutex);
                 bool current = epoch == g_sys_pkg_epoch && allow_pm == g_sys_pkg_allow_pm;
@@ -321,6 +354,7 @@ static void sys_pkg_build_and_publish(uint64_t epoch, bool allow_pm, bool from_q
         }
     }
     SysPkgTable* old = NULL;
+    bool published = false;
     pthread_mutex_lock(&g_sys_pkg_mutex);
     if (epoch == g_sys_pkg_epoch && allow_pm == g_sys_pkg_allow_pm) {
         if (table) {
@@ -328,6 +362,7 @@ static void sys_pkg_build_and_publish(uint64_t epoch, bool allow_pm, bool from_q
             g_sys_pkg_table = table;
             table = NULL;
             g_sys_pkg_loaded = true;
+            published = true;
             /* 降级且 cache 为空：空表不能钉住（cache 由 injector 的 pm 成功后写回）。
                登记复查时刻，查询侧到点自动重读 cache（µs 级，永不 fork pm）。 */
             if (degraded && cache_empty) {
@@ -337,6 +372,10 @@ static void sys_pkg_build_and_publish(uint64_t epoch, bool allow_pm, bool from_q
             }
         }
         g_sys_pkg_loading = false;
+        /* 本轮没发布（表分配失败/合并失败）：复查标记已在 sys_pkg_load_due 里清掉，
+           不重新登记就再没有「到点自动重读 cache」这条恢复路径——g_sys_pkg_loaded
+           仍为真，此后所有查询都拿不到表也不会重试。 */
+        if (!published) sys_pkg_set_recheck();
     }
     pthread_mutex_unlock(&g_sys_pkg_mutex);
     /* 读者不把节点带出 mutex，换表时旧表已无读者。迟到构建也在此回收。 */

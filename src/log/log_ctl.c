@@ -27,6 +27,26 @@
 
 static volatile sig_atomic_t g_running = 1;
 
+/* QUERY_* 的行协议按冒号分段、按换行分命令：关键字里的 % : CR LF 必须先转义成
+   %XX（服务端 query_key_decode 原地还原），否则 a:b 会把 limit/offset 顶到错位
+   分段、换行等于往协议里注入一条新命令。返回 false = 关键字太长放不下。 */
+static int query_key_encode(const char* in, char* out, size_t cap) {
+    size_t w = 0;
+    for (const char* p = in; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '%' || c == ':' || c == '\n' || c == '\r') {
+            if (w + 3 >= cap) return 0;
+            snprintf(out + w, cap - w, "%%%02X", c);
+            w += 3;
+        } else {
+            if (w + 1 >= cap) return 0;
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
+    return 1;
+}
+
 /* 配置根目录与主配置路径：默认编译期 CONFIG_DIR，可经 --config-dir 覆盖
    （与 rule_server 同名选项一致，测试可指向临时目录，无需写 /var/fuse-proxy）。
    g_main_conf 由 config_paths_init 在参数解析后填充。 */
@@ -1485,7 +1505,11 @@ int main(int argc, char* argv[]) {
         close(sock);
         return 1;
     }
-    char cmd[128];
+    /* 关键字转义后会变长（最多 3 倍），命令行缓冲相应放大；整行放不下时按失败
+       退出，不能把截断的行发出去——服务端只在见到换行时分发命令，截断行会被
+       当成半条命令丢掉，而客户端仍会以 0 退出。 */
+    char cmd[512];
+    int cw = 0;
     if (strstr(pos_args[0], "search") != NULL) {
         const char* key = "";
         const char* limit = "100";
@@ -1494,16 +1518,45 @@ int main(int argc, char* argv[]) {
         if (pos_idx > 2) limit = pos_args[2];
         if (pos_idx > 3) offset = pos_args[3];
         const char* level = level_arg ? level_arg : "-1";
-        snprintf(cmd, sizeof(cmd), "QUERY_%s:%s:%s:%s:%s\n",
-                 strstr(pos_args[0], "io") ? "IO" : "SYS", level, key, limit, offset);
+        char key_enc[192];
+        if (!query_key_encode(key, key_enc, sizeof(key_enc))) {
+            fprintf(stderr, "关键字过长（上限 %zu 字节）\n", sizeof(key_enc) / 3);
+            close(sock);
+            return 1;
+        }
+        cw = snprintf(cmd, sizeof(cmd), "QUERY_%s:%s:%s:%s:%s\n",
+                      strstr(pos_args[0], "io") ? "IO" : "SYS", level, key_enc, limit, offset);
+        if (cw < 0 || (size_t)cw >= sizeof(cmd)) {
+            fprintf(stderr, "命令行过长\n");
+            close(sock);
+            return 1;
+        }
     } else if (strstr(pos_args[0], "clear") != NULL) {
-        snprintf(cmd, sizeof(cmd), "CLEAR_%s\n", strstr(pos_args[0], "io") ? "IO" : "SYS");
+        /* 清空通道按整名精确匹配：旧实现只判「含 io 子串」，任何写错或未知的名字
+           都落到 SYS 分支，等于输入一个错词就把系统日志环与磁盘快照一起清掉。 */
+        const char* ch = strcmp(pos_args[0], "clear-io") == 0   ? "IO"
+                         : strcmp(pos_args[0], "clear-sys") == 0 ? "SYS"
+                                                                 : nullptr;
+        if (!ch) {
+            close(sock);
+            usage(argv[0]);
+            return 1;
+        }
+        cw = snprintf(cmd, sizeof(cmd), "CLEAR_%s\n", ch);
+        if (cw < 0 || (size_t)cw >= sizeof(cmd)) {
+            close(sock);
+            return 1;
+        }
     } else {
         close(sock);
         usage(argv[0]);
         return 1;
     }
-    write(sock, cmd, strlen(cmd));
+    /* 只发组装好的这一条：写与长度必须同源，否则上面两处校验形同虚设 */
+    if (write(sock, cmd, (size_t)cw) != (ssize_t)cw) {
+        close(sock);
+        return 1;
+    }
     shutdown(sock, SHUT_WR);
     struct pollfd pfd = {.fd = sock, .events = POLLIN};
     if (poll(&pfd, 1, 5000) <= 0) {
@@ -1519,6 +1572,7 @@ int main(int argc, char* argv[]) {
     }
     size_t total = 0;
     ssize_t n;
+    bool read_err = false;
     while ((n = read(sock, resp + total, cap - 1 - total)) > 0) {
         total += (size_t)n;
         if (total >= cap - 1) {
@@ -1531,6 +1585,20 @@ int main(int argc, char* argv[]) {
             }
             resp = tmp;
         }
+    }
+    if (n < 0) read_err = true;
+    /* 没有收到任何响应（含对端在处理命令前断开、读到一半出错）不能算成功：
+       清空/查询都靠服务端回执确认，凭「写进去了」就报成功会把没执行的清空
+       记成已执行（清理脚本据此继续往下走）。 */
+    if (total == 0 || read_err) {
+        if (read_err) {
+            fprintf(stderr, "读取响应失败：%s\n", strerror(errno));
+        } else {
+            fprintf(stderr, "服务端无响应\n");
+        }
+        free(resp);
+        close(sock);
+        return 1;
     }
     if (total > 0) {
         resp[total] = '\0';

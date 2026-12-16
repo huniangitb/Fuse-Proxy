@@ -285,26 +285,44 @@ void all_apps_upsert(int pid, uid_t uid, const char* cmdline) {
     pthread_mutex_unlock(&g_all_apps_mutex);
 }
 
-/* 按包名查找存活的运行中应用（fnmatch 匹配完整 cmdline，支持 :process 后缀）。
-   用于规则变化响应快速定位 pid。 */
-bool all_apps_find_by_cmdline(const char* pkg, int* pid_out, uid_t* uid_out) {
-    if (!pkg) return false;
-    bool found = false;
+/* cmdline 与包名的匹配口径（与配置侧的包名口径一致）：完整命令名命中通配模式，
+   或命令名是「<包名>:<子进程>」。只按完整名比会漏掉 :worker/:push 这类进程——
+   它们是独立进程、各有自己的挂载命名空间，漏掉就等于该进程没挂上。 */
+static bool cmdline_matches_pkg(const char* pkg, const char* cmdline) {
+    if (fnmatch(pkg, cmdline, 0) == 0) return true;
+    /* 通配模式要按「去掉 :子进程 后缀的基名」再比一次：com.*.chat 能命中
+       com.example.chat，却命中不了 com.example.chat:worker，而后者是独立进程 */
+    const char* colon = strrchr(cmdline, ':');
+    if (colon) {
+        char base[256];
+        size_t n = (size_t)(colon - cmdline);
+        if (n < sizeof base) {
+            memcpy(base, cmdline, n);
+            base[n] = '\0';
+            if (fnmatch(pkg, base, 0) == 0) return true;
+        }
+    }
+    size_t n = strlen(pkg);
+    return n > 0 && strncmp(cmdline, pkg, n) == 0 && cmdline[n] == ':';
+}
+
+/* 按包名查找**全部**存活的运行中应用（cmdline 口径见 cmdline_matches_pkg）。
+   返回写入条数（≤ max）。同一包的多个进程、多个用户各自是独立挂载目标，
+   只认第一条会让其余进程漏挂/漏还原。 */
+int all_apps_find_by_cmdline(const char* pkg, int* pids, uid_t* uids, int max) {
+    if (!pkg || !pids || !uids || max <= 0) return 0;
+    int n = 0;
     pthread_mutex_lock(&g_all_apps_mutex);
-    for (int i = 0; i < ALL_APPS_HASH_SIZE && !found; i++) {
-        AllAppEntry* e = g_all_apps_hash[i];
-        while (e) {
-            if (kill(e->pid, 0) == 0 && fnmatch(pkg, e->cmdline, 0) == 0) {
-                if (pid_out) *pid_out = e->pid;
-                if (uid_out) *uid_out = e->uid;
-                found = true;
-                break;
-            }
-            e = e->next;
+    for (int i = 0; i < ALL_APPS_HASH_SIZE && n < max; i++) {
+        for (AllAppEntry* e = g_all_apps_hash[i]; e && n < max; e = e->next) {
+            if (kill(e->pid, 0) != 0 || !cmdline_matches_pkg(pkg, e->cmdline)) continue;
+            pids[n] = e->pid;
+            uids[n] = e->uid;
+            n++;
         }
     }
     pthread_mutex_unlock(&g_all_apps_mutex);
-    return found;
+    return n;
 }
 
 /* 移除已死进程（扫描刷新时清理，保留存活项） */
@@ -787,7 +805,7 @@ void audit_and_remount_specific_apps(ChangedPkg* changed, int count) {
             bool matched = false;
             for (int c = 0; c < count; c++) {
                 if ((changed[c].user_id == -1 || changed[c].user_id == user_id) &&
-                    (fnmatch(changed[c].pkg_name, cmd, 0) == 0)) {
+                    cmdline_matches_pkg(changed[c].pkg_name, cmd)) {
                     matched = true;
                     break;
                 }
@@ -863,23 +881,27 @@ void audit_and_remount_specific_apps(ChangedPkg* changed, int count) {
     /* 缓存补充：变更包不在追踪列表（如曾被停用的应用）时，从全量应用
        缓存快速定位运行中的 pid 立即挂载，无需等待应用重启或下次扫描 */
     for (int c = 0; c < count; c++) {
-        int pid = 0;
-        uid_t uid = 0;
-        if (!all_apps_find_by_cmdline(changed[c].pkg_name, &pid, &uid)) continue;
-        if (is_tracked(pid)) continue; /* 追踪列表已处理 */
-        char cmd[256] = {0};
-        if (!proc_get_cmdline(pid, cmd, sizeof cmd)) continue;
-        int user_id = uid / NSP_PER_USER_UID_STRIDE;
-        if (changed[c].user_id != -1 && changed[c].user_id != user_id) continue;
-        if (!is_target_app(cmd, uid, pid, false)) continue;
-        char target_path[128];
-        get_target_storage_path(uid, target_path, sizeof target_path);
-        bool has_fuse = is_project_fuse_cached(pid, target_path);
-        if (has_fuse) continue;
-        if (mnt_src) {
-            add_tracked(pid);
-            perform_app_mount(cmd, pid, uid, mnt_src, "缓存快速响应规则变化");
-            LOG("缓存响应: %s (PID: %d) 规则启用，立即挂载", cmd, pid);
+        int pids[ALL_APPS_FIND_MAX];
+        uid_t uids[ALL_APPS_FIND_MAX];
+        int np = all_apps_find_by_cmdline(changed[c].pkg_name, pids, uids, ALL_APPS_FIND_MAX);
+        for (int k = 0; k < np; k++) {
+            int pid = pids[k];
+            uid_t uid = uids[k];
+            if (is_tracked(pid)) continue; /* 追踪列表已处理 */
+            char cmd[256] = {0};
+            if (!proc_get_cmdline(pid, cmd, sizeof cmd)) continue;
+            int user_id = uid / NSP_PER_USER_UID_STRIDE;
+            if (changed[c].user_id != -1 && changed[c].user_id != user_id) continue;
+            if (!is_target_app(cmd, uid, pid, false)) continue;
+            char target_path[128];
+            get_target_storage_path(uid, target_path, sizeof target_path);
+            bool has_fuse = is_project_fuse_cached(pid, target_path);
+            if (has_fuse) continue;
+            if (mnt_src) {
+                add_tracked(pid);
+                perform_app_mount(cmd, pid, uid, mnt_src, "缓存快速响应规则变化");
+                LOG("缓存响应: %s (PID: %d) 规则启用，立即挂载", cmd, pid);
+            }
         }
     }
 }

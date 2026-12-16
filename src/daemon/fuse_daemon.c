@@ -1411,10 +1411,17 @@ static bool vfs_readdir_emit_raw(VfsReaddirCtx* d, const char* name) {
 /* 本地目录扫描：probe 条目级过滤（hidden/redirect_target）+ ht 去重 +
    lstat + filler，并记录 Android/data/obb/自身包名骨架项是否已出现。
    dp 由调用方打开并负责关闭。返回 false = filler 缓冲已满，须立即结束。 */
-static bool vfs_readdir_scan_local(VfsReaddirCtx* d, DIR* dp) {
+static bool vfs_readdir_scan_local(VfsReaddirCtx* d, DIR* dp, int* scan_err) {
     char item_sub_path[2048], item_fuse_path[2048], item_real_path[2048];
     struct dirent* de;
-    while ((de = readdir(dp)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        de = readdir(dp);
+        if (!de) {
+            /* 读目录出错与读完必须分开：当成读完会把半份目录报成完整列举 */
+            if (errno != 0 && scan_err) *scan_err = -errno;
+            break;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         /* 可见性判定走框架单点（C2）：路径归一/过长 fail-closed/uid 目录豁免/
            hidden+redirect_target 探测/Android/data|obb 自身包名，三条列举路径
@@ -1616,17 +1623,32 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
     DIR* dp = opendir(p);
     if (!dp) {
         int err = errno;
-        /* 骨架/虚拟目录允许无真实底层目录，不视为错误 */
-        if (!is_android_skel_dir(sub_path) &&
-            !(err == ENOENT && (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET))) {
+        /* 骨架目录与祖先/目标虚拟路径允许没有真实底层目录，不视为错误；
+           但只有「真的不存在」才算——EACCES/EMFILE/EIO 是实打实的列举失败，
+           按空目录放过去，应用会据此删/覆盖看不见的内容 */
+        bool no_backing = (err == ENOENT) &&
+                          (is_android_skel_dir(sub_path) || rr.virtual_kind == NSP_VK_ANCESTOR ||
+                           rr.virtual_kind == NSP_VK_TARGET);
+        if (!no_backing) {
             log_fuse_err("READDIR", path, err);
+            /* 所有失败都如实返回：普通目录在列举前消失也是失败（应用看到空目录
+               就会当成「里面没东西」继续删/覆盖），只有合成视图的路径可以没有
+               真实底层目录——那一种已在 no_backing 里放行 */
+            vfs_hash_free(&d.ht);
+            VFS_RETURN(-err);
         }
     } else {
-        bool scan_ok = vfs_readdir_scan_local(&d, dp);
+        int scan_err = 0;
+        bool scan_ok = vfs_readdir_scan_local(&d, dp, &scan_err);
         closedir(dp);
         if (!scan_ok) {
             vfs_hash_free(&d.ht);
             VFS_RETURN(0);
+        }
+        if (scan_err != 0) {
+            vfs_hash_free(&d.ht);
+            log_fuse_err("READDIR", path, -scan_err);
+            VFS_RETURN(scan_err);
         }
     }
     /* 合成阶段：任一 filler 缓冲已满即短路停止（各阶段返回码同为 0） */
@@ -2253,10 +2275,20 @@ static int recursive_rmdir(const char* path) {
     if (!d) return -errno;
     struct dirent* p;
     int r = 0;
-    while (!r && (p = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        p = readdir(d);
+        if (!p) {
+            if (errno != 0) r = -errno; /* 读目录出错不能被当成读完 */
+            break;
+        }
         if (!strcmp(p->d_name, ".") || !strcmp(p->d_name, "..")) continue;
         char buf[PATH_MAX];
-        snprintf(buf, sizeof(buf), "%s/%s", path, p->d_name);
+        int n = snprintf(buf, sizeof(buf), "%s/%s", path, p->d_name);
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         struct stat statbuf;
         if (lstat(buf, &statbuf) != 0) {
             r = -errno;
@@ -2266,6 +2298,7 @@ static int recursive_rmdir(const char* path) {
             r = recursive_rmdir(buf);
         else
             r = unlink(buf) == 0 ? 0 : -errno;
+        if (r != 0) break;
     }
     closedir(d);
     if (!r) r = rmdir(path) == 0 ? 0 : -errno;
@@ -2283,11 +2316,24 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
     if (!d) return -errno;
     struct dirent* p;
     int r = 0;
-    while (!r && (p = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        p = readdir(d);
+        if (!p) {
+            /* 读目录出错必须报错：旧实现把它当 EOF 返回成功，调用方随即删掉
+               源树 → 未列出的条目永久丢失 */
+            if (errno != 0) r = -errno;
+            break;
+        }
         if (!strcmp(p->d_name, ".") || !strcmp(p->d_name, "..")) continue;
         char s_path[PATH_MAX], d_path[PATH_MAX];
-        snprintf(s_path, sizeof(s_path), "%s/%s", src, p->d_name);
-        snprintf(d_path, sizeof(d_path), "%s/%s", dst, p->d_name);
+        int sn = snprintf(s_path, sizeof(s_path), "%s/%s", src, p->d_name);
+        int dn = snprintf(d_path, sizeof(d_path), "%s/%s", dst, p->d_name);
+        /* 截断的路径会指到别的条目上：宁可整体失败，也不按截短名继续 */
+        if (sn < 0 || (size_t)sn >= sizeof(s_path) || dn < 0 || (size_t)dn >= sizeof(d_path)) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         struct stat s_st;
         /* lstat 失败必须报错：旧实现静默跳过该条目仍返回成功，随后调用方
            删掉源树 → 条目永久丢失（§A2） */
@@ -2339,7 +2385,12 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
                     } else {
                         r = -EIO;
                     }
-                    close(fd_dst);
+                    /* 延迟写错误由 close 报出：不检查就会把残缺目标报成成功，
+                       调用方随即删源 */
+                    if (close(fd_dst) != 0 && copy_ok) {
+                        copy_ok = false;
+                        r = -errno;
+                    }
                     if (!copy_ok) unlink(d_path);
                 } else {
                     r = -errno;
@@ -2367,6 +2418,7 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
             LOG_WRN("跨设备复制：不支持的条目类型（mode=0%o）: %s", s_st.st_mode & 07777, s_path);
             r = -EOPNOTSUPP;
         }
+        if (r != 0) break;
     }
     closedir(d);
     return r;
@@ -2420,6 +2472,9 @@ static int vfs_rename_copy_file(const char* src, const char* dst, struct stat* s
     if (!buf) {
         close(fd_src);
         close(fd_dst);
+        /* 已创建的目标文件必须收回：临时名随即就位，残留空文件会被当成
+           搬移结果 */
+        unlink(dst);
         return -ENOMEM;
     }
     ssize_t r_len;
@@ -2451,7 +2506,7 @@ static int vfs_rename_copy_file(const char* src, const char* dst, struct stat* s
 #endif
     }
     close(fd_src);
-    close(fd_dst);
+    if (close(fd_dst) != 0 && copy_err == 0) copy_err = -errno; /* 延迟写错误 */
     if (copy_err < 0) {
         unlink(dst);
         return copy_err;
