@@ -119,8 +119,8 @@ uint64_t config_read_begin(void) {
             continue;
         }
         int slot = (int)((g1 >> 1) & 1);
-        atomic_fetch_add_explicit(&g_cfg_readers[s].cnt[slot], 1, memory_order_acq_rel);
-        if (atomic_load_explicit(&g_cfg_gen, memory_order_acquire) == g1) {
+        atomic_fetch_add_explicit(&g_cfg_readers[s].cnt[slot], 1, memory_order_seq_cst);
+        if (atomic_load_explicit(&g_cfg_gen, memory_order_seq_cst) == g1) {
             g_cfg_read_depth++;
             return g1; /* 稳定快照，持槽 */
         }
@@ -143,7 +143,7 @@ uint64_t config_current_gen(void) {
 
 uint64_t config_publish_begin(void) {
     uint64_t g = atomic_load_explicit(&g_cfg_gen, memory_order_relaxed);
-    atomic_store_explicit(&g_cfg_gen, g + 1, memory_order_release);
+    atomic_store_explicit(&g_cfg_gen, g + 1, memory_order_seq_cst);
     return g;
 }
 
@@ -174,7 +174,7 @@ void config_drain_readers(uint64_t old_gen) {
     for (;;) {
         bool busy = false;
         for (int i = 0; i < CFG_READER_MAX; i++) {
-            if (atomic_load_explicit(&g_cfg_readers[i].cnt[old_slot], memory_order_acquire) != 0) {
+            if (atomic_load_explicit(&g_cfg_readers[i].cnt[old_slot], memory_order_seq_cst) != 0) {
                 busy = true;
                 break;
             }
@@ -185,7 +185,7 @@ void config_drain_readers(uint64_t old_gen) {
 }
 
 void config_publish_end(uint64_t old_gen) {
-    atomic_store_explicit(&g_cfg_gen, old_gen + 2, memory_order_release);
+    atomic_store_explicit(&g_cfg_gen, old_gen + 2, memory_order_seq_cst);
     /* 放行后唤醒在 cfg_wait_publish() 里睡的读者（遗漏由 200µs 兜底覆盖） */
     __atomic_fetch_add(&g_cfg_publish_wake, 1, __ATOMIC_RELEASE);
     (void)syscall(SYS_futex, &g_cfg_publish_wake, FUTEX_WAKE_PRIVATE, INT_MAX, nullptr, nullptr, 0);
@@ -197,7 +197,7 @@ void config_publish_end(uint64_t old_gen) {
     for (;;) {
         bool busy = false;
         for (int i = 0; i < CFG_READER_MAX; i++) {
-            if (atomic_load_explicit(&g_cfg_readers[i].cnt[old_slot], memory_order_acquire) != 0) {
+            if (atomic_load_explicit(&g_cfg_readers[i].cnt[old_slot], memory_order_seq_cst) != 0) {
                 busy = true;
                 break;
             }
