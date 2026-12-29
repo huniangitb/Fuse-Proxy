@@ -137,7 +137,8 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
         uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
         uint64_t saux = atomic_load_explicit(&s->aux, memory_order_relaxed);
         bool smon = atomic_load_explicit(&s->monitor, memory_order_relaxed);
-        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
         if (s1 != s2) continue; /* 快照撕裂：重试 */
         if (suid == uid && sgen == cur_gen && saux == cur_aux) return smon;
         break;
@@ -148,6 +149,7 @@ bool fw_config_monitor_for(uid_t uid, pid_t tid) {
     pthread_mutex_lock(&g_mon_fill_lock);
     uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
     atomic_store_explicit(&s->seq, seq + 1, memory_order_release);
+    atomic_thread_fence(memory_order_release);
     atomic_store_explicit(&s->uid, (uint32_t)uid, memory_order_relaxed);
     atomic_store_explicit(&s->gen, read_gen, memory_order_relaxed);
     atomic_store_explicit(&s->aux, cur_aux, memory_order_relaxed);
