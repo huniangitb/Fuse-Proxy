@@ -469,14 +469,18 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
    判据必须按落点归类、不能按「属主是否与父目录相同」：应用私有树与共享存储可能被
    同一个 uid 拥有（私有树里的文件本来就归应用，父目录也可能归应用），此时属主一致
    却正是「来源树 mode 削到 0600」的典型现场。故这里不设「属主一致就早退」，只判
-   落点在不在共享存储；应用私有树的落点一律不动——那里的属主由 installd 的 ACL
-   体系决定，把共享存储的形状搬进去只会造出第二个共享存储。
+   落点归哪棵树。
+
+   私有树的落点按 nsp_new_entry_attrs 同一条窄口径补位：属主跟随目标父目录，普通
+   文件补组位（0060），目录与符号链接不动。此前这里对私有树整体早退，rename 落位与
+   新建两条路的口径分叉：QQ 群文件这类「写入临时名再改名落位」的条目保持 0600，
+   MediaProvider 直通视图等非属主身份读不到——而同一个文件若走 create 落位就是 0660。
 
    同属共享存储内部的改名也照同一口径收敛：宽度由树决定，不由上一次是谁写的决定。
 
    条目被搬的是**目录**时，收尾走整棵子树：rename 只换顶层名字，子树里每个条目都还
    带着来源树的属主与 mode，只重挂顶层等于让子文件继续「除写入者谁也读不了」。递归
-   只在落点已判为共享存储的分支里发生，私有树落点照旧一律不动。
+   只在落点已判为共享存储的分支里发生；私有树只处理普通文件（目录与符号链接不动，也不递归）。
 
    失败不致命：属性没挂上是可访问性问题，不该让 rename 本身失败（源可能已删，回滚
    只会连搬移一起丢掉），故只记日志。符号链接跳过：chmod 会穿透链接改到目标文件。 */
@@ -486,7 +490,8 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
    返回 true 表示条目是目录，调用方据此决定是否递归。 */
 static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path) {
     if (!log_path || log_path[0] != '/') return false;
-    if (!path_in_shared_storage(log_path)) return false;
+    bool shared = path_in_shared_storage(log_path);
+    if (!shared && !path_in_private_tree(log_path)) return false;
     struct stat pst;
     if (fstat(dfd, &pst) != 0) return false;
     int fd = openat(dfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
@@ -500,13 +505,19 @@ static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path)
         close(fd);
         return false;
     }
+    /* 私有树只收普通文件：目录与符号链接不动（目录放宽会造出第二个共享存储）。 */
+    if (!shared && !S_ISREG(est.st_mode)) {
+        close(fd);
+        return false;
+    }
     bool owner_changed = false;
     if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) {
         entry_set_owner_fd(fd, NULL, pst.st_uid, pst.st_gid);
         owner_changed = true;
     }
     mode_t want = est.st_mode & 07777;
-    mode_t final_mode = shared_storage_mode(want, &pst, S_ISDIR(est.st_mode));
+    mode_t final_mode =
+        shared ? shared_storage_mode(want, &pst, S_ISDIR(est.st_mode)) : (want | 0060);
     bool mode_ok = true;
     if (final_mode != want) mode_ok = entry_set_mode_fd(fd, final_mode);
     int mode_err = errno;
@@ -581,7 +592,8 @@ static void rehome_subtree(int dfd, const char* dir_path, int depth) {
 
 void nsp_rehome_moved_entry(const char* real_path) {
     if (!real_path || real_path[0] != '/') return;
-    if (!path_in_shared_storage(real_path)) return; /* 落点不在共享存储：整条路径无事可做 */
+    /* 共享存储与私有树都要收尾；私有树的目录/符号链接由 rehome_one_entry_at 早退。 */
+    if (!path_in_shared_storage(real_path) && !path_in_private_tree(real_path)) return;
     char parent[PATH_MAX];
     int wn = snprintf(parent, sizeof parent, "%s", real_path);
     if (wn <= 0 || (size_t)wn >= sizeof parent) return;
