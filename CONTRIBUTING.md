@@ -256,6 +256,29 @@ python3 scripts/commit_msg.py wrap .git/COMMIT_EDITMSG         # 只折行，不
 `--fix` / `wrap` 只折**正文**（标题超宽是「该重写」而不是「该折行」），并且：列表项保持
 结构、URL 不拆断、4 空格缩进的代码块原样保留、结果**幂等**（再跑一次不会变）。
 
+### 5.7 正式发布（版本 tag + GitHub Release）
+
+`dev` 上的自动预发布（`v<提交数>`、`--prerelease`、名称带 `-Test`）只是测试包。
+正式版从 `main` 出，版本号写死（如 `V2.0`），资产含符号包：
+
+1. `dev → main` 开 PR 并用**常规 merge commit** 合入（`gh pr merge --merge`），
+   不要把 `dev` squash 进 `main`（§1.1）。
+2. 在 `main` 上过验收门 `scripts/acceptance.sh`（G7/G8 人工确认照旧）。
+3. 把 `CHANGELOG.md` 的 `## 未发布` 改成正式版本段（如 `## V2.0`），随发布提交合入。
+4. 构建发布产物：主包 `scripts/android-build.sh build_android`；符号包
+   `scripts/android-build.sh build_android_sym -Dbuildtype=release -Db_lto=false
+   -Dstrip=false -Dc_args=-g -Dc_link_args=`（主构建已 strip，符号只能另建）。
+5. 用 `module-template/` 的临时副本做骨架（静态骨架不注入产物），打包：
+   `scripts/pack-module.sh -m "$SKELETON" -b build_android -s build_android_sym
+   -o <输出>/Namespace-Proxy-2.0.zip --release -v 2.0`——`--release` 让
+   `module.prop` 的 `version` 取 `-v`、名称去掉 `-Test`，`versionCode` 仍是
+   提交数；默认同时产出 `-symbols.zip`。
+6. 在 `main` 上打 annotated tag 并推送：`git tag -a v2.0 -m "…"`、
+   `git push origin v2.0`。
+7. 建正式 Release（**不带** `--prerelease`），资产为模块 zip 与符号包：
+   `gh release create v2.0 <zip> <zip>-symbols.zip --title "Namespace-Proxy V2.0"
+   --notes-file <发布说明>`。
+
 ## 6. 设备操作（生产级隔离）
 
 **真机视为生产环境。** 设备命令一律 `adb shell 'su -c …'`，
