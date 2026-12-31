@@ -11,8 +11,11 @@
  */
 #define _GNU_SOURCE 1
 #include <stdbool.h>
+#include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <sys/types.h>
 #include <unistd.h>
 
@@ -101,14 +104,28 @@ bool fw_rules_cross_app_pkg_allowed_snapshot(const char* pkg) {
 
 bool fw_rules_cross_app_capability(void) { return g_stub_capability; }
 
-/* 拒绝日志走 LOG_DBG → log_internal：驱动里吞掉（判定逻辑与日志无关） */
+/* 日志桩：判定逻辑不依赖日志，但启动期体检用 WRN 告警，本用例需检查告警与否。 */
 #include "nsp_log.h"
+static char g_log_buf[8192];
+static unsigned g_log_count;
 void log_internal(LogLevel level, const char* format, ...) {
     (void)level;
-    (void)format;
+    va_list ap;
+    va_start(ap, format);
+    int n = vsnprintf(g_log_buf + g_log_count, sizeof(g_log_buf) - g_log_count, format, ap);
+    va_end(ap);
+    if (n > 0 && g_log_count + (size_t)n < sizeof(g_log_buf)) g_log_count += (size_t)n;
+    else g_log_buf[g_log_count] = '\0';
 }
 
 #include "fw_acl.c"
+
+/* 折叠上限的兜底：老版本 fw_acl.c 没有这条折叠（也就没有这个宏）。给了兜底，
+   判别性才落在**行为**上（老源编译得过、用例红），而不是「宏不存在 → 编译失败」
+   这种没法区分实现优劣的红。 */
+#ifndef FW_ACL_TOPLEVEL_WRN_DETAIL_MAX
+#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 3
+#endif
 
 /* ---- 断言设施 ---- */
 static int g_fail;
@@ -137,6 +154,18 @@ static void expect_cls(const char* path, NspPathClass want, const char* want_own
         g_fail++;
         printf("❌ 分类 %s: 期望 %s(owner=%s) 实际 %s(owner=%s)\n", path, cls_name(want),
                want_owner ? want_owner : "-", cls_name(got), owner);
+    }
+}
+
+static void expect_container(const char* sub, bool want_hit, bool want_obb) {
+    bool obb = false;
+    bool hit = fw_acl_is_android_container(sub, &obb);
+    if (hit == want_hit && obb == want_obb) {
+        g_pass++;
+    } else {
+        g_fail++;
+        printf("❌ 容器判据 %s: 期望 hit=%d obb=%d 实际 hit=%d obb=%d\n", sub, (int)want_hit,
+               (int)want_obb, (int)hit, (int)obb);
     }
 }
 
@@ -245,6 +274,201 @@ static void expect_v(const char* what, NspAclVerdict got, NspAclVerdict want) {
     printf("❌ %s: 期望 verdict=%d 实际=%d\n", what, (int)want, (int)got);
 }
 
+/* ---- N. 启动期权限体检：AOSP 规范是 2770，0770/0700 损坏才修 ---- */
+static void case_repair_storage_toplevel(void) {
+    char base[] = "/tmp/fwacl_repair_XXXXXX";
+    if (!mkdtemp(base)) {
+        g_fail++;
+        printf("❌ 体检夹具 mkdtemp 失败\n");
+        return;
+    }
+    char user[512], sg_default[512], sg_user[512], plain[512], broken[512];
+    char vendor[512], def_2771[512], android[512];
+    snprintf(user, sizeof(user), "%s/0", base);
+    snprintf(sg_default, sizeof(sg_default), "%s/0/Download", base);
+    snprintf(sg_user, sizeof(sg_user), "%s/0/ReKernelFlasher", base);
+    snprintf(plain, sizeof(plain), "%s/0/Pictures", base);
+    snprintf(broken, sizeof(broken), "%s/0/Movies", base);
+    snprintf(vendor, sizeof(vendor), "%s/0/HyperOS_Sandbox", base);
+    snprintf(def_2771, sizeof(def_2771), "%s/0/Ringtones", base);
+    snprintf(android, sizeof(android), "%s/0/Android", base);
+    if (mkdir(user, 0700) || mkdir(sg_default, 0700) || mkdir(sg_user, 0700) ||
+        mkdir(plain, 0700) || mkdir(broken, 0700) || mkdir(vendor, 0700) ||
+        mkdir(def_2771, 0700) || mkdir(android, 0700) ||
+        chmod(sg_default, 02770) || chmod(sg_user, 02770) || chmod(plain, 0770) ||
+        chmod(broken, 0700) || chmod(vendor, 02771) || chmod(def_2771, 02771) ||
+        chmod(android, 02771)) {
+        g_fail++;
+        printf("❌ 体检夹具建目录失败\n");
+        goto cleanup;
+    }
+    g_log_count = 0;
+    fw_acl_repair_storage_toplevel(base);
+    struct stat st;
+    if (stat(sg_default, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2770 默认目录被改动: mode=%04o\n",
+               stat(sg_default, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (stat(sg_user, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2770 非默认目录被改动: mode=%04o\n",
+               stat(sg_user, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (strstr(g_log_buf, sg_default) || strstr(g_log_buf, sg_user)) {
+        g_fail++;
+        printf("❌ 2770 目录触发权限告警: %s\n", g_log_buf);
+    } else {
+        g_pass++;
+    }
+    if (stat(vendor, &st) != 0 || (st.st_mode & 07777) != 02771) {
+        g_fail++;
+        printf("❌ 2771 厂商容器目录被改动: mode=%04o\n",
+               stat(vendor, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (strstr(g_log_buf, vendor)) {
+        const char* line = strstr(g_log_buf, "顶层目录权限");
+        g_fail++;
+        printf("❌ 2771 厂商容器目录触发权限告警: %s\n", line ? line : g_log_buf);
+    } else {
+        g_pass++;
+    }
+    if (stat(def_2771, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 2771 默认目录未被修到 2770: mode=%04o\n",
+               stat(def_2771, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (stat(android, &st) != 0 || (st.st_mode & 07777) != 02771) {
+        g_fail++;
+        printf("❌ Android 骨架容器（2771）被改动: mode=%04o\n",
+               stat(android, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else {
+        g_pass++;
+    }
+    if (stat(plain, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 0770 默认目录未被修到 2770: mode=%04o\n",
+               stat(plain, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (!strstr(g_log_buf, "顶层目录权限异常")) {
+        g_fail++;
+        printf("❌ 0770 默认目录修正未记日志\n");
+    } else {
+        g_pass++;
+    }
+    if (stat(broken, &st) != 0 || (st.st_mode & 07777) != 02770) {
+        g_fail++;
+        printf("❌ 0700 默认目录未被修到 2770: mode=%04o\n",
+               stat(broken, &st) == 0 ? (unsigned)(st.st_mode & 07777) : 0);
+    } else if (!strstr(g_log_buf, "顶层目录权限异常")) {
+        g_fail++;
+        printf("❌ 0700 默认目录修正未记日志\n");
+    } else {
+        g_pass++;
+    }
+    /* ---- 用户目录的判据与折叠：正常形态不报，真异常才报且按上限折叠 ----
+       真机实测 /data/media/0 下的用户目录就是 0700/2700/0770/2770（属主 rwx、other
+       零位），旧判据把 0770 也当不合规，一次启动刷 27 条 WRN。判据只认两条真异常：
+       属主缺 rwx、other 有**写**位；other 仅可读（0755/2775）不算异常——文件自身
+       权限仍管得住内容，拿它报 WRN 只会给测试夹具刷屏。这里造两类：
+       8 个正常形态（含 0755/2775 这类只读暴露，一条都不许报）+ 5 个真异常
+       （属主缺 w 或 other 有写位），断言逐条只报前 FW_ACL_TOPLEVEL_WRN_DETAIL_MAX
+       条、其余并成一条汇总，且判决不变——一个目录都不许被 chmod。 */
+    enum { N_NORMAL = 8, N_ODD = 5 };
+    static const mode_t user_normal[N_NORMAL] = {0700, 02700, 0770, 02770,
+                                                 0755, 02775, 0705, 0704};
+    static const mode_t user_odd[N_ODD] = {0777, 0757, 0703, 0500, 0000};
+    char user_dirs[N_NORMAL + N_ODD][512];
+    bool offenders_ok = true;
+    for (int i = 0; i < N_NORMAL; i++) {
+        snprintf(user_dirs[i], sizeof(user_dirs[i]), "%s/0/UserDir%d", base, i);
+        if (mkdir(user_dirs[i], 0700) != 0 || chmod(user_dirs[i], user_normal[i]) != 0)
+            offenders_ok = false;
+    }
+    for (int i = 0; i < N_ODD; i++) {
+        snprintf(user_dirs[N_NORMAL + i], sizeof(user_dirs[N_NORMAL + i]), "%s/0/OddDir%d",
+                 base, i);
+        if (mkdir(user_dirs[N_NORMAL + i], 0700) != 0 ||
+            chmod(user_dirs[N_NORMAL + i], user_odd[i]) != 0)
+            offenders_ok = false;
+    }
+    if (!offenders_ok) {
+        g_fail++;
+        printf("❌ 折叠夹具建目录失败\n");
+    } else {
+        g_log_buf[0] = '\0';
+        g_log_count = 0;
+        fw_acl_repair_storage_toplevel(base);
+        unsigned detail = 0;
+        for (const char* p = g_log_buf;
+             (p = strstr(p, "顶层目录权限异常（用户目录")) != NULL; p++)
+            detail++;
+        if (detail != FW_ACL_TOPLEVEL_WRN_DETAIL_MAX) {
+            g_fail++;
+            printf("❌ 用户目录告警未按上限折叠: 逐条 %u 条，期望 %d 条\n", detail,
+                   FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
+        } else {
+            char want_sum[64];
+            snprintf(want_sum, sizeof(want_sum), "另有 %d 个用户顶层目录权限异常",
+                     N_ODD - FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
+            if (!strstr(g_log_buf, want_sum)) {
+                g_fail++;
+                printf("❌ 折叠后缺汇总计数行: %s\n", g_log_buf);
+            } else {
+                g_pass += 2;
+            }
+        }
+        /* 正常形态（含 0755/2775 只读暴露）一条都不许报：旧判据在这里必红。 */
+        bool normal_quiet = true;
+        for (int i = 0; i < N_NORMAL; i++)
+            if (strstr(g_log_buf, user_dirs[i])) normal_quiet = false;
+        if (normal_quiet) {
+            g_pass++;
+        } else {
+            g_fail++;
+            printf("❌ 正常形态的用户目录被报成异常（0700/2700/0770/2770 都合法）: %s\n",
+                   g_log_buf);
+        }
+        /* 判决不变：真异常也一个都不许改。 */
+        bool untouched = true;
+        for (int i = N_NORMAL; i < N_NORMAL + N_ODD; i++) {
+            struct stat ost;
+            if (stat(user_dirs[i], &ost) != 0 ||
+                (ost.st_mode & 07777) != (user_odd[i - N_NORMAL] & 07777))
+                untouched = false;
+        }
+        if (untouched) {
+            g_pass++;
+        } else {
+            g_fail++;
+            printf("❌ 折叠后用户目录被改动（应只告警不修正）\n");
+        }
+        for (int i = 0; i < N_NORMAL + N_ODD; i++) {
+            chmod(user_dirs[i], 0700); /* 0500/0000 之类先放开，rmdir 需要父目录可写 */
+            rmdir(user_dirs[i]);
+        }
+    }
+cleanup:
+    chmod(broken, 0700);
+    chmod(plain, 0700);
+    chmod(vendor, 0700);
+    chmod(def_2771, 0700);
+    chmod(android, 0700);
+    rmdir(broken);
+    rmdir(plain);
+    rmdir(vendor);
+    rmdir(def_2771);
+    rmdir(android);
+    rmdir(sg_default);
+    rmdir(sg_user);
+    rmdir(user);
+    rmdir(base);
+}
+
 int main(void) {
     /* ---- A. 路径分类（AOSP PATTERN_OWNED_PATH 的等价物）---- */
     expect_cls("/", NSP_PATH_ROOT, "");
@@ -260,7 +484,55 @@ int main(void) {
     expect_cls("/0/Android/data/com.other.app/files/a.db", NSP_PATH_OWNED, "com.other.app");
     expect_cls("/0/Android/obb/com.other.app", NSP_PATH_OWNED, "com.other.app");
     expect_cls("/0/Android/media/com.other.app", NSP_PATH_ANDROID_MEDIA, "com.other.app");
+    /* 包目录里的条目归应用自己管：改名限制只到包目录这一层 */
+    expect_cls("/0/Android/media/com.other.app/a.mp3", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/media/com.other.app/sub/x.m4a", NSP_PATH_NORMAL, "");
     expect_cls("/0/Android/data/.nomedia", NSP_PATH_NORMAL, "");
+
+    /* ---- A2. 折叠分类：内核对 /data/media 整棵树做 casefold（UTF8_NFDICF：
+       NFD + 删 Default_Ignorable_Code_Point + 全量 casefold），所以带可忽略
+       码点或大小写变体的写法在内核里就是同一个目录。分类必须同口径，否则
+       同一路径会被判成普通目录而放行。 ---- */
+    expect_cls("/0/Android/data\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\u200B/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/Android/obb\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/obb\u200B/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/Android/media\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/media\u200B/com.other.app", NSP_PATH_ANDROID_MEDIA, "com.other.app");
+    expect_cls("/0/\u00ADAndroid/d\u034Fata", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\uFE0F", NSP_PATH_SKELETON, "");
+    expect_cls("/0/Android/data\u2060/com.other.app/files/a.db", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/0/aNdRoId/DAta/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    /* U+180F 是唯一在本机上不折叠的候选码点：它在内核眼里是另一个名字，
+       按普通路径处理，不得被折叠成 data。 */
+    expect_cls("/0/Android/data\u180F", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/data\u180F/com.other.app", NSP_PATH_NORMAL, "");
+    /* 顶层目录同样折叠：内核里 /DC\u200BIM 就是 /DCIM，结构规则照旧生效 */
+    expect_cls("/0/DC\u200BIM", NSP_PATH_TOPLEVEL, "");
+    expect_cls("/0/DCIM/a\u200B.jpg", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Android/data\u200B/.nomedia", NSP_PATH_NORMAL, "");
+    /* 非折叠的普通名字不受影响：emoji ZWJ 序列里的 U+200D 只是名字的一部分 */
+    expect_cls("/0/DCIM/\U0001F468\u200D\U0001F469\u200D\U0001F467.jpg", NSP_PATH_NORMAL, "");
+    expect_cls("/0/Pictures/\U0001F468\u200D\U0001F469\u200D\U0001F467", NSP_PATH_NORMAL, "");
+    /* user 层同样折叠："/<U+200B>0/..." 清理后就是 "/0/..."，首段不认出来
+       就会漏掉容器判定，直接落到真实目录 */
+    expect_cls("/\u200B0", NSP_PATH_USER_ROOT, "");
+    expect_cls("/\u200B0/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/0\u200B/Android/data", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/obb", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data\u200B", NSP_PATH_SKELETON, "");
+    expect_cls("/\u200B0/Android/data/com.other.app", NSP_PATH_OWNED, "com.other.app");
+    expect_cls("/\u200B0/Download", NSP_PATH_TOPLEVEL, "");
+    expect_cls("/11\u2060/Android/data", NSP_PATH_SKELETON, "");
+    /* 列举过滤判据与分类共用同一口径 */
+    expect_container("/Android/data", true, false);
+    expect_container("/Android/data/", true, false);
+    expect_container("/Android/obb", true, true);
+    expect_container("/Android/obb/", true, true);
+    expect_container("/Android/data\u200B", true, false);
+    expect_container("/Android/obb\u034F", true, true);
+    expect_container("/Android/data\u200B/com.other.app", false, false);
+    expect_container("/Android/media\u200B", false, false);
 
     /* ---- B. 系统身份（uid < 10000）全放行：AOSP 同口径 ---- */
     {
@@ -378,6 +650,62 @@ int main(void) {
                       true),
              NSP_ACL_ALLOW);
 
+    /* ---- D2. 折叠写法走同一条判定：分类认得出，判定就必须照样拦或放 ---- */
+    expect_v("data\u200B opendir → EACCES",
+             mkdecide("/0/Android/data\u200B", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("obb\u200B readdir → EACCES",
+             mkdecide("/0/Android/obb\u200B", NSP_ACL_OP_READDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("data\u200B 下他包子树 → ENOENT",
+             mkdecide("/0/Android/data\u200B/com.other.app/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("data\u200B 下自己包 → ALLOW",
+             mkdecide("/0/Android/data\u200B/com.mine/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    expect_v("能装包（INSTALLER 档）读他包 obb\u200B → ALLOW",
+             mkdecide_installer("/0/Android/obb\u200B/com.other.app/x", NSP_ACL_OP_GENERIC_READ,
+                                "com.installer.app"),
+             NSP_ACL_ALLOW);
+    expect_v("能装包（INSTALLER 档）读他包 data\u200B → ENOENT",
+             mkdecide_installer("/0/Android/data\u200B/com.other.app/x", NSP_ACL_OP_GENERIC_READ,
+                                "com.installer.app"),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的 data 列举 → EACCES",
+             mkdecide("/\u200B0/Android/data", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true,
+                      0, true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的 obb 列举 → EACCES",
+             mkdecide("/\u200B0/Android/obb", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_DENY_EACCES);
+    expect_v("user 层夹 ZWSP 的他包子树 → ENOENT",
+             mkdecide("/\u200B0/Android/data/com.other.app/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_DENY_ENOENT);
+    expect_v("user 层夹 ZWSP 的自己包 → ALLOW",
+             mkdecide("/\u200B0/Android/data/com.mine/files/a.db", NSP_ACL_OP_GENERIC_READ,
+                      "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    /* 内核不折叠 U+180F：这条路在真机上落不到 Android/data，按普通路径处理 */
+    expect_v("data\u180F opendir → ALLOW（内核不折叠）",
+             mkdecide("/0/Android/data\u180F", NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0,
+                      true),
+             NSP_ACL_ALLOW);
+    /* 含可忽略码点的普通文件名不因折叠被拦 */
+    expect_v("emoji ZWJ 文件读 → ALLOW",
+             mkdecide("/0/DCIM/\U0001F468\u200D\U0001F469\u200D\U0001F467.jpg",
+                      NSP_ACL_OP_GENERIC_READ, "com.mine", false, true, true, 0, false),
+             NSP_ACL_ALLOW);
+    expect_v("emoji ZWJ 目录列举 → ALLOW",
+             mkdecide("/0/Pictures/\U0001F468\u200D\U0001F469\u200D\U0001F467",
+                      NSP_ACL_OP_OPENDIR, "com.mine", false, true, true, 0, true),
+             NSP_ACL_ALLOW);
+
     /* ---- E. Android/media：不是私有目录（读放行），但该目录本身不可改名 ---- */
     expect_v("Android/media 读 → ALLOW",
              mkdecide("/0/Android/media/com.other.app/a.mp3", NSP_ACL_OP_GENERIC_READ, "com.mine",
@@ -391,6 +719,15 @@ int main(void) {
              mkdecide("/0/Android/media", NSP_ACL_OP_RENAME_SRC, "com.mine", false, true, true, 0,
                       true),
              NSP_ACL_DENY_EPERM);
+    expect_v("media 包目录 rename → EPERM",
+             mkdecide("/0/Android/media/com.other.app", NSP_ACL_OP_RENAME_SRC, "com.mine", false,
+                      true, true, 0, true),
+             NSP_ACL_DENY_EPERM);
+    /* 应用自己 tmp→rename 落盘：包目录里的条目改名必须过 */
+    expect_v("media 包目录内条目 rename → ALLOW",
+             mkdecide("/0/Android/media/com.other.app/a.mp3", NSP_ACL_OP_RENAME_SRC, "com.mine",
+                      false, true, true, 0, false),
+             NSP_ACL_ALLOW);
 
     /* ---- F. 顶层条目结构规则（AOSP isDirAccessAllowedForFuse）---- */
     expect_v("建默认目录（/DCIM）→ ALLOW",
@@ -538,6 +875,8 @@ int main(void) {
     }
     g_stub_manage_external = g_stub_installer = false;
     fw_acl_set_test_uid(0);
+
+    case_repair_storage_toplevel();
 
     printf("fw_acl 驱动: %d 通过 / %d 失败\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;

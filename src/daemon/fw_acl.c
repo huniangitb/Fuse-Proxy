@@ -16,7 +16,6 @@
 #include <limits.h>
 #include <sys/stat.h>
 #include <unistd.h>
-#include <strings.h>
 #include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -37,12 +36,133 @@ static const char* const k_default_toplevel[] = {
     "Pictures",  "Podcasts",    "Recordings", "Ringtones",
 };
 
-static bool acl_is_default_toplevel(const char* name, size_t len) {
-    for (size_t i = 0; i < sizeof(k_default_toplevel) / sizeof(k_default_toplevel[0]); i++) {
-        const char* d = k_default_toplevel[i];
-        if (strlen(d) == len && strncasecmp(d, name, len) == 0) return true;
+/* ---- 与内核 casefold 对齐的字面量比较 ----
+
+   /data/media 整棵树带 f2fs casefold 属性，内核按 UTF8_NFDICF 比名字
+   （NFD + 删除 Default_Ignorable_Code_Point + 全量 casefold），因此
+   "data\u200B" 与 "data" 在内核看来是同一个目录；而本文件的分类若只做
+   strncasecmp，同一个路径就会被判成普通目录而放行——判定与解析对名字的
+   理解不一致，正是绕过访问控制的形态。
+
+   表按本机内核 UTF8_NFDICF 的实测边界枚举（43 个候选码点逐一验证）：唯一
+   与 Unicode 表不同的条目是**不含 U+180F**（本机上它是唯一不折叠的候选）。
+   这里的比较只服务"与固定字面量比名字"，不改变段切分、也不改动路径本身：
+   含可忽略码点的普通文件名（emoji ZWJ 序列里的 U+200D 之类）照常是普通
+   名字，不会被拒绝，也不会被当成别的目录。 */
+static const uint32_t k_acl_ignorable[][2] = {
+    {0x00AD, 0x00AD},   {0x034F, 0x034F},   {0x061C, 0x061C},   {0x115F, 0x1160},
+    {0x17B4, 0x17B5},   {0x180B, 0x180E},   {0x200B, 0x200F},   {0x202A, 0x202E},
+    {0x2060, 0x206F},   {0x3164, 0x3164},   {0xFE00, 0xFE0F},   {0xFEFF, 0xFEFF},
+    {0xFFA0, 0xFFA0},   {0xFFF0, 0xFFF8},   {0x1BCA0, 0x1BCA3}, {0x1D173, 0x1D17A},
+    {0xE0000, 0xE0FFF},
+};
+
+/* 折叠比较的哨兵：EOF 表示比完，INVALID 表示路径里出现内核同样不接受的名字
+   （非法 UTF-8 / 过长编码 / 代理区），它与任何码点都不相等——这种名字不可能
+   与固定字面量等价，按不等处理即不额外放宽。 */
+#define ACL_CP_EOF 0u
+#define ACL_CP_INVALID 0xFFFFFFFFu
+
+static bool acl_cp_is_ignorable(uint32_t cp) {
+    for (size_t i = 0; i < sizeof(k_acl_ignorable) / sizeof(k_acl_ignorable[0]); i++) {
+        if (cp >= k_acl_ignorable[i][0] && cp <= k_acl_ignorable[i][1]) return true;
     }
     return false;
+}
+
+/* 取下一个折叠后的码点：跳过默认可忽略码点，ASCII 大写折小写，NFD/casefold
+   后能落到 ASCII 的非 ASCII 码点单独映射（U+212A 开尔文符号 NFD 成 K，
+   U+017F 长 s casefold 成 s）；其余非 ASCII 码点原样保留——它们折叠后仍非
+   ASCII，与全为 ASCII 的字面量不可能相等。返回下一个位置。 */
+static const char* acl_fold_next(const char* p, const char* end, uint32_t* out) {
+    while (p < end) {
+        const unsigned char* s = (const unsigned char*)p;
+        uint32_t cp;
+        size_t n;
+        if (s[0] < 0x80) {
+            cp = s[0];
+            n = 1;
+        } else if ((s[0] & 0xE0) == 0xC0) {
+            cp = s[0] & 0x1Fu;
+            n = 2;
+        } else if ((s[0] & 0xF0) == 0xE0) {
+            cp = s[0] & 0x0Fu;
+            n = 3;
+        } else if ((s[0] & 0xF8) == 0xF0) {
+            cp = s[0] & 0x07u;
+            n = 4;
+        } else {
+            p++;
+            *out = ACL_CP_INVALID;
+            return p;
+        }
+        if ((size_t)(end - p) < n) {
+            *out = ACL_CP_INVALID;
+            return end;
+        }
+        for (size_t i = 1; i < n; i++) {
+            if ((s[i] & 0xC0) != 0x80) {
+                p++;
+                *out = ACL_CP_INVALID;
+                return p;
+            }
+            cp = (cp << 6) | (s[i] & 0x3Fu);
+        }
+        p += n;
+        if ((n == 2 && cp < 0x80) || (n == 3 && cp < 0x800) || (n == 4 && cp < 0x10000) ||
+            (cp >= 0xD800 && cp <= 0xDFFF) || cp > 0x10FFFF) {
+            *out = ACL_CP_INVALID;
+            return p;
+        }
+        if (acl_cp_is_ignorable(cp)) continue;
+        if (cp >= 'A' && cp <= 'Z') cp += (uint32_t)('a' - 'A');
+        else if (cp == 0x212A) cp = 'k';
+        else if (cp == 0x017F) cp = 's';
+        *out = cp;
+        return p;
+    }
+    *out = ACL_CP_EOF;
+    return p;
+}
+
+/* 段与固定字面量是否等价：两侧都折叠后逐码点比较。 */
+static bool acl_seg_eq(const char* seg, size_t len, const char* lit) {
+    const char* p = seg;
+    const char* pend = seg + len;
+    const char* q = lit;
+    const char* qend = lit + strlen(lit);
+    for (;;) {
+        uint32_t a = ACL_CP_EOF;
+        uint32_t b = ACL_CP_EOF;
+        p = acl_fold_next(p, pend, &a);
+        q = acl_fold_next(q, qend, &b);
+        if (a == ACL_CP_EOF || b == ACL_CP_EOF) return a == b;
+        if (a != b) return false;
+    }
+}
+
+static bool acl_is_default_toplevel(const char* name, size_t len) {
+    for (size_t i = 0; i < sizeof(k_default_toplevel) / sizeof(k_default_toplevel[0]); i++) {
+        if (acl_seg_eq(name, len, k_default_toplevel[i])) return true;
+    }
+    return false;
+}
+
+/* 段是否为十进制 <user_id>：折叠后再看，默认可忽略码点不算数。不折叠会把
+   "/<U+200B>0/Android/data" 判成普通目录——那条路径清理后就是真实的
+   "0/Android/data"，即容器本身。 */
+static bool acl_seg_is_user_id(const char* seg, const char* end) {
+    bool any = false;
+    const char* c = seg;
+    while (c < end) {
+        uint32_t cp = ACL_CP_INVALID;
+        const char* next = acl_fold_next(c, end, &cp);
+        if (cp == ACL_CP_EOF) break;
+        if (cp == ACL_CP_INVALID || cp < '0' || cp > '9') return false;
+        any = true;
+        c = next;
+    }
+    return any;
 }
 
 /* 跳过路径开头的可选 "/<user_id>" 段（v1 挂载点 = /storage/emulated，
@@ -53,9 +173,7 @@ static const char* acl_skip_user_layer(const char* p) {
     const char* e = p;
     while (*e && *e != '/') e++;
     if (e == seg) return p; /* 空段 */
-    for (const char* c = seg; c < e; c++) {
-        if (*c < '0' || *c > '9') return p; /* 非纯数字：不是 user 层 */
-    }
+    if (!acl_seg_is_user_id(seg, e)) return p; /* 非纯数字：不是 user 层 */
     /* 纯数字首段即 <user_id> 层（v1 挂载点 /storage/emulated 下应用只看到
        "/0/..."）；"\0" 或 "/" 结尾时它是卷根本身，剥完指向结尾 → 分类为 ROOT。 */
     const char* q = e;
@@ -75,11 +193,6 @@ static const char* acl_next_seg(const char* p, const char** seg, size_t* len) {
     return p;
 }
 
-static bool acl_seg_eq(const char* seg, size_t len, const char* lit) {
-    size_t l = strlen(lit);
-    return len == l && strncasecmp(seg, lit, len) == 0;
-}
-
 NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     if (owner_pkg && size) owner_pkg[0] = '\0';
     if (!path) return NSP_PATH_NORMAL;
@@ -91,10 +204,7 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     {
         const char* e = p;
         while (*e && *e != '/') e++;
-        bool digits = (e > p);
-        for (const char* c = p; c < e && digits; c++)
-            if (*c < '0' || *c > '9') digits = false;
-        if (digits) {
+        if (acl_seg_is_user_id(p, e)) {
             const char* q = e;
             while (*q == '/') q++;
             if (!*q) return NSP_PATH_USER_ROOT;
@@ -130,6 +240,11 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     if (len3 == 0) return NSP_PATH_NORMAL;
 
     if (is_media) {
+        /* 只到包目录这一层：AOSP 的改名限制作用在 /Android/media/<pkg> 本身，
+           包目录里的条目归应用自己管（应用普遍先写 tmp 再 rename 落盘，覆盖整棵
+           子树等于把它自己的保存动作挡掉）。后代按普通路径裁决，也不写 owner_pkg
+           ——那一位只属于上面两种包目录分类。 */
+        if (*after3) return NSP_PATH_NORMAL;
         if (owner_pkg && size) {
             size_t n = len3 < size - 1 ? len3 : size - 1;
             memcpy(owner_pkg, seg3, n);
@@ -150,23 +265,49 @@ NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size) {
     return NSP_PATH_OWNED;
 }
 
-/* 用户根下一级默认目录（AOSP MediaProvider 建的那 12 个）的期望权限：
-   drwxrwx---。属组是 media_rw，同组进程（含 MediaProvider、下载器）靠组位写入；
-   组位一被收走，同组应用就 DAC 失败。 */
-#define NSP_ACL_TOPLEVEL_EXPECT_MODE 0770
+/* **默认目录**（k_default_toplevel 表内那 12 个）的规范权限：drwxrws---（02770）。
+   AOSP 的 /data/media/0 就是 2770：0770 的读写位之外还带 setgid，让同组进程新建
+   内容自动继承 media_rw；默认目录缺了 setgid 的 0770 不合规，0700 这类更是损坏，
+   会被体检改回来。用户自建目录不按这个值判（见 fw_acl_user_toplevel_odd）。 */
+#define NSP_ACL_TOPLEVEL_EXPECT_MODE 02770
+/* 厂商容器目录（vold/ROM 建）用 2771：setgid + 组执行位，典型是 Android、
+   小米 HyperOS 的 HyperOS_Sandbox。这类不是用户目录，权限由厂商定，体检不告警。 */
+#define NSP_ACL_VENDOR_CONTAINER_MODE 02771
+/* 用户/应用自建目录的「正常形态」：真机实测 /data/media/0 下一级目录里，用户建的
+   就是 0700（应用私有）/ 2700（带 setgid）/ 0770（默认 umask 007）/ 2770（继承
+   /data/media/0 的 setgid）四种——差别只在有没有 setgid、组有没有权限，都是合法
+   选择，daemon 也没有依据替用户改。故判据不看「等不等于 2770」，只看两条真异常：
+   属主自己都不能 rwx（0500/0000 这类，目录等于废的）、other 有**写**位（0757/0777，
+   共享存储里等于允许任何应用往目录里投放文件）。只读暴露（0755/2755/2775，other
+   仅 r-x）不算异常：文件自身的权限仍然管得住内容，拿它报 WRN 只会给测试夹具和
+   用工具建目录的用户刷屏。实测两台设备 27 + 3 个用户目录全部落在正常形态内
+   （旧判据把 0770 也报成不合规，一次启动刷 27 条 WRN）。
+   真异常仍逐目录一条，故保留折叠上限：前 3 条带路径 + 一条汇总计数。 */
+#define FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 3
 
-/* 启动期体检：<base>/<uid> 下一级目录的权限是否符合期望。
-   - 名字在 k_default_toplevel 表内（Android 除外，见下）且 mode 不是 0770：
-     记 WRN 并改回 0770——这些目录的权限是被写坏的，不是用户设的；
-   - 其余名字：只记 WRN 不自动改。非默认名字是用户自己建的目录，权限是用户/应用
-     的选择，daemon 没有依据替他改。
-   Android 不在修正范围内：它是骨架根（/Android/data|obb|media 的容器），由 vold
-   建、权限 2771、属主 media_rw，与那 12 个用户目录不是一回事。
-   挂载点尚未就绪（opendir 失败）时静默跳过：这是体检，不是依赖。 */
+/* 用户/应用自建目录的权限是否**真异常**（见上面的正常形态）。只认两条：
+   属主缺 rwx——目录对自己都进不去/写不了，等于废的；other 有写位——在共享存储里
+   等于允许任何应用往里投放/替换文件。setgid 有无、组权限多少、other 只读都不算。 */
+static bool fw_acl_user_toplevel_odd(mode_t cur) {
+    return (cur & 0700) != 0700 || (cur & 0002) != 0;
+}
+
+/* 启动期体检：<base>/<uid> 下一级目录的权限是否符合规范。
+   - 名字在 k_default_toplevel 表内（Android 除外，见下）且 mode 不是 02770：
+     记 WRN 并改回 02770——这些目录的权限是被写坏的，不是用户设的；
+   - 其余名字：不自动改，只在**真异常**时记 WRN（判据见下面
+     fw_acl_user_toplevel_odd()）。非默认名字是用户自己建的目录，权限是用户/应用
+     的选择，daemon 没有依据替他改；0700/2700/0770/2770 是实测的正常形态，
+     0755/2775 这类只读暴露也不算异常，都不报。
+     真异常仍逐条一条，故只报前 FW_ACL_TOPLEVEL_WRN_DETAIL_MAX 条 + 一条汇总计数。
+   厂商容器目录（vold/ROM 建，2771）不在修正范围内：它们是骨架/沙箱容器
+   （如 Android 与 HyperOS_Sandbox），由厂商定权限，与那 12 个用户目录不是
+   一回事。挂载点尚未就绪（opendir 失败）时静默跳过：这是体检，不是依赖。 */
 void fw_acl_repair_storage_toplevel(const char* base) {
     if (!base || !base[0]) return;
     DIR* vol = opendir(base);
     if (!vol) return;
+    unsigned nondefault_offenders = 0;
     struct dirent* ve;
     while ((ve = readdir(vol)) != NULL) {
         /* 卷根下只有 <uid> 数字目录，其余（lost+found 之类）不归本模块管 */
@@ -191,12 +332,15 @@ void fw_acl_repair_storage_toplevel(const char* base) {
             struct stat st;
             if (lstat(cpath, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
             mode_t cur = st.st_mode & 07777;
-            if (strcasecmp(de->d_name, "Android") == 0) continue;
+            if (acl_seg_eq(de->d_name, strlen(de->d_name), "Android")) continue;
             if (!acl_is_default_toplevel(de->d_name, strlen(de->d_name))) {
-                if (cur != NSP_ACL_TOPLEVEL_EXPECT_MODE)
-                    LOG_WRN("顶层目录权限非期望值（非默认目录，不自动修正）: path=%s 当前=%04o "
-                            "期望=%04o",
-                            cpath, (unsigned)cur, (unsigned)NSP_ACL_TOPLEVEL_EXPECT_MODE);
+                /* 2771：vold/ROM 建的沙箱容器（如小米 HyperOS_Sandbox），权限由
+                   厂商定，合法值，不告警。默认目录损坏成 2771 仍走下面的修正。 */
+                if (cur != NSP_ACL_VENDOR_CONTAINER_MODE && fw_acl_user_toplevel_odd(cur) &&
+                    ++nondefault_offenders <= FW_ACL_TOPLEVEL_WRN_DETAIL_MAX)
+                    LOG_WRN("顶层目录权限异常（用户目录，不自动修正）: path=%s 当前=%04o "
+                            "（正常形态 0700/0770/2700/2770）",
+                            cpath, (unsigned)cur);
                 continue;
             }
             if (cur == NSP_ACL_TOPLEVEL_EXPECT_MODE) continue;
@@ -209,6 +353,9 @@ void fw_acl_repair_storage_toplevel(const char* base) {
         closedir(ud);
     }
     closedir(vol);
+    if (nondefault_offenders > FW_ACL_TOPLEVEL_WRN_DETAIL_MAX)
+        LOG_WRN("另有 %u 个用户顶层目录权限异常（同一体检，不自动修正、未逐条列出）",
+                nondefault_offenders - FW_ACL_TOPLEVEL_WRN_DETAIL_MAX);
 }
 
 /* 存储结构条目：卷根、用户根、/Android/{data,obb,media} 本身、用户根下一级条目。
@@ -263,11 +410,36 @@ static bool acl_op_is_rename(NspAclOp op) {
 }
 
 /* 目标是否落在 obb 私有目录里（对齐 AOSP 的 isObbOrChildRelativePath）：能力档里
-   的 installer 只放行 obb，data 一律按未授权处理。 */
+   的 installer 只放行 obb，data 一律按未授权处理。段比较同样走折叠，
+   否则 "obb\u200B" 这类与内核等价的写法会把 data 子树冒充成 obb。 */
 static bool acl_path_in_obb(const char* path) {
     const char* p = acl_skip_user_layer(path);
-    if (strncasecmp(p, "Android/obb/", 12) != 0) return false;
-    return p[12] != '\0';
+    const char* seg = nullptr;
+    size_t len = 0;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "Android")) return false;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "obb")) return false;
+    return *p != '\0';
+}
+
+/* 列举过滤用：sub_path 是否是 Android 私有容器本身（/Android/data 或
+   /Android/obb，允许尾部 '/'）。与分类同口径折叠，否则同一个容器换个
+   "与内核等价"的写法，列举侧就认不出来、跨应用过滤整段失效。 */
+bool fw_acl_is_android_container(const char* sub_path, bool* is_obb) {
+    if (is_obb) *is_obb = false;
+    if (!sub_path) return false;
+    const char* p = acl_skip_user_layer(sub_path);
+    const char* seg = nullptr;
+    size_t len = 0;
+    p = acl_next_seg(p, &seg, &len);
+    if (!acl_seg_eq(seg, len, "Android")) return false;
+    p = acl_next_seg(p, &seg, &len);
+    const bool obb = acl_seg_eq(seg, len, "obb");
+    if (!obb && !acl_seg_eq(seg, len, "data")) return false;
+    if (*p != '\0') return false;
+    if (is_obb) *is_obb = obb;
+    return true;
 }
 
 /* 跨应用放行档位判定：排序只有一份（fw_rules.h 的 nsp_xapp_access_of），这里
@@ -338,7 +510,7 @@ NspAclVerdict fw_acl_decide(const NspAclQuery* q, const NspAclIdentity* id) {
         return id->cross_app_isolated ? NSP_ACL_DENY_ENOENT : NSP_ACL_ALLOW;
 
     case NSP_PATH_ANDROID_MEDIA:
-        /* AOSP：Android/media 不是私有目录（读放行）；但该目录本身不可改名 */
+        /* AOSP：Android/media 不是私有目录（读放行）；但包目录本身不可改名 */
         if (acl_op_is_rename(q->op)) return NSP_ACL_DENY_EPERM;
         return NSP_ACL_ALLOW;
 

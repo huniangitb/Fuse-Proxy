@@ -39,11 +39,4 @@ int nsp_log_level_parse(const char* name);
 #define LOG_ERR(format, ...) log_internal(LOG_ERROR, format "\n" __VA_OPT__(, ) __VA_ARGS__)
 #define PERROR(msg)          LOG_ERR("%s: %s", msg, strerror(errno))
 
-#define NSP_LOG_DBG      LOG_DBG
-#define NSP_LOG_DBG_PERF LOG_DBG_PERF
-#define NSP_LOG          LOG
-#define NSP_LOG_WRN      LOG_WRN
-#define NSP_LOG_ERR      LOG_ERR
-#define NSP_PERROR       PERROR
-
 #endif

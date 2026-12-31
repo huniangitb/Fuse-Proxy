@@ -137,6 +137,10 @@ bool config_read_end(uint64_t gen) {
 
 bool config_read_in_slot(void) { return g_cfg_read_depth > 0; }
 
+uint64_t config_current_gen(void) {
+    return atomic_load_explicit(&g_cfg_gen, memory_order_acquire);
+}
+
 uint64_t config_publish_begin(void) {
     uint64_t g = atomic_load_explicit(&g_cfg_gen, memory_order_relaxed);
     atomic_store_explicit(&g_cfg_gen, g + 1, memory_order_release);
@@ -1049,34 +1053,24 @@ static AppConfig* get_or_create_app_cfg(const char* pkg, int user_id) {
     g_app_cfgs_stage[g_app_cfg_count_stage]->trie_root = trie_create_node(NULL);
     return g_app_cfgs_stage[g_app_cfg_count_stage++];
 }
-/* 由磁盘上已存在的 App-rules-<uid> 目录补齐活跃用户列表。
+/* 把 dir_path 下的「数字目录名」并入活跃用户表：可选前缀之后必须整段是十进制
+   数字、且落在 [0, MAX_REASONABLE_UID)。非数字名（0_foo 这类数字前缀文件名）、
+   超长溢出串一律跳过；已存在的 uid 去重，受 MAX_USERS 上限约束。返回新增个数。
 
-   跳过 pm 探测的只读加载方（fuse_daemon 内建引擎、log_ctl）若某用户的
-   /data/media/<uid> 不可读，该用户不会出现在 pm / /data/media 两轮扫描里，
-   load_config_rules 后续的 App-rules-<uid>/<pkg>.conf 扫描就整段跳过——injector
-   仍把这些应用当注入目标，而真正执行 HIDE/RO/REDIRECT 的进程却没有对应规则，
-   静默失效且无任何报错。以磁盘上真实存在的规则目录为准可消除这一分叉，
-   且纯只读、不 mkdir、不依赖 pm/binder。injector 侧同样执行以保持两端一致
-   （目录既已存在，mkdir 分支不会触发） */
-static void merge_users_from_app_rules_dirs(void) {
-    DIR* dir = opendir(CONFIG_DIR);
-    if (!dir) return;
+   两处调用点（/data/media 与 App-rules-<uid>）原先各写一份 isdigit 循环 + atoi：
+   atoi 对超长数字是 UB（/4294967296 会被当成 0），且判定散成两份必然漂移。 */
+static int collect_user_dirs(const char* dir_path, const char* prefix) {
+    const size_t plen = prefix ? strlen(prefix) : 0;
+    DIR* dir = opendir(dir_path);
+    if (!dir) return 0;
+    int added = 0;
     struct dirent* de;
     while ((de = readdir(dir)) != nullptr) {
         if (de->d_type != DT_DIR && de->d_type != DT_LNK) continue;
-        if (strncmp(de->d_name, "App-rules-", 10) != 0) continue;
-        const char* s = de->d_name + 10;
-        if (!*s) continue;
-        bool is_num = true;
-        for (int i = 0; s[i]; i++) {
-            if (!isdigit((unsigned char)s[i])) {
-                is_num = false;
-                break;
-            }
-        }
-        if (!is_num) continue;
-        int uid = atoi(s);
-        if (uid < 0 || uid >= MAX_REASONABLE_UID) continue;
+        const char* name = de->d_name;
+        if (plen && strncmp(name, prefix, plen) != 0) continue;
+        int uid;
+        if (!nsp_str_parse_uint_range(name + plen, 0, MAX_REASONABLE_UID - 1, &uid)) continue;
         bool seen = false;
         for (int i = 0; i < g_active_user_count; i++) {
             if (g_active_users[i] == uid) {
@@ -1087,9 +1081,23 @@ static void merge_users_from_app_rules_dirs(void) {
         if (seen) continue;
         if (g_active_user_count >= MAX_USERS) break;
         g_active_users[g_active_user_count++] = uid;
-        LOG_DBG("scan_active_users: 由规则目录补入用户 uid=%d", uid);
+        added++;
     }
     closedir(dir);
+    return added;
+}
+
+/* 由磁盘上已存在的 App-rules-<uid> 目录补齐活跃用户列表。
+
+   跳过 pm 探测的只读加载方（fuse_daemon 内建引擎、log_ctl）若某用户的
+   /data/media/<uid> 不可读，该用户不会出现在 pm / /data/media 两轮扫描里，
+   load_config_rules 后续的 App-rules-<uid>/<pkg>.conf 扫描就整段跳过——injector
+   仍把这些应用当注入目标，而真正执行 HIDE/RO/REDIRECT 的进程却没有对应规则，
+   静默失效且无任何报错。以磁盘上真实存在的规则目录为准可消除这一分叉，
+   且纯只读、不 mkdir、不依赖 pm/binder。injector 侧同样执行以保持两端一致
+   （目录既已存在，mkdir 分支不会触发） */
+static void merge_users_from_app_rules_dirs(void) {
+    collect_user_dirs(CONFIG_DIR, "App-rules-");
 }
 
 /* pm list users 的预算：命令走 binder 到 system_server，实测几十毫秒，
@@ -1103,6 +1111,35 @@ static void cfg_user_line(const char* line, void* ctx) {
     if (sscanf(line, " UserInfo{%d:", &uid) == 1) {
         if (uid >= 0 && g_active_user_count < MAX_USERS) g_active_users[g_active_user_count++] = uid;
     }
+}
+
+/* 活跃用户集合的日志签名：集合没变就一行都不打。
+   config_read_view 每次读取都会先调 scan_active_users（injector 去抖重载约 0.5 次/s、
+   fuse_daemon 每批 inotify 一次），旧实现每轮刷 1 行「发现 N 个」+ N 行「活跃用户[i]」
+   ——多用户设备上约 10 行/秒，而内容恒定、对排查零价值。改成集合变化时才打一行
+   （含完整 uid 列表），既保住"用户集合何时变过"这条线索，又把常态噪声降到 0。 */
+static unsigned g_active_users_sig = 0;
+static bool g_active_users_sig_set = false;
+
+static void log_active_users_if_changed(void) {
+    /* FNV-1a：只用于判等，不参与任何决策 */
+    unsigned sig = 2166136261u;
+    for (int i = 0; i < g_active_user_count; i++) {
+        sig = (sig ^ (unsigned)g_active_users[i]) * 16777619u;
+    }
+    sig = (sig ^ (unsigned)g_active_user_count) * 16777619u;
+    if (g_active_users_sig_set && sig == g_active_users_sig) return;
+    g_active_users_sig = sig;
+    g_active_users_sig_set = true;
+    char list[160];
+    size_t off = 0;
+    list[0] = '\0';
+    for (int i = 0; i < g_active_user_count; i++) {
+        int w = snprintf(list + off, sizeof list - off, i ? ",%d" : "%d", g_active_users[i]);
+        if (w <= 0 || (size_t)w >= sizeof list - off) break;
+        off += (size_t)w;
+    }
+    LOG_DBG("scan_active_users: %d 个活跃用户 [%s]", g_active_user_count, list);
 }
 
 void scan_active_users() {
@@ -1121,33 +1158,10 @@ void scan_active_users() {
             g_active_user_count = 0; /* 半截用户表会挡掉下面的磁盘推导，先清空 */
             LOG_WRN("scan_active_users: pm 探测超预算 %dms，回退磁盘推导", CFG_PM_USERS_BUDGET_MS);
         }
-    } else {
-        LOG_DBG("scan_active_users: 只读模式跳过 pm 探测，仅扫描 /data/media");
     }
+    /* 只读模式（跳过 pm）不必单独记一行：用户集合本身由下面的签名行给出 */
 
-    if (g_active_user_count == 0) {
-        DIR* dir = opendir("/data/media");
-        if (dir) {
-            struct dirent* de;
-            while ((de = readdir(dir)) != nullptr) {
-                if (de->d_type == DT_DIR || de->d_type == DT_LNK) {
-                    bool is_num = true;
-                    for (int i = 0; de->d_name[i]; i++) {
-                        if (!isdigit(de->d_name[i])) {
-                            is_num = false;
-                            break;
-                        }
-                    }
-                    if (is_num && g_active_user_count < MAX_USERS) {
-                        int uid = atoi(de->d_name);
-                        if (uid >= 0 && uid < MAX_REASONABLE_UID)
-                            g_active_users[g_active_user_count++] = uid;
-                    }
-                }
-            }
-            closedir(dir);
-        }
-    }
+    if (g_active_user_count == 0) collect_user_dirs("/data/media", NULL);
 
     /* 无论 pm 是否成功都补扫规则目录：磁盘上有 App-rules-<uid> 就说明该用户
        有规则要加载，不能因 /data/media/<uid> 不可读而整段漏掉 */
@@ -1158,9 +1172,7 @@ void scan_active_users() {
         g_active_user_count = 1;
     }
 
-    LOG_DBG("scan_active_users: 发现 %d 个活跃用户", g_active_user_count);
-    for (int i = 0; i < g_active_user_count; i++)
-        LOG_DBG("  活跃用户[%d]: uid=%d", i, g_active_users[i]);
+    log_active_users_if_changed();
 }
 
 /* 应用规则目录创建权限开关：仅 injector 应开启（true）——App-rules 目录的
@@ -1183,7 +1195,6 @@ void config_set_allow_app_rules_mkdir(bool allow) {
    injector 保持默认 false（主控进程有 pm 环境，需要完整用户列表） */
 void config_set_scan_users_skip_pm(bool skip) {
     g_scan_users_skip_pm = skip;
-    LOG_DBG("活跃用户 pm 探测: %s", skip ? "跳过(仅/data/media)" : "启用(pm list users)");
 }
 
 /* ================= 配置扁平视图：读取阶段 ================= */
@@ -1192,28 +1203,46 @@ typedef struct {
     NspCfgRec* recs;
     int count;
     int cap;
+    /* 读取或装配出错：此时已收集的前缀不代表真实配置（可能是半份文件、
+       或少了某条段头/规则），调用方必须整份作废而不是拿前缀顶替旧配置 */
+    bool failed;
 } ViewAcc;
 
-/* 追加一条记录（text/type/file 各自 strdup 归视图所有）。OOM 时静默丢弃该记录：
-   配置加载非热路径，且丢弃只影响该行规则，不破坏已收集部分的结构完整性。 */
+/* 追加一条记录（text/type/file 各自 strdup 归视图所有）。OOM 时整份作废：
+   丢一条记录不是「少一行规则」——段头丢了会让后续规则落到上一个段（应用错配），
+   文本丢了又会让该条解析为空。这种半份视图绝不能顶替已在用的配置。 */
 static void view_push(ViewAcc* va, uint8_t kind, uint8_t enabled, int32_t uid, int32_t line_no,
                       const char* file, const char* type, const char* text) {
+    if (va->failed) return;
     if (va->count >= va->cap) {
         int ncap = va->cap == 0 ? 64 : va->cap * 2;
         NspCfgRec* grown = realloc(va->recs, (size_t)ncap * sizeof(NspCfgRec));
-        if (!grown) return;
+        if (!grown) {
+            va->failed = true;
+            return;
+        }
         va->recs = grown;
         va->cap = ncap;
     }
-    NspCfgRec* r = &va->recs[va->count++];
+    NspCfgRec* r = &va->recs[va->count];
     memset(r, 0, sizeof *r);
     r->kind = kind;
     r->enabled = enabled;
     r->uid = uid;
     r->line_no = line_no;
-    if (file) r->file = strdup(file);
-    if (type) r->type = strdup(type);
-    if (text) r->text = strdup(text);
+    if (file && !(r->file = strdup(file))) va->failed = true;
+    if (type && !(r->type = strdup(type))) va->failed = true;
+    if (text && !(r->text = strdup(text))) va->failed = true;
+    if (va->failed) {
+        /* 记录未完整装配：不计数，整份作废。已复制的字符串不属于任何记录，
+           此处必须自行回收，否则整轮作废时它们既不在 count 内也无人释放 */
+        free((void*)r->file);
+        free((void*)r->type);
+        free((void*)r->text);
+        memset(r, 0, sizeof *r);
+        return;
+    }
+    va->count++;
 }
 
 /* 首 token 作为规则类型名（供按模块订阅过滤）；含 '=' 视为变量定义行归一为 "VAR" */
@@ -1260,20 +1289,15 @@ static bool view_parse_section(char* p, char** name_out, int* uid_out, bool* ena
         *colon = '\0';
         const char* d = colon + 1;
         while (isspace((unsigned char)*d)) d++;
-        bool numeric = (*d != '\0');
-        for (const char* q = d; *q; q++)
-            if (!isdigit((unsigned char)*q)) {
-                numeric = false;
-                break;
-            }
-        if (numeric) {
-            long v = strtol(d, NULL, 10);
-            if (v < 0 || v > 99999)
-                numeric = false; /* 越界（含 atoi 溢出 UB）→ 无 uid 标记 */
-            else
-                uid = (int)v;
-        }
-        if (!numeric)
+        /* 手写的 isdigit 循环 + strtol + 99999 魔法数已收敛到公共解析器：
+           它按 hi 边累加边截断，溢出 UB 也判非法（旧写法靠 strtol 的
+           LONG_MAX 兜底，注释里那句「含 atoi 溢出 UB」其实说的是更早的版本）。
+           上界沿用 99999 而不是 /data/media 扫描用的 MAX_REASONABLE_UID：
+           这里是段头的 user_id，改成 1000 会把既有配置的 uid 标记判成非法。 */
+        int parsed = 0;
+        if (nsp_str_parse_uint_range(d, 0, 99999, &parsed))
+            uid = parsed;
+        else
             LOG_WRN("段头 [%s] 的 uid 标记 \"%s\" 非法，按无 uid（-1）处理", sec, colon + 1);
     }
     *name_out = sec;
@@ -1289,7 +1313,11 @@ static bool view_parse_section(char* p, char** name_out, int* uid_out, bool* ena
 static void view_scan_main_file(ViewAcc* va, const char* path) {
     FILE* fp = fopen(path, "r");
     if (!fp) {
-        LOG_ERR("无法打开主规则文件: %s (%s)", path, strerror(errno));
+        /* 主规则文件不存在＝还没有配置（空视图正确）；打不开（EACCES/EMFILE/EIO）
+           则是「有配置但读不到」——此时发布空视图等于把规则全删，必须作废 */
+        int open_err = errno;
+        LOG_ERR("无法打开主规则文件: %s (%s)", path, strerror(open_err));
+        if (open_err != ENOENT) va->failed = true;
         return;
     }
     char* line = nullptr;
@@ -1304,7 +1332,11 @@ static void view_scan_main_file(ViewAcc* va, const char* path) {
                     NSP_CONFIG_LINE_MAX);
             continue;
         }
-        if (r < 0) break;
+        if (r < 0) {
+            /* 读盘出错（不是 EOF）：后面的内容不可知，前缀视图整份作废 */
+            va->failed = true;
+            break;
+        }
         char* p = clean_path_string(line);
         if (!p || p[0] == '#' || p[0] == 0) continue;
         char* sec = nullptr;
@@ -1322,6 +1354,10 @@ static void view_scan_main_file(ViewAcc* va, const char* path) {
     fclose(fp);
 }
 
+/* 把视图截回 base 条（实现见模块配置一节）：应用规则文件在枚举后消失时，
+   要连带撤掉已上架的 APP_FILE 标记 */
+static void view_truncate(ViewAcc* va, int base);
+
 /* App-rules* 目录：<pkg>.conf → APP_FILE + 其内行；<pkg>.conf.disabled → APP_DISABLED */
 static void view_scan_app_rules(ViewAcc* va) {
     for (int i = 0; i < g_active_user_count; i++) {
@@ -1329,9 +1365,21 @@ static void view_scan_app_rules(ViewAcc* va) {
         char app_rules_dir[PATH_MAX];
         nsp_app_rule_dir(CONFIG_DIR, uid, app_rules_dir, sizeof(app_rules_dir));
         DIR* dir = opendir(app_rules_dir);
-        if (!dir) continue;
+        if (!dir) {
+            /* 目录不存在＝该用户没有应用规则；打不开则内容不可知 */
+            if (errno != ENOENT) {
+                LOG_ERR("无法打开应用规则目录: %s (%s)", app_rules_dir, strerror(errno));
+                va->failed = true;
+            }
+            continue;
+        }
         struct dirent* de;
-        while ((de = readdir(dir)) != nullptr) {
+        for (;;) {
+            /* 每轮先清 errno：循环体内的 access/stat 失败会留下 errno，
+               不清就会被末尾的枚举中断判定误读成读目录出错 */
+            errno = 0;
+            de = readdir(dir);
+            if (!de) break;
             if (de->d_type != DT_REG && de->d_type != DT_LNK) continue;
             char* ext = strrchr(de->d_name, '.');
             if (ext && strcmp(ext, ".conf") == 0) {
@@ -1344,8 +1392,23 @@ static void view_scan_app_rules(ViewAcc* va) {
                 snprintf(app_conf_path, sizeof(app_conf_path), "%s/%s", app_rules_dir, de->d_name);
                 /* 存在 <pkg>.conf（未被重命名 .disabled）即启用该应用注入，不依赖段头 ON。
                    文件内若含 [pkg] OFF 段头会在后续 SECTION 记录处覆盖为 false */
+                int base = va->count; /* 撤回落点：文件此刻已不在时标记也要撤 */
                 view_push(va, NSP_CFG_REC_APP_FILE, 0, uid, 0, app_conf_path, nullptr, pkg);
                 FILE* afp = fopen(app_conf_path, "r");
+                if (!afp) {
+                    /* APP_FILE 已上架（该应用被启用），却读不到内容：发布出去就是
+                       「启用了但没有任何规则」，与文件里的真实规则相反 */
+                    int open_err = errno;
+                    if (open_err == ENOENT) {
+                        /* 枚举到之后被移走/悬空链接：留着 APP_FILE 会让应用被启用
+                           却没有任何规则，等于把它的配置全删 */
+                        view_truncate(va, base);
+                    } else {
+                        LOG_ERR("无法打开应用规则文件: %s (%s)", app_conf_path,
+                                strerror(open_err));
+                        va->failed = true;
+                    }
+                }
                 if (afp) {
                     char* line = nullptr;
                     size_t line_cap = 0;
@@ -1360,7 +1423,11 @@ static void view_scan_app_rules(ViewAcc* va) {
                                     app_conf_path, app_line_num, NSP_CONFIG_LINE_MAX);
                             continue;
                         }
-                        if (r < 0) break;
+                        if (r < 0) {
+                            /* 读盘出错（不是 EOF）：后面的内容不可知，前缀视图整份作废 */
+                            va->failed = true;
+                            break;
+                        }
                         char* p = clean_path_string(line);
                         if (!p || p[0] == '#' || p[0] == 0) continue;
                         char* sec = nullptr;
@@ -1396,10 +1463,27 @@ static void view_scan_app_rules(ViewAcc* va) {
                     pkg[len] = '\0';
                     char conf_path[PATH_MAX];
                     snprintf(conf_path, sizeof(conf_path), "%s/%s.conf", app_rules_dir, pkg);
-                    if (access(conf_path, F_OK) != 0)
-                        view_push(va, NSP_CFG_REC_APP_DISABLED, 0, uid, 0, nullptr, nullptr, pkg);
+                    errno = 0;
+                    if (access(conf_path, F_OK) != 0) {
+                        if (errno == ENOENT) {
+                            view_push(va, NSP_CFG_REC_APP_DISABLED, 0, uid, 0, nullptr, nullptr,
+                                      pkg);
+                        } else {
+                            /* 查不出有没有 .conf（EIO/EACCES）：此时记「停用」会把
+                               一个启用中的应用判成停用并触发热卸载 */
+                            LOG_ERR("无法确认应用规则文件是否存在: %s (%s)", conf_path,
+                                    strerror(errno));
+                            va->failed = true;
+                        }
+                    }
                 }
             }
+        }
+        if (errno != 0) {
+            /* 枚举中途读错＝只看到半份目录：缺的可能是某个应用的 .conf，
+               按半份视图发布会让那个应用的规则凭空消失 */
+            LOG_ERR("应用规则目录枚举中断: %s (%s)", app_rules_dir, strerror(errno));
+            va->failed = true;
         }
         closedir(dir);
     }
@@ -1462,7 +1546,17 @@ static void view_scan_one_module_conf(ViewAcc* va, const char* mod_name) {
     view_push(va, NSP_CFG_REC_MODULE_FILE, 0, -1, 0, path, nullptr, mod_name);
     int base = va->count; /* 标记之后的记录起点：超长时整段撤回到这里 */
     FILE* fp = fopen(path, "r");
-    if (!fp) return;
+    if (!fp) {
+        int open_err = errno;
+        /* 缺失＝该模块没有自有配置（正常）；打不开则是「有配置读不到」：此时若只留
+           标记不带行，模块会按默认值注册后端（明文 FTP 拿账号密码），必须整份作废 */
+        if (open_err != ENOENT) {
+            LOG_WRN("无法打开模块配置文件: module=%s path=%s errno=%d(%s)", mod_name, path,
+                    open_err, strerror(open_err));
+            va->failed = true;
+        }
+        return;
+    }
     char* line = nullptr;
     size_t line_cap = 0;
     int line_num = 0;
@@ -1476,7 +1570,11 @@ static void view_scan_one_module_conf(ViewAcc* va, const char* mod_name) {
             view_truncate(va, base);
             break;
         }
-        if (r < 0) break;
+        if (r < 0) {
+            /* 读盘出错（不是 EOF）：后面的内容不可知，前缀视图整份作废 */
+            va->failed = true;
+            break;
+        }
         char* p = clean_path_string(line);
         if (!p || !p[0]) continue;
         view_push(va, NSP_CFG_REC_MODULE_LINE, 0, -1, line_num, path, nullptr, p);
@@ -1489,26 +1587,67 @@ static void view_scan_one_module_conf(ViewAcc* va, const char* mod_name) {
    参与 recs_identical 的逐字比对——顺序抖动会被判成「配置变了」，白推一轮。 */
 static void view_scan_module_confs(ViewAcc* va) {
     DIR* d = opendir(g_modules_dir);
-    if (!d) return;
+    if (!d) {
+        /* 模块目录缺失＝没有模块部署；打不开则各模块的自有配置全都读不到 */
+        if (errno != ENOENT) {
+            LOG_ERR("无法打开模块目录: %s (%s)", g_modules_dir, strerror(errno));
+            va->failed = true;
+        }
+        return;
+    }
     char* names[CFG_MODULE_CONF_MAX];
     int n = 0;
     struct dirent* de;
-    while ((de = readdir(d)) != nullptr) {
+    int scan_err = 0;
+    bool hit_cap = false;
+    for (;;) {
+        errno = 0;
+        de = readdir(d);
+        if (!de) {
+            if (errno != 0) scan_err = errno;
+            break;
+        }
         if (de->d_name[0] == '.') continue;
         if (n >= CFG_MODULE_CONF_MAX) {
             LOG_WRN("模块目录 %s 子目录数超上限 %d，其余模块的配置本轮不下发",
                     g_modules_dir, CFG_MODULE_CONF_MAX);
+            hit_cap = true;
             break;
         }
         char sub[PATH_MAX];
-        if (snprintf(sub, sizeof sub, "%s/%s", g_modules_dir, de->d_name) >= (int)sizeof sub)
+        if (snprintf(sub, sizeof sub, "%s/%s", g_modules_dir, de->d_name) >= (int)sizeof sub) {
+            /* 路径放不下＝该模块的配置无论如何都不会读：不能当「没有这个模块」 */
+            LOG_ERR("模块目录项路径超长，跳过: %s/%s", g_modules_dir, de->d_name);
+            va->failed = true;
             continue;
+        }
         struct stat st;
-        if (stat(sub, &st) != 0 || !S_ISDIR(st.st_mode)) continue;
+        if (stat(sub, &st) != 0) {
+            if (errno != ENOENT) {
+                LOG_ERR("无法查看模块目录项: %s (%s)", sub, strerror(errno));
+                va->failed = true;
+            }
+            continue;
+        }
+        if (!S_ISDIR(st.st_mode)) continue;
         names[n] = strdup(de->d_name);
-        if (names[n]) n++;
+        if (!names[n]) {
+            /* 少一个模块名＝该模块配置整份不下发，模块按默认值注册后端 */
+            LOG_ERR("模块目录项内存不足，本轮配置整份作废: %s", de->d_name);
+            va->failed = true;
+            break;
+        }
+        n++;
     }
     closedir(d);
+    if (scan_err != 0 && !hit_cap) {
+        LOG_ERR("模块目录枚举中断: %s (%s)", g_modules_dir, strerror(scan_err));
+        va->failed = true;
+    }
+    if (va->failed) {
+        for (int i = 0; i < n; i++) free(names[i]);
+        return;
+    }
     if (n > 1) qsort(names, (size_t)n, sizeof names[0], cmp_name_asc);
     for (int i = 0; i < n; i++) {
         view_scan_one_module_conf(va, names[i]);
@@ -1540,6 +1679,12 @@ int config_read_view(const char* main_path, NspCfgRec** out_recs, int* out_count
     view_scan_app_rules(&va);
     /* 模块自有配置最后追加：owner 标记随记录顺序生效（fw_config 按 owner 过滤） */
     view_scan_module_confs(&va);
+    if (va.failed) {
+        /* 半份配置不能顶替在用的配置：调用方见负返回即保留上一份快照 */
+        LOG_ERR("配置视图读取失败（读盘错误或内存不足），本轮不发布");
+        config_free_view(va.recs, va.count);
+        return -1;
+    }
     if (out_recs) *out_recs = va.recs;
     if (out_count) *out_count = va.count;
     return va.count;
@@ -1597,11 +1742,13 @@ void config_build_from_view(const NspCfgRec* recs, int count) {
                视图须保持只读（模块可能持有框架下发的视图）。
                扫描侧已以 NSP_CONFIG_LINE_MAX 限长，此处仅防御性复核：
                超限（外来视图）即跳过，永不截断生效。 */
-            if (strlen(r->text) >= (size_t)NSP_CONFIG_LINE_MAX) {
+            /* 上限含等号：扫描侧允许到 NSP_CONFIG_LINE_MAX 字节，这里多留一格收 NUL，
+               否则恰好卡在上限的行会被判超长而静默丢掉 */
+            if (strlen(r->text) > (size_t)NSP_CONFIG_LINE_MAX) {
                 LOG_WRN("规则文本超长（%s:%d），跳过", r->file ? r->file : "?", r->line_no);
                 break;
             }
-            char line[NSP_CONFIG_LINE_MAX];
+            char line[NSP_CONFIG_LINE_MAX + 1];
             snprintf(line, sizeof(line), "%s", r->text);
             if (cur) parse_config_line(cur, line, current_user_id, r->line_no, r->file);
             break;
@@ -1657,7 +1804,10 @@ void config_build_from_view(const NspCfgRec* recs, int count) {
 void load_config_rules(const char* path) {
     NspCfgRec* recs = nullptr;
     int count = 0;
-    config_read_view(path, &recs, &count);
+    if (config_read_view(path, &recs, &count) < 0) {
+        LOG_ERR("配置读取失败，保留当前配置: %s", path);
+        return;
+    }
     config_build_from_view(recs, count);
     config_free_view(recs, count);
 }
@@ -1742,7 +1892,10 @@ int reload_config_rules_diff(const char* path, ChangedPkg* out_changed, int max_
        本入口留给仍在写锁内一次性收尾的调用方（当前无）与测试基线。 */
     NspCfgRec* recs = nullptr;
     int count = 0;
-    config_read_view(path, &recs, &count);
+    if (config_read_view(path, &recs, &count) < 0) {
+        LOG_ERR("配置读取失败，保留当前配置: %s", path);
+        return -1;
+    }
     int rc = config_commit_prepared(recs, count, out_changed, max_changed);
     config_free_view(recs, count);
     return rc;
@@ -1861,12 +2014,6 @@ void print_active_rules(const char* pkg, int pid, uid_t linux_uid, const char* t
         LOG("应用 %s (PID: %d, 用户: %d) 注入完毕 [%s] | 规则细节 -> MONITOR:%s SANDBOX:%s 重定向(通配):%d条 隐藏(通配):%d条 只读(通配):%d条",
             pkg, pid, user_id, trigger_source, monitor_desc, final_sandbox ? "ON" : "OFF",
             final_redir_count, final_hide_count, final_ro_count);
-        for (int i = 0; i < cfg->redir_count; i++) {
-        }
-        for (int i = 0; i < cfg->hide_count; i++) {
-        }
-        for (int i = 0; i < cfg->ro_count; i++) {
-        }
     } else {
         /* 没有应用/类别规则时，全局配置照旧生效（全局 FUSE 已给出代理视图），
            此时写「无匹配规则」与下一行「已由全局 FUSE 提供代理视图」自相矛盾，

@@ -12,11 +12,11 @@
 #endif
 #include <stdatomic.h>
 #include <poll.h>
+#include <dirent.h>
+#include <sys/syscall.h>
 #ifdef TARGET_ANDROID
 #include <sys/xattr.h>
 #endif
-#define FALLBACK_ERR_LOG ERROR_LOG_PATH
-
 LogLevel g_min_log_level = LOG_INFO;
 char g_real_root[PATH_MAX] = {0};
 bool g_persist_all_logs = false;
@@ -296,9 +296,7 @@ static const char* const k_private_trees[] = {"/Android/data", "/Android/obb",
 /* sub 是否正好落在根层三棵私有树之一（相等或以 '/' 接续）。同名深层目录不算。 */
 static bool private_tree_prefix(const char* sub) {
     for (size_t i = 0; i < sizeof(k_private_trees) / sizeof(k_private_trees[0]); i++) {
-        size_t tlen = strlen(k_private_trees[i]);
-        if (strncmp(sub, k_private_trees[i], tlen) == 0 && (sub[tlen] == '\0' || sub[tlen] == '/'))
-            return true;
+        if (nsp_path_under_or_eq(sub, k_private_trees[i])) return true;
     }
     return false;
 }
@@ -338,6 +336,51 @@ static mode_t new_entry_mode(const char* real_path, mode_t caller_mode,
         return (parent->st_mode & S_ISGID) ? (mode | S_ISGID) : (mode & ~S_ISGID);
     if (S_ISREG(entry_mode) && path_in_private_tree(real_path)) mode |= 0060;
     return mode;
+}
+
+/* 打开条目并把对象钉住：O_PATH 只取引用、不触发任何打开副作用（FIFO 不会被真正
+   打开、设备节点不会被初始化），O_NOFOLLOW 拒绝穿到最后一段是符号链接的目标上。
+   返回的 fd 就是「后面要改的那个对象」，fstat 出来的是它的权威属性——不再有
+   「先 lstat 判型、再按路径 chmod」这两次解析之间的窗口。失败返回 -1。 */
+static int entry_open_nofollow(const char* real_path, struct stat* st) {
+    int fd = open(real_path, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return -1;
+    if (fstat(fd, st) != 0) {
+        int e = errno;
+        close(fd);
+        errno = e;
+        return -1;
+    }
+    return fd;
+}
+
+/* 按 fd 改属主：AT_EMPTY_PATH 让 fchownat 直接作用在这个 fd 上，不看路径。
+   不认 AT_EMPTY_PATH 的实现退回 lchown(路径)——lchown 本身不跟随链接，即使条目
+   中途被换成符号链接，改到的也只是链接，不会顺着链接改到目标文件。
+   real_path 为 NULL 表示调用点只有 fd、没有可回落的路径：此时失败只记一条日志。 */
+static void entry_set_owner_fd(int fd, const char* real_path, uid_t uid, gid_t gid) {
+    if (fchownat(fd, "", uid, gid, AT_EMPTY_PATH) == 0) return;
+    int fe = errno;
+    if (real_path && lchown(real_path, uid, gid) == 0) return;
+    LOG_WRN("条目改属主失败: path=%s uid=%u gid=%u errno=%d/%d", real_path ? real_path : "-",
+            (unsigned)uid, (unsigned)gid, fe, errno);
+}
+
+/* 按 fd 改 mode，三级降级：
+   1. fchmodat(AT_EMPTY_PATH)：内核 6.6 起才有 fchmodat2，glibc 2.39+ 会转过去；
+   2. 直接 __NR_fchmodat2（老 libc 自带实现，内核新）；
+   3. 经 /proc/self/fd/<fd> 改：procfs 的魔法链接按 fd 解析，仍不碰原路径。
+   三条都不可用时只返回失败、由调用方记日志：**不退回 chmod(路径)**，那条路径会把
+   TOCTOU 原样请回来（root daemon 被引着 chmod 到链接目标）。 */
+static bool entry_set_mode_fd(int fd, mode_t mode) {
+    if (fchmodat(fd, "", mode, AT_EMPTY_PATH) == 0) return true;
+#ifdef __NR_fchmodat2
+    if (syscall(__NR_fchmodat2, fd, "", mode, AT_EMPTY_PATH) == 0) return true;
+#endif
+    char proc[64];
+    int n = snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    if (n > 0 && (size_t)n < sizeof proc && chmod(proc, mode) == 0) return true;
+    return false;
 }
 
 /* 新建条目的属性收尾（唯一出口）：create / mkdir / mknod / symlink / 父目录补建 /
@@ -382,15 +425,18 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
     struct stat pst;
     if (lstat(parent, &pst) != 0) return;
     struct stat est;
-    if (lstat(real_path, &est) != 0) return; /* 条目已不在（并发删）：无事可做 */
+    int fd = entry_open_nofollow(real_path, &est);
+    if (fd < 0) return; /* 条目已不在（并发删）：无事可做 */
     /* 属主跟随父目录：daemon 以 root 建出来的条目必须归回父目录属主，否则应用在
        自己的存储树里拿到 root 属主的条目，后续 open/chmod 全被 DAC 拒掉。 */
-    if (lchown(real_path, pst.st_uid, pst.st_gid) != 0) {
-        /* 失败不致命（例如后端目标不支持 chown）：mode 照旧收敛，errno 留给调用点 */
-    }
-    if (!S_ISLNK(est.st_mode)) {
-        chmod(real_path, new_entry_mode(real_path, caller_mode, &pst, est.st_mode));
-    }
+    entry_set_owner_fd(fd, real_path, pst.st_uid, pst.st_gid);
+    bool mode_ok = true;
+    if (!S_ISLNK(est.st_mode))
+        mode_ok = entry_set_mode_fd(fd, new_entry_mode(real_path, caller_mode, &pst, est.st_mode));
+    int mode_err = errno;
+    close(fd);
+    /* 失败不致命（例如后端目标不支持 chown/chmod）：mode 尽力收敛，errno 留给调用点 */
+    if (!mode_ok) LOG_WRN("条目改 mode 失败: path=%s errno=%d", real_path, mode_err);
 #ifdef TARGET_ANDROID
     char context[256];
     ssize_t ctx_len = lgetxattr(parent, "security.selinux", context, sizeof(context));
@@ -423,7 +469,7 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
    判据必须按落点归类、不能按「属主是否与父目录相同」：应用私有树与共享存储可能被
    同一个 uid 拥有（私有树里的文件本来就归应用，父目录也可能归应用），此时属主一致
    却正是「来源树 mode 削到 0600」的典型现场。故这里不设「属主一致就早退」，只判
-   落点在不在共享存储。
+   落点归哪棵树。
 
    私有树的落点按 nsp_new_entry_attrs 同一条窄口径补位：属主跟随目标父目录，普通
    文件补组位（0060），目录与符号链接不动。此前这里对私有树整体早退，rename 落位与
@@ -432,45 +478,141 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode) {
 
    同属共享存储内部的改名也照同一口径收敛：宽度由树决定，不由上一次是谁写的决定。
 
+   条目被搬的是**目录**时，收尾走整棵子树：rename 只换顶层名字，子树里每个条目都还
+   带着来源树的属主与 mode，只重挂顶层等于让子文件继续「除写入者谁也读不了」。递归
+   只在落点已判为共享存储的分支里发生；私有树只处理普通文件（目录与符号链接不动，也不递归）。
+
    失败不致命：属性没挂上是可访问性问题，不该让 rename 本身失败（源可能已删，回滚
    只会连搬移一起丢掉），故只记日志。符号链接跳过：chmod 会穿透链接改到目标文件。 */
-void nsp_rehome_moved_entry(const char* real_path) {
-    if (!real_path || real_path[0] != '/') return;
-    struct stat est;
-    if (lstat(real_path, &est) != 0) return; /* 已不在（并发删）：无事可做 */
-    if (S_ISLNK(est.st_mode)) return;
-    bool shared = path_in_shared_storage(real_path);
-    if (!shared && !(S_ISREG(est.st_mode) && path_in_private_tree(real_path))) return;
-    char parent[PATH_MAX];
-    int wn = snprintf(parent, sizeof(parent), "%s", real_path);
-    if (wn <= 0 || (size_t)wn >= sizeof(parent)) return;
-    char* slash = strrchr(parent, '/');
-    if (!slash || slash == parent) return;
-    *slash = '\0';
+/* 按父目录 fd 收尾单个条目。所有属性写入都锚定 (dfd, name)：中间分量由 dfd 固定、
+   不再参与路径解析，条目在收尾过程中被换成符号链接也只是换了个名字指向别处，改动
+   仍落在原对象上。log_path 只用于落点归类与日志，不进任何系统调用。
+   返回 true 表示条目是目录，调用方据此决定是否递归。 */
+static bool rehome_one_entry_at(int dfd, const char* name, const char* log_path) {
+    if (!log_path || log_path[0] != '/') return false;
+    bool shared = path_in_shared_storage(log_path);
+    if (!shared && !path_in_private_tree(log_path)) return false;
     struct stat pst;
-    if (lstat(parent, &pst) != 0) return;
-    if ((est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) &&
-        lchown(real_path, pst.st_uid, pst.st_gid) != 0)
-        LOG_WRN("落位条目改属主失败: path=%s uid=%u gid=%u errno=%d", real_path,
-                (unsigned)pst.st_uid, (unsigned)pst.st_gid, errno);
+    if (fstat(dfd, &pst) != 0) return false;
+    int fd = openat(dfd, name, O_PATH | O_NOFOLLOW | O_CLOEXEC);
+    if (fd < 0) return false; /* 已不在（并发删）：无事可做 */
+    struct stat est;
+    if (fstat(fd, &est) != 0) {
+        close(fd);
+        return false;
+    }
+    if (S_ISLNK(est.st_mode)) {
+        close(fd);
+        return false;
+    }
+    /* 私有树只收普通文件：目录与符号链接不动（目录放宽会造出第二个共享存储）。 */
+    if (!shared && !S_ISREG(est.st_mode)) {
+        close(fd);
+        return false;
+    }
+    bool owner_changed = false;
+    if (est.st_uid != pst.st_uid || est.st_gid != pst.st_gid) {
+        entry_set_owner_fd(fd, NULL, pst.st_uid, pst.st_gid);
+        owner_changed = true;
+    }
     mode_t want = est.st_mode & 07777;
     mode_t final_mode =
         shared ? shared_storage_mode(want, &pst, S_ISDIR(est.st_mode)) : (want | 0060);
-    if (final_mode != want && chmod(real_path, final_mode) != 0)
-        LOG_WRN("落位条目改 mode 失败: path=%s mode=%04o errno=%d", real_path,
-                (unsigned)final_mode, errno);
+    bool mode_ok = true;
+    if (final_mode != want) mode_ok = entry_set_mode_fd(fd, final_mode);
+    int mode_err = errno;
 #ifdef TARGET_ANDROID
+    /* 上下文同样按 fd 走：fgetxattr 读父目录；fsetxattr 不接受 O_PATH 句柄，
+       故写入经 /proc/self/fd 的魔法链接——procfs 按 fd 解析，仍不碰原路径。 */
     char context[256];
-    ssize_t ctx_len = lgetxattr(parent, "security.selinux", context, sizeof(context));
+    ssize_t ctx_len = fgetxattr(dfd, "security.selinux", context, sizeof(context));
+    char proc[64];
+    int pn = snprintf(proc, sizeof proc, "/proc/self/fd/%d", fd);
+    bool proc_ok = pn > 0 && (size_t)pn < sizeof proc;
     if (ctx_len > 0) {
-        lsetxattr(real_path, "security.selinux", context, (size_t)ctx_len, 0);
-    } else if (strncmp(real_path, STORAGE_BASE, sizeof(STORAGE_BASE) - 1) == 0) {
-        lsetxattr(real_path, "security.selinux", NSP_DEFAULT_FILE_CONTEXT,
-                  sizeof(NSP_DEFAULT_FILE_CONTEXT), 0);
+        if (proc_ok) setxattr(proc, "security.selinux", context, (size_t)ctx_len, 0);
+    } else if (strncmp(log_path, STORAGE_BASE, sizeof(STORAGE_BASE) - 1) == 0) {
+        if (proc_ok)
+            setxattr(proc, "security.selinux", NSP_DEFAULT_FILE_CONTEXT,
+                     sizeof(NSP_DEFAULT_FILE_CONTEXT), 0);
     }
 #endif
-    LOG("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", real_path,
-        (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want, (unsigned)final_mode);
+    close(fd);
+    if (!mode_ok)
+        LOG_WRN("落位条目改 mode 失败: path=%s mode=%04o errno=%d", log_path,
+                (unsigned)final_mode, mode_err);
+    /* 只在**真改了东西**时留痕：每次 rename 落进共享存储都会走到这里，绝大多数
+       是属性本来就对（真机样本 mode=0660 -> 0660，一行信息量都没有）。级别也不能
+       用 LOG_DBG——log_internal 对 LOG_DEBUG 不做级别过滤（恒落盘），高频路径要
+       只在调试实例可见就用 LOG_DBG_PERF（g_min_log_level == LOG_DEBUG 才写）。 */
+    if (owner_changed || final_mode != want)
+        LOG_DBG_PERF("落位条目重挂属性: path=%s uid=%u gid=%u mode=%04o -> %04o", log_path,
+                     (unsigned)pst.st_uid, (unsigned)pst.st_gid, (unsigned)want,
+                     (unsigned)final_mode);
+    return S_ISDIR(est.st_mode);
+}
+
+/* 落位目录的子树递归。遍历一律 fdopendir(目录 fd) + openat 逐条目判型：子树里的
+   符号链接既不跟随也不递归，否则会顺着链接把**树外**的目录当成自己的子树改属性。
+   每一层都从上一层的目录 fd 出发，子条目的路径只用于日志，不参与解析——重新拼出绝
+   对路径再交给 open 会让中间分量在两次解析之间被换掉，O_NOFOLLOW 管不到那些分量。
+   深度上限只为兜住异常深的树，不是正常目录的边界。单条目失败只跳过，不中断整棵树
+   ——搬移已经完成，属性收尾能挂多少挂多少。 */
+#define REHOME_MAX_DEPTH 64
+
+static void rehome_subtree(int dfd, const char* dir_path, int depth) {
+    if (depth >= REHOME_MAX_DEPTH) {
+        LOG_WRN("落位条目递归过深，跳过: path=%s depth=%d", dir_path, depth);
+        close(dfd);
+        return;
+    }
+    DIR* dp = fdopendir(dfd); /* 接管 dfd，本函数负责关闭 */
+    if (!dp) {
+        close(dfd);
+        return;
+    }
+    struct dirent* de;
+    while ((de = readdir(dp)) != NULL) {
+        if (de->d_name[0] == '.' &&
+            (de->d_name[1] == '\0' || (de->d_name[1] == '.' && de->d_name[2] == '\0')))
+            continue;
+        char child[PATH_MAX]; /* 仅作日志与落点归类，不进系统调用 */
+        int n = snprintf(child, sizeof child, "%s/%s", dir_path, de->d_name);
+        if (n <= 0 || (size_t)n >= sizeof child) {
+            LOG_WRN("落位条目路径过长，跳过: dir=%s name=%s", dir_path, de->d_name);
+            continue;
+        }
+        if (!rehome_one_entry_at(dfd, de->d_name, child)) continue;
+        int cfd = openat(dfd, de->d_name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (cfd < 0) continue; /* 已不在或已被换掉：这一支到此为止 */
+        rehome_subtree(cfd, child, depth + 1);
+    }
+    closedir(dp);
+}
+
+void nsp_rehome_moved_entry(const char* real_path) {
+    if (!real_path || real_path[0] != '/') return;
+    /* 共享存储与私有树都要收尾；私有树的目录/符号链接由 rehome_one_entry_at 早退。 */
+    if (!path_in_shared_storage(real_path) && !path_in_private_tree(real_path)) return;
+    char parent[PATH_MAX];
+    int wn = snprintf(parent, sizeof parent, "%s", real_path);
+    if (wn <= 0 || (size_t)wn >= sizeof parent) return;
+    size_t plen = strlen(parent);
+    while (plen > 1 && parent[plen - 1] == '/') parent[--plen] = '\0'; /* 尾斜杠不参与命名 */
+    char* slash = strrchr(parent, '/');
+    if (!slash || slash == parent) return;
+    char* name = slash + 1;
+    *slash = '\0';
+    int pfd = open(parent, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    if (pfd < 0) return;
+    bool is_dir = rehome_one_entry_at(pfd, name, real_path);
+    if (!is_dir) {
+        close(pfd);
+        return;
+    }
+    int cfd = openat(pfd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+    close(pfd);
+    if (cfd >= 0) rehome_subtree(cfd, real_path, 0);
 }
 
 /* 父目录补建时的收尾：中间目录没有「调用方 mode」，用 mkdir 时给的 mode 作
@@ -649,9 +791,7 @@ void nsp_log_report(nsp_ch_t ch, uint64_t n, void* ctx) {
     /* 限频 5s：LOG 自身拥塞时报告回注会加剧拥塞、下轮再报，限频后每轮
        最多一条；精确计数以 nsp_comm_dropped() 为准 */
     static uint64_t last_ms = 0;
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    uint64_t now = (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
+    uint64_t now = nsp_mono_ms();
     if (now - last_ms < 5000) return;
     last_ms = now;
     static const char* names[NSP_CH__N] = {"LOG", "IPC", "BCAST"};
@@ -702,12 +842,17 @@ void log_close(void) {
 }
 
 void log_internal(LogLevel level, const char* format, ...) {
+    /* LOG_DEBUG 不受 g_min_log_level 拦截，统一由 LOG_DBG 宏按 g_debug_enabled 开关控制 */
     if (level < g_min_log_level && level != LOG_DEBUG) return;
     char msg_buf[NSP_LOG_MSG_MAX];
     va_list args;
     va_start(args, format);
-    vsnprintf(msg_buf, sizeof(msg_buf), format, args);
+    int n = vsnprintf(msg_buf, sizeof(msg_buf), format, args);
     va_end(args);
+    if (n >= (int)sizeof(msg_buf)) {
+        static const char trunc[] = "...[truncated]";
+        memcpy(msg_buf + sizeof(msg_buf) - sizeof(trunc), trunc, sizeof(trunc));
+    }
     size_t mlen = strlen(msg_buf);
     while (mlen > 0 && (msg_buf[mlen - 1] == '\n' || msg_buf[mlen - 1] == '\r'))
         msg_buf[--mlen] = '\0';
@@ -1058,8 +1203,10 @@ int common_mkdir_within_storage(const char* dir, mode_t mode) {
  * 语义必须逐行一致——现共用本函数。三点约定：
  *   - 只有「完整 user_id 目录」才剥离：数字序列后是结尾或 '/'（/0、/10/…）；
  *     数字前缀文件名（/1_abc.txt、/12_34）不剥离（见 vfs_readdir 的 uid_dir 判定）；
- *   - 数字串超出 int 范围返回 -1（非法用户层）：atoi 溢出是 UB，实测
- *     /4294967296/x 会被别名成 /0/x——把别人的存储当成本用户，必须 fail-closed；
+ *   - 数字串超出 int 范围只有两种结局：整段就是数字（或数字后紧跟 '/'）→ -1
+ *     （非法用户层；atoi 溢出是 UB，实测 /4294967296/x 会被别名成 /0/x——把别人
+ *     的存储当成本用户，必须 fail-closed）；数字后跟其它字符（/1_abc.txt、
+ *     /2147483648_notes）→ 0（它本来就不是用户层，判非法会让真实目录 ENOENT）；
  *   - 返回值：1=命中（*user_id 与 *sub_path 有效）、0=无用户层（*sub_path 指回原
  *     路径）、-1=非法（调用方按 ENOENT 处理）。 */
 int common_parse_user_layer(const char* path, int* user_id, const char** sub_path) {
@@ -1070,7 +1217,13 @@ int common_parse_user_layer(const char* path, int* user_id, const char** sub_pat
     long v = 0;
     while (*d >= '0' && *d <= '9') {
         int digit = *d - '0';
-        if (v > (INT_MAX - digit) / 10) return -1; /* 超出 int：非法用户层 */
+        if (v > (INT_MAX - digit) / 10) {
+            /* 数字溢出：只有整段就是「数字」或「数字/…」时才算非法用户层。
+               /2147483648_notes 这类一级名称不是用户层，判非法会让这个真实目录
+               在 FUSE 视图里变成 ENOENT。 */
+            while (*d >= '0' && *d <= '9') d++;
+            return (*d == '\0' || *d == '/') ? -1 : 0;
+        }
         v = v * 10 + digit;
         d++;
     }
@@ -1092,12 +1245,6 @@ int common_parse_user_layer(const char* path, int* user_id, const char** sub_pat
 #define COMMON_CMD_DEFAULT_BUDGET_MS 1000 /* 调用方给了非正预算时的兜底 */
 #define COMMON_CMD_LINE_MAX 512
 
-static uint64_t common_cmd_now_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* 只在「尚未 wait 到退出」时才允许 kill（已回收的 pid 可能被内核复用） */
 static bool common_cmd_reaped(pid_t pid) {
     pid_t w = waitpid(pid, NULL, WNOHANG);
@@ -1106,10 +1253,10 @@ static bool common_cmd_reaped(pid_t pid) {
 
 /* 有界回收：WNOHANG + 1ms 轮询，最多 COMMON_CMD_REAP_MS；仍不退出就交出去 */
 static bool common_cmd_reap_bounded(pid_t pid) {
-    uint64_t start = common_cmd_now_ms();
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (common_cmd_reaped(pid)) return true;
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (start == 0 || now == 0 || now - start >= COMMON_CMD_REAP_MS) return false;
         struct pollfd none = {.fd = -1, .events = 0, .revents = 0};
         (void)poll(&none, 1, 1);
@@ -1136,13 +1283,19 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
         /* 子进程：stdout 接管道、stderr 丢弃；这两个 fd 会在 exec 前被 dup2 到 0/1/2，
          * 故不能设 CLOEXEC（exec 后它们就是标准 fd），其余项目 fd 不在本进程里。 */
         if (dup2(fds[1], STDOUT_FILENO) < 0) _exit(127);
+        /* fds[1] 恰好就是 1 时 dup2 是空操作，CLOEXEC 仍在：exec 会把标准输出关掉，
+           父进程只能读到 EOF（命令输出整段丢失）。显式清位兜住这一格。 */
+        int sflag = fcntl(STDOUT_FILENO, F_GETFD);
+        if (sflag < 0 || fcntl(STDOUT_FILENO, F_SETFD, sflag & ~FD_CLOEXEC) < 0) _exit(127);
         int devnull = open("/dev/null", O_WRONLY);
         if (devnull >= 0) {
             (void)dup2(devnull, STDERR_FILENO);
             if (devnull != STDERR_FILENO) close(devnull);
         }
-        close(fds[0]);
-        close(fds[1]);
+        /* 不能无条件关两端：调用方的 stdout 原本关着时 pipe 会拿到 fd 1，
+           dup2 之后它已经是本次的标准输出，再 close 就把输出关掉了 */
+        if (fds[0] != STDOUT_FILENO) close(fds[0]);
+        if (fds[1] != STDOUT_FILENO) close(fds[1]);
         execl("/bin/sh", "sh", "-c", shell_cmd, (char*)NULL);
         execl("/system/bin/sh", "sh", "-c", shell_cmd, (char*)NULL);
         _exit(127);
@@ -1152,13 +1305,14 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     size_t used = 0;
     bool timed = false;
     bool failed = false;
-    uint64_t start = common_cmd_now_ms();
+    bool eof = false;
+    uint64_t start = nsp_mono_ms();
     for (;;) {
         if (start == 0) { /* 单调钟不可用：不能把「量不了时间」当成「命令很快完成」 */
             failed = true;
             break;
         }
-        uint64_t now = common_cmd_now_ms();
+        uint64_t now = nsp_mono_ms();
         if (now == 0 || (int)(now - start) >= budget_ms) {
             timed = true;
             break;
@@ -1181,7 +1335,10 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
             failed = true;
             break;
         }
-        if (got == 0) break; /* EOF：命令自己退出 */
+        if (got == 0) {
+            eof = true; /* EOF 只说明输出关掉了，命令本身可能还在跑 */
+            break;
+        }
         size_t pos = 0;
         size_t end = used + (size_t)got;
         while (pos < end) {
@@ -1192,12 +1349,17 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
             if (on_line) on_line(line + pos, ctx);
             pos += len + 1;
         }
-        /* 剩余部分（含被截断的超长行）搬回行首，等下一段补齐 */
+        /* 剩余部分（含被截断的超长行）搬回行首，等下一段补齐。
+           只有缓冲**真的写满**（512 字节）才按块交付：旧实现在 511 字节时就写
+           line[511]='\0'，第 512 个字节被丢弃；也不能整块清零，那样未交付的
+           最后一个字节要留到下一轮。 */
         used = end - pos;
-        if (used >= sizeof line - 1) {
+        if (used >= sizeof line) {
+            char tail = line[sizeof line - 1];
             line[sizeof line - 1] = '\0';
             if (on_line) on_line(line, ctx); /* fgets 语义：超长行按块返回 */
-            used = 0;
+            line[0] = tail;
+            used = 1;
         } else if (used > 0) {
             memmove(line, line + pos, used);
         }
@@ -1205,6 +1367,19 @@ int common_run_cmd_lines(const char* shell_cmd, int budget_ms, NspCmdLineFn on_l
     if (used > 0 && !timed) { /* 末行无换行：fgets 同样返回 */
         line[used] = '\0';
         if (on_line) on_line(line, ctx);
+    }
+    if (!timed && !failed && eof) {
+        /* 输出比命令先结束（后台子命令、提前关 stdout）：预算覆盖的是整条命令，
+           必须确认它真的在预算内退出，否则调用方会把仍在跑的命令当成功 */
+        for (;;) {
+            if (common_cmd_reaped(pid)) break;
+            uint64_t now = nsp_mono_ms();
+            if (now == 0 || (int)(now - start) >= budget_ms) {
+                timed = true;
+                break;
+            }
+            usleep(5000);
+        }
     }
     if (timed && timed_out) *timed_out = true;
     /* 超时或读管道失败都不能把子进程留在跑：只在「尚未 wait 到退出」时才 kill

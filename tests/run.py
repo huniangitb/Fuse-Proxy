@@ -62,6 +62,70 @@ SUITE_MAP = [
     (("test_functional.py", "test_crash_log.py", "test_docs_sync.py"), (), (),
      "通用回归基线"),
 
+    # ── /proc 名字与 status 字段解析（nsp_proc_pid_name / nsp_proc_status_int）──
+    # 收敛前这两件事各有 6 份和 3 份手写副本：fast_pid 只看首字符就把 /proc 里的
+    # 12abc 当 pid 12，status 行 strncmp + atoi 把溢出串/无数字行当解析成功。
+    # 单元套件直编 nsp_util.c 守口径，并加一段「旧口径必须变红」的判别性对照。
+    (("test_util_proc.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h"),
+     ("nsp_proc_pid_name", "nsp_proc_status_int"),
+     "/proc 名字与 status 字段解析(nsp_util) / 口径 + 旧口径判别性对照"),
+
+    # ── 路径前缀判定（nsp_path_under_or_eq）──
+    # 收敛前约 10 份手写副本，口径已漂移：log_monitor 的 IO 忽略规则只比 strlen
+    # 前缀（忽略 /x/Documents 会把 /x/Documents2 的事件一起吃掉），ns_mountinfo
+    # 自己缓存 blen 让 base=="/" 判成「不匹配任何子路径」。改动点分散在 config/
+    # core/injector/daemon/log/rule，所以只挂源码名会让改哪个文件都漏跑。
+    (("test_util_path.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/log/log_monitor.c",
+      "src/injector/mount_manager.c", "src/injector/ns_mountinfo.c"),
+     ("nsp_path_under_or_eq",),
+     "路径前缀判定(nsp_util) / 口径 + 旧口径判别性对照"),
+
+    # ── 单调时钟原语（nsp_mono_* / nsp_timespec_delta_*）──
+    # 收敛前「两个 timespec 相减」12 份手写副本（纳秒借位算成负数、long 与
+    # int64_t 混用），取当前时刻的副本里还有两份不看 clock_gettime 返回值。
+    # 改动点横跨 injector/daemon/core/log/rule。
+    (("test_util_time.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/injector.c",
+      "src/injector/ipc_server.c", "src/injector/ns_mnt_wait.c",
+      "src/injector/ns_utils.c", "src/log/log_monitor.c", "src/rule/rule_server.c",
+      "src/daemon/fw_pkg.c", "src/core/common.c"),
+     ("nsp_timespec_delta_ms", "nsp_timespec_delta_us"),
+     "单调时钟原语(nsp_util) / 差值口径 + 手写副本静态契约"),
+
+    # ── mountinfo 扫描（nsp_mountinfo_scan / nsp_mountinfo_scan_file）──
+    # /proc/<pid>/mountinfo 是 seq_file，读取循环与字段解析必须有唯一实现。收敛前
+    # 4 份各写一遍（行缓冲 512/2048/4096 不一，一份用整行 strstr 判项目视图）。
+    (("test_util_mountinfo.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "src/injector/ns_utils.c",
+      "src/log/log_ctl.c"),
+     ("nsp_mountinfo_scan", "nsp_mountinfo_scan_file"),
+     "mountinfo 扫描(nsp_util) / 字段解析 + 消费点静态契约"),
+
+    # ── 日志预算（热路径必须限速/折叠，启动期不得刷屏）──
+    # 审计结论：src/core/common.c 的过滤是「level < g_min_log_level 且非 DEBUG」⇒
+    # 默认 INFO 级下 DEBUG 照样落 sys.log，"降级"止不住刷屏，只能删/合并/走闸门。
+    # 收敛点横跨 injector（合并挂载三出口、IPC 重复报错、对账失败）、daemon
+    # （内核普通 errno、属性丢弃、后端落点物化）与 config（启动期 pm 探测）。
+    (("test_log_noise.py",),
+     ("src/injector/ns_utils.c", "src/injector/ipc_server.c", "src/injector/injector.c",
+      "src/injector/ns_global_replace.c", "src/injector/mount_manager.c",
+      "src/daemon/fuse_daemon.c", "src/daemon/fw_ingest.c", "src/config/config_parser.c"),
+     ("nsp_log_gate", "combined_mount_is_quiet", "setattr_drop_due", "ingest_ok_due"),
+     "日志预算静态契约 / 通道分档 + 折叠闸门 + 启动期去噪"),
+
+    # ── uid 判据（nsp_uid_is_isolated / nsp_uid_is_skipped）──
+    # 收敛前 isolated 区口径 4 份（inject_target 私刻 90000/99999、zygisk 另写
+    # 100000/90000、ipc_server 与 ns_utils 各写一份 root/未知/isolated 复合判定），
+    # 判据分叉会让模块上报框架必丢的进程。改动点横跨 injector/zygisk/core。
+    (("test_uid_predicates.py",),
+     ("src/core/nsp_util.c", "include/nsp_util.h", "include/nsp_constants.h",
+      "src/injector/inject_target.c", "src/injector/ipc_server.c",
+      "src/injector/ns_utils.c", "src/zygisk/zygisk_module.cpp"),
+     ("nsp_uid_is_isolated", "nsp_uid_is_skipped"),
+     "uid 判据 isolated/skipped(nsp_util) / 口径 + 合成旧树判别性自检"),
+
     # ── AGENTS.md 映射表 ──
     # ── 访问控制判定表（fw_acl.c）：AOSP 语义的唯一执行点 ──
     # 直编 fw_acl.c + 纯逻辑驱动（桩掉 uid→包名/特权/隔离开关三个事实源），
@@ -263,6 +327,31 @@ SUITE_MAP = [
      ("ns_read_mountinfo_pid", "ns_scan_mountinfo_stats", "read_mount_state",
       "NS_BACKUP_UNKNOWN", "ns_family_root_quick_replaced"),
      "mountinfo 读取容量语义 / 未知态不降级为未挂载"),
+
+    # ── 全局替换对账的判定表（include/grepl_gate.h + src/injector/grepl_gate.c）──
+    # 对账每秒 tick 一次，但「这一轮该做什么」只是几个观测事实的函数：源在不在、族根
+    # 在不在、系统视图还在不在、备份能不能用。旧实现只有两条出路（能替换就替换，其余
+    # 一律退避重试），于是「视图丢了」与「开机早期 vold 还没建卷」同一条处置：安静地
+    # 等，等到进程重启为止。现在源不可用单独一档（重建 FUSE），族根为零时按「有没有
+    # 曾经存在的痕迹」区分「还没建」与「丢了」，丢了且备份可用就按备份重建族根。
+    (("test_grepl_gate.py",),
+     ("src/injector/grepl_gate.c", "include/grepl_gate.h",
+      "tests/fixtures/grepl_gate_driver.c", "tests/fixtures/grepl_gate_legacy.c"),
+     ("grepl_decide", "grepl_reason_name", "GREPL_ACT_RESTORE", "GREPL_ACT_REBUILD_FUSE",
+      "NS_GREPL_RC_SRC_GONE"),
+     "全局替换对账判定表 / 视图丢失自愈与启动早期区分"),
+
+    # ── 存储就绪门（include/data_gate.h + src/injector/data_gate.c）──
+    # injector 在开机早期就接管应用存储视图，而 /data 的解密与挂载属于 vold 的另一条
+    # 时间线。两条线错开时替上去的视图背后是打不开的树：应用看到「存储里什么都没有」，
+    # 也没有任何报错让它自己重试。判据要求「读不到不当锁」——把读不到当成未就绪，会让
+    # 属性名与预期不符的 ROM 上的 injector 永久停摆，比空视图更糟。
+    (("test_data_gate.py",),
+     ("src/injector/data_gate.c", "include/data_gate.h",
+      "tests/fixtures/data_gate_driver.c", "tests/fixtures/data_gate_legacy.c"),
+     ("nsp_data_gate_decide", "nsp_data_why_name", "NSP_DATA_FACT_UNKNOWN",
+      "NSP_DATA_WHY_VOLD", "nsp_data_gate_ready"),
+     "存储就绪判定表（vold/CE/存储根/启动完成，未知不当锁）与四处接线契约"),
 
     # ── 事件通道归属（fw_events.c + fuse_daemon.c + nsp_events_status.c + log_ctl.c）──
     # nsp_fs_events / nsp_fs_query 是抽象 UDS，名字唯一：全局实例与媒体实例都曾尝试
@@ -557,12 +646,14 @@ SUITE_MAP = [
      ("HEADER_MAX", "BREAKING CHANGE", "LOCAL_REFS"),
      "提交信息规范工具（lint + CHANGELOG）"),
 
-    # 构建脚本的输出目录白名单：脚本末尾对 $OUT 执行 rm -rf，误传 / 或 $HOME
-    # 会整目录删除。用例用假 HOME + PATH 桩（rm/cmake）验证拒绝发生在删除之前。
+    # 构建脚本：build-libssh2 的输出目录白名单（脚本末尾对 $OUT 执行 rm -rf，
+    # 误传 / 或 $HOME 会整目录删除）；pack-module 的非发布版本号口径（提交数，
+    # 而非哈希）；GNU 子模块构建的 fuse_kernel.h 契约。改动任一文件都要跑。
     (("test_build_scripts.py",),
-     ("scripts/build-libssh2-android.sh",),
+     ("scripts/build-libssh2-android.sh", "scripts/pack-module.sh",
+      "meson.build", "src/daemon/fuse_daemon.c"),
      (),
-     "构建脚本危险路径白名单（rm -rf 前的 $OUT 校验）"),
+     "构建脚本硬化（危险路径白名单 + pack 版本号 + 库来源契约）"),
 
     # 配置重载的 inotify 过滤：CONFIG_DIR 里还有别的工具维护的文件（包名对照表
     # list.config），旧实现的子串匹配把它当成配置文件，每写一次就整份重载。
@@ -635,11 +726,23 @@ SUITE_MAP = [
     # 跨树搬移的落位属性：rename 不产生新条目，来源树的属主与 mode 会跟着落地，
     # 共享存储里「属主是某个应用、mode 0600」的条目除写入者外谁也打不开（另存到
     # /sdcard/Download 的文件在文件管理器里 EACCES 就是这个形状）。判别点在「落位
-    # 时按目标父目录重挂」：旧实现 A 组全失败；同属主改名与私有树落点必须原样不动。
+    # 时按目标父目录重挂」：旧实现 A 组全失败；同属主改名照样补位，私有树普通文件
+    # 补组位（与 create 同口径），私有树目录与符号链接原样不动。
     (("test_move_landing.py",),
      ("src/core/common.c", "include/common.h", "src/daemon/fuse_daemon.c"),
      ("nsp_rehome_moved_entry", "nsp_new_entry_attrs"),
      "跨树搬移的落位属性(rename 后按目标父目录重挂属主/mode)"),
+
+    # 读入/跑出的口径：键行解析（整行注释与超长行不算键）、有界行读取（CRLF 与
+    # 读错误）、FUSE 路径用户层溢出、有界命令执行（跨读边界的 512 字节、输出先
+    # 结束不等于命令结束、调用方 stdout 关闭时管道抢 fd 1）。四件事都是「静默
+    # 丢数据/静默判成功」，症状不出现在报错里，只能靠用例挡住。
+    (("test_logic_review_1214.py",),
+     ("src/core/nsp_ini_store.c", "include/nsp_ini_store.h", "src/core/nsp_util.c",
+      "include/nsp_util.h", "src/core/common.c", "include/common.h"),
+     ("nsp_ini_key_count", "nsp_getline_capped", "nsp_snprintf_dyn",
+      "common_parse_user_layer", "common_run_cmd_lines"),
+     "读入/跑出口径(nsp_ini_store/nsp_util/common：键行、有界行、用户层、有界命令)"),
 ]
 
 
@@ -658,12 +761,18 @@ SUITE_MAP = [
 # L2 Android 拓扑仿真：rootless unshare 沙箱内仿真安卓挂载拓扑，验收时须核对宿主
 #    mountinfo 前后零变化。
 # L3/L4 不在本文件内：L3 需 emulator/AVD 或真机（SELinux/Bionic/vold/FUSE-BPF/
-#    Zygisk 双 ABI/多用户），L4 经 scripts/adb-sh.sh 做设备最终验收。见 docs/testing.md。
+#    Zygisk 双 ABI/多用户），L4 在真机上做设备最终验收（纪律见 docs/testing.md「设备操作」）。
 LAYERS = {
     "L0": (
         "静态/契约（无挂载无网络，可并行）",
         (
             "test_docs_sync.py",
+            "test_util_proc.py",
+            "test_util_path.py",
+            "test_uid_predicates.py",
+            "test_util_time.py",
+            "test_util_mountinfo.py",
+            "test_log_noise.py",
             "test_acl.py",
             "test_vfs_synth.py",
             "test_fw_events.py",
@@ -677,6 +786,7 @@ LAYERS = {
             "test_acl_whitelist_lifetime.py",
             "test_sys_pkg_isolation.py",
             "test_cmd_bounded_pm.py",
+            "test_logic_review_1214.py",
             "test_cfg_reload_lock.py",
             "test_async_refresh.py",
             "test_reload_stage.py",
@@ -717,6 +827,8 @@ LAYERS = {
             "test_ns_mnt_wait.py",
             "test_ns_timeout_reap.py",
             "test_grepl_status_fast.py",
+            "test_grepl_gate.py",
+            "test_data_gate.py",
             "test_events_owner.py",
             "test_crash_tail.py",
             "test_log_ctl_rules.py",
@@ -916,6 +1028,12 @@ def layer_suites(layers):
 # 新套件默认按挂载类对待，要进白名单须先核对判据。
 PARALLEL_SAFE = frozenset({
     "test_docs_sync.py",          # 纯静态读文件（文档/台账一致性），无子进程/无挂载
+    "test_util_proc.py",          # cc 直编 nsp_util.c + 驱动，TemporaryDirectory，无挂载
+    "test_util_path.py",          # 同上（路径前缀口径），只读源码做静态契约
+    "test_uid_predicates.py",     # 同上（uid 判据），合成旧树自检 + 只读源码契约
+    "test_util_time.py",          # 同上（时钟原语），cc 直编 + 只读源码契约
+    "test_util_mountinfo.py",     # 同上（mountinfo 扫描），cc 直编 + 只读源码契约
+    "test_log_noise.py",          # 纯静态读源码（日志预算契约），无子进程/无挂载
     "test_acl.py",                # cc 直编 fw_acl.c + 纯逻辑驱动，TemporaryDirectory，无挂载
     "test_fw_events.py",          # cc 直编 fw_events.c + 驱动，TemporaryDirectory；
                                   # 只 bind 自己 pid 命名的抽象地址，不碰全局 nsp_fs_*
@@ -933,6 +1051,7 @@ PARALLEL_SAFE = frozenset({
     "test_zygisk_post_wait.py",   # cc 直编 post_wait.h + 静态读源码，无挂载/无 daemon
     "test_grepl_status_fast.py",  # cc 直编 ns_mountinfo.c/ns_global_replace.c + --wrap 桩
                                   # stat/opendir/readdir/fopen，合成族目录，无挂载/无 daemon
+    "test_grepl_gate.py",         # cc 直编 grepl_gate.c 纯判定表 + 静态读源码，无挂载/无 daemon
     "test_events_owner.py",       # cc 直编 nsp_events_status.c + 只读 /proc 快照，不起 daemon
     "test_crash_tail.py",         # cc 直编 crash_tail.c 纯函数，无文件/无 daemon
     "test_crash_log.py",          # --crash-test 挂载前退出，日志只写 mkstemp 临时文件

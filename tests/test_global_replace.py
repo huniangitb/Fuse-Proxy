@@ -176,6 +176,12 @@ def run_tests():
         ok("源未挂载时 replace 拒绝（返回非 0，交对账退避）")
     else:
         fail("源未挂载 replace", f"返回 0（会把空目录 bind 进族根）: {r_down.stdout.strip()}")
+    # 源不可用与「无族根」必须是两档返回值：前者是全局视图本身不可用（处置是重建
+    # 视图），后者是 vold 还没建卷（处置是等）。同一档就只能都去退避等待。
+    if "ret=2" in r_down.stdout:
+        ok("源未挂载时返回独立码 2（与「无族根」的 1 分开）")
+    else:
+        fail("源未挂载返回值", f"期望 ret=2（源不可用单独一档），实际 {r_down.stdout.strip()}")
     roots_after = {f"/mnt/{fam}/{uid}/emulated": mount_dev(pid, f"/mnt/{fam}/{uid}/emulated")
                    for fam in FAMILIES for uid in USERS}
     if roots_before == roots_after:

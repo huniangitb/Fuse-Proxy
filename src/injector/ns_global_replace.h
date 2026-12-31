@@ -142,9 +142,16 @@ void ns_sort_shallowest_first(NsMountEntry* arr, int n);
 int ns_backup_point_state(int pid, const char* path);
 
 /* ---- 全局替换方案导出入口（injector / global_replace_ctl / mount_manager 调用） ---- */
-/* 返回值：0=已替换；1=尚未就绪（命名空间内还没有任何 emulated 族根，vold 可能尚未
-   建立该用户的卷）——调用方应退避重试，**不得当作成功**；<0=失败（已尽力回滚）。
-   injector 的周期对账依赖这三态区分，见 injector.c 的 maybe_reconcile_global_replace()。 */
+/* ns_global_replace_system 返回值：
+ *   0  = 已替换；
+ *   1  = 目标命名空间里没有任何 emulated 族根（可能 vold 还没建该用户的卷）——
+ *        调用方应退避重试，**不得当作成功**；
+ *   NS_GREPL_RC_SRC_GONE = 源在目标命名空间里不是挂载点（全局视图本身不可用）——
+ *        本次一个挂载都没动，处置方式与「无族根」不同：等下去不会把源等回来；
+ *   <0 = 失败（已尽力回滚）。
+ * injector 的周期对账依赖这几种结论区分处置，见 injector.c 的
+ * maybe_reconcile_global_replace() 与 include/grepl_gate.h 的判定表。 */
+#define NS_GREPL_RC_SRC_GONE 2
 int ns_global_replace_system(int mnt_ns_pid, const char* fuse_src, const char* backup_root);
 int ns_global_restore_system(int mnt_ns_pid, const char* backup_root);
 int ns_restore_app_fuse(int app_pid, const char* fuse_src, const char* backup_root, int user_id);

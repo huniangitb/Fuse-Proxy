@@ -9,6 +9,7 @@
 - REMOVE 按 (类型, 索引) 删除
 - SET 设置开关 ON/OFF
 - STATUS / QUIT
+- 读循环总预算：drip 客户端（每 400ms 一字节、不发换行）不得独占事件循环
 
 前置：GNU 构建产物 build_gnu/rule_server（可用 RULE_SERVER 环境变量覆盖路径）。
 测试使用 --config-dir 指向临时目录，抽象套接字名带 PID 后缀避免与真实服务冲突。
@@ -25,6 +26,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -137,6 +139,19 @@ def main():
         f.write("RO /sdcard/u10_ro\n")
     with open(os.path.join(user10_dir, "com.user10.disabled.conf.disabled"), "w", encoding="utf-8") as f:
         f.write("HIDE /sdcard/u10_hidden\n")
+
+    # 判别性：垃圾用户目录名不得被解析成任何用户。收敛前 rule_server 的应用列表
+    # 用 atoi（App-rules-abc / App-rules- / App-rules-10x 分别静默变 uid 0、0、10，
+    # 这些目录里的 .conf 就混进用户 0/10 的应用表），用户列表用 strtol + 上界
+    # 100000（App-rules-5000 变成一个空用户，与 config 侧 1000 的口径漂移）。
+    for junk, pkg in (("App-rules-abc", "com.junk.alpha"),
+                      ("App-rules-", "com.junk.empty"),
+                      ("App-rules-10x", "com.junk.junk10"),
+                      ("App-rules-5000", "com.junk.big")):
+        junk_dir = os.path.join(conf_dir, junk)
+        os.makedirs(junk_dir, exist_ok=True)
+        with open(os.path.join(junk_dir, pkg + ".conf"), "w", encoding="utf-8") as f:
+            f.write("RO /sdcard/junk\n")
 
     proc = subprocess.Popen(
         [RULE_SERVER, "--foreground", "--config-dir", conf_dir, "--socket", sock_name],
@@ -487,6 +502,42 @@ def check(proc, sock_name, conf_dir):
     with open(mod_rules, "w", encoding="utf-8") as f:
         f.write('[FTP]\nformat = pair\nargc = 2\ndesc = FTP 存储映射：<虚拟前缀>|<段名>\ndesc.en = FTP storage mapping: <virtual prefix>|<section>\n')
 
+    # 1.5 argc 约束的完整口径（conf 段 key=value 形式）
+    #     argc 的解析收敛到 parse_argc_spec 后必须仍然接受 N / N:M / N:*，
+    #     并继续把负值、超 int 的数字、畸形上界整段判为「跳过」（取 format 默认值）。
+    def _ftp_type(reply):
+        return next((t for t in reply["data"]["rule_types"] if t["type"] == "FTP"), None)
+
+    for decl, want_min, want_max, tag in (
+            ("argc = 2:3", 2, 3, "N:M 区间"),
+            ("argc = 2:*", 2, -1, "N:* 不限上界"),
+            ("argc = 1:1", 1, 1, "N:N 退化"),
+            ("argc = -1", 2, 2, "负值跳过(取 pair 默认)"),
+            ("argc = 99999999999", 2, 2, "超 int 跳过(取 pair 默认)"),
+            ("argc = 2:abc", 2, 2, "畸形上界整段跳过(不注册 2:inf)")):
+        with open(mod_rules, "w", encoding="utf-8") as f:
+            f.write('[FTP]\nformat = pair\n%s\ndesc = argc 口径\n' % decl)
+        ft = _ftp_type(send_cmd(proc, sock_name, {"cmd": "PING"}))
+        expect("argc %s: %s" % (tag, decl),
+               ft is not None and ft.get("argc_min") == want_min
+               and ft.get("argc_max") == want_max, ft)
+
+    # 1.6 同一套口径的旧行格式（<TYPE> <FORMAT> [属性...]，走另一条解析路径）
+    with open(mod_rules, "w", encoding="utf-8") as f:
+        f.write('FTLX pair argc=2:3 desc="旧行格式区间"\n'
+                'FTLY pair argc=-1 desc="旧行格式负值"\n')
+    r_legacy = send_cmd(proc, sock_name, {"cmd": "PING"})
+    ftlx = next((t for t in r_legacy["data"]["rule_types"] if t["type"] == "FTLX"), None)
+    ftly = next((t for t in r_legacy["data"]["rule_types"] if t["type"] == "FTLY"), None)
+    expect("旧行格式 argc=2:3",
+           ftlx is not None and ftlx.get("argc_min") == 2 and ftlx.get("argc_max") == 3, ftlx)
+    expect("旧行格式 argc=-1 跳过(取 pair 默认)",
+           ftly is not None and ftly.get("argc_min") == 2 and ftly.get("argc_max") == 2, ftly)
+
+    # 恢复原预置声明
+    with open(mod_rules, "w", encoding="utf-8") as f:
+        f.write('[FTP]\nformat = pair\nargc = 2\ndesc = FTP 存储映射：<虚拟前缀>|<段名>\ndesc.en = FTP storage mapping: <virtual prefix>|<section>\n')
+
     # 2. ADD 模块类型规则（FTP <虚拟前缀>|<段名>）应成功
     r = send_cmd(proc, sock_name, {"cmd": "ADD", "pkg": "GLOBAL", "type": "FTP", "value": "/云盘|云盘"})
     expect("ADD 动态类型 FTP", r.get("status") == "ok", r)
@@ -675,6 +726,11 @@ def check(proc, sock_name, conf_dir):
     expect("USERS 含 uid 0 与 10", uids == [0, 10], users)
     u10 = next((u for u in users if u["uid"] == 10), None)
     expect("USERS uid10 app_count=2（含 .disabled）", u10 is not None and u10["app_count"] == 2, u10)
+    # 垃圾目录名（App-rules-abc / App-rules- / App-rules-10x / App-rules-5000）既不
+    # 能造出用户，也不能把其中的 .conf 混进用户 0/10 的应用表
+    r = send_cmd(proc, sock_name, {"cmd": "LIST"})
+    junk_pkgs = sorted(a["pkg"] for a in r["data"]["apps"] if a["pkg"].startswith("com.junk."))
+    expect("LIST 不含垃圾用户目录里的应用", junk_pkgs == [], junk_pkgs)
 
     # 2. GET uid 过滤：仅返回该用户的应用（不含 uid 0 的 com.example.app）
     r = send_cmd(proc, sock_name, {"cmd": "GET", "uid": 10})
@@ -1508,6 +1564,52 @@ def check(proc, sock_name, conf_dir):
     else:
         print("  (跳过 SERVICE 启停控制：bin 目录无 log_monitor)")
         GAPS.append("SERVICE 启停控制（bin 目录无 log_monitor）")
+
+    # ---- D：读循环总预算（drip 客户端不得独占唯一事件循环） ----
+    # 判别点：旧实现只靠单次 read 的 500ms 超时。客户端每 400ms 发一个字节、始终
+    # 不发换行，就能把唯一的事件循环按在 handle_client 里——别的连接（log_ctl 与
+    # 规则编辑）全在排队。这里要求同期的 PING 在预算内被受理，且 drip 连接被收掉。
+    drip_sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    drip_sock.settimeout(5.0)
+    drip_sock.connect(abstract_sockaddr(sock_name))
+    stop_drip = threading.Event()
+
+    def drip():
+        while not stop_drip.is_set():
+            try:
+                drip_sock.sendall(b" ")
+            except OSError:
+                return
+            stop_drip.wait(0.4)
+
+    th = threading.Thread(target=drip, daemon=True)
+    th.start()
+    time.sleep(0.5)
+    t0 = time.time()
+    rd = {}
+    try:
+        rd = send_cmd(proc, sock_name, {"cmd": "PING"}, timeout=3.0)
+        served = rd.get("status") == "ok" and (rd.get("data") or {}).get("pong") is True
+    except (OSError, socket.timeout, ValueError):
+        served = False
+    latency = time.time() - t0
+    stop_drip.set()
+    th.join(timeout=1.0)
+    expect("D1 drip 期间其它连接仍在预算内被受理", served and latency < 3.0,
+           f"latency={latency:.2f}s resp={rd}")
+    drip_sock.settimeout(3.0)
+    closed = False
+    try:
+        while True:
+            if drip_sock.recv(4096) == b"":
+                closed = True
+                break
+    except socket.timeout:
+        closed = False
+    except OSError:
+        closed = True
+    drip_sock.close()
+    expect("D2 超预算的 drip 连接被收掉", closed, "连接仍开着")
 
     # ---- B2：对端鉴权（高危命令白名单） ----
     # 另起一个**未配置 NSP_TRUSTED_UIDS** 的实例：本测试进程（非 root）对它的

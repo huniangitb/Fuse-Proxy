@@ -1,0 +1,144 @@
+name: dev 分支自动构建
+
+# dev 是集成分支：每次有新提交合入就跑 GNU + Android 两条构建，
+# 产物上传为 Artifacts，现场可直接取二进制做验收/打包。
+on:
+  push:
+    branches: [dev]
+  workflow_dispatch:
+
+permissions:
+  contents: write  # 预发布要建 release/tag（gh release create）
+
+# 同一分支连续推送时取消旧任务，避免构建队列堆积。
+concurrency:
+  group: dev-build
+  cancel-in-progress: true
+
+jobs:
+  gnu:
+    name: GNU 构建
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出源码（含子模块与完整历史）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: 安装 Python / Meson / Ninja
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装系统构建依赖
+        run: |
+          sudo apt-get update
+          # meson.build 默认 c_std=c23：Ubuntu 24.04 自带 gcc-13 只支持 c2x，
+          # 必须装 gcc-14（GCC 14 起支持 -std=c23），否则 meson configure 直接失败。
+          sudo apt-get install -y build-essential gcc-14 g++-14 cmake pkg-config libfuse3-dev
+          python3 -m pip install --upgrade meson ninja
+          echo "CC=gcc-14" >> "$GITHUB_ENV"
+          echo "CXX=g++-14" >> "$GITHUB_ENV"
+
+      - name: 构建
+        # 项目依赖自维护 libfuse fork 的 passthrough/backing_id 接口（系统
+        # libfuse 3.10 没有这些字段），必须强制用仓库内子模块而非系统库。
+        run: scripts/build.sh build_gnu -Dlibfuse_source=subproject
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: gnu-${{ github.sha }}
+          path: |
+            build_gnu/fuse_daemon
+            build_gnu/injector
+            build_gnu/rule_server
+            build_gnu/log_monitor
+            build_gnu/log_ctl
+            build_gnu/ftp_module.so
+            build_gnu/global_replace_ctl
+          if-no-files-found: error
+          retention-days: 14
+
+  android:
+    name: Android NDK 构建
+    runs-on: ubuntu-24.04
+    steps:
+      - name: 检出源码（含子模块与完整历史）
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          submodules: recursive
+
+      - name: 安装 Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - name: 安装 Java（sdkmanager 需要）
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: 安装 Android SDK 命令行工具
+        uses: android-actions/setup-android@v3
+        with:
+          # 该 action v3 默认装 tools + platform-tools；tools 包已从 Google
+          # 仓库下架，不覆盖会报 "Failed to find package 'tools'" 退出 1。
+          packages: 'platform-tools'
+
+      - name: 安装 NDK 30
+        run: sdkmanager "ndk;30.0.16248370"
+
+      - name: 配置 NDK 路径
+        run: echo "ANDROID_NDK_HOME=$ANDROID_HOME/ndk/30.0.16248370" >> "$GITHUB_ENV"
+
+      - name: 安装构建依赖
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake pkg-config
+          python3 -m pip install --upgrade meson ninja
+
+      - name: 构建
+        run: scripts/android-build.sh build_android
+
+      - name: 上传产物
+        uses: actions/upload-artifact@v4
+        with:
+          name: android-${{ github.sha }}
+          path: |
+            build_android/fuse_daemon
+            build_android/injector
+            build_android/rule_server
+            build_android/log_monitor
+            build_android/log_ctl
+            build_android/ftp_module.so
+            build_android/src/zygisk/arm64-v8a.so
+            build_android/src/zygisk/armeabi-v7a.so
+          if-no-files-found: error
+          retention-days: 14
+
+      # 每次 dev 新提交生成一个预发布：tag 用当前分支提交数（v<count>），
+      # 安装包名与 module.prop 版本同源（非发布模式自动写提交数 + -Test）。
+      - name: 打包模块并发布预发布
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          COUNT=$(git rev-list --count HEAD)
+          SKELETON=$(mktemp -d)
+          cp -a module-template/. "$SKELETON/"
+          ZIP="$RUNNER_TEMP/Namespace-Proxy-$COUNT.zip"
+          scripts/pack-module.sh -m "$SKELETON" -b build_android -o "$ZIP" --skip-symbols
+          TAG="v$COUNT"
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            echo "tag $TAG 已存在，跳过创建（手工 rerun 场景）"
+          else
+            gh release create "$TAG" "$ZIP" \
+              --title "Namespace-Proxy $COUNT (dev 自动预发布)" \
+              --notes "dev 分支提交 $COUNT 自动构建。安装包为测试版（module.prop 名称带 -Test），仅供测试，非稳定发布。" \
+              --prerelease
+          fi
+          rm -rf "$SKELETON"

@@ -68,10 +68,12 @@ extern void fuse_disable_copy_file_range(struct fuse *f) __attribute__((weak));
 #include "module_loader.h"
 #include <fuse3/fuse_log.h>
 /* 透传 ABI：Android 用定制 libfuse 的 fuse_kernel.h（含 V0/V1/V2 旧式 ioctl 与
-   fuse_passthrough_out_v0）；GNU 用系统官方 libfuse——fuse_kernel.h 不随系统包安装，
-   改引内核 UAPI <linux/fuse.h>（提供 FUSE_DEV_IOC_BACKING_OPEN/BACKING_CLOSE 与
-   fuse_backing_map）。 */
-#ifdef TARGET_ANDROID
+   fuse_passthrough_out_v0）；GNU 默认用系统官方 libfuse——fuse_kernel.h 不随系统包
+   安装，改引内核 UAPI <linux/fuse.h>（提供 FUSE_DEV_IOC_BACKING_OPEN/BACKING_CLOSE
+   与 fuse_backing_map）。GNU 改用仓库内 libfuse 子模块时（NSP_LIBFUSE_SUBPROJECT，
+   见 meson.build），系统头可能过旧（Ubuntu 24.04 的 linux-libc-dev 6.8 没有
+   backing_open 系列定义），此时统一用子模块的 fuse_kernel.h（compat 转发头）。 */
+#if defined(TARGET_ANDROID) || defined(NSP_LIBFUSE_SUBPROJECT)
 #include <fuse3/fuse_kernel.h>
 #else
 #include <linux/fuse.h>
@@ -235,9 +237,14 @@ static void log_open_unlink_direct(const char* path) {
     LOG_DBG("open-unlink 本地直删（累计 %lu 次，此后只报目录）: %s/", n, dir);
 }
 
+/* 这些 errno 是内核/框架对**合法调用**给出的普通答案，不是故障：应用（尤其文件
+   管理器遍历目录）每秒钟能触发上千次。ENOENT/EEXIST/EROFS 之外补 ENOTEMPTY——
+   vfs_rmdir 对非空目录故意回 -ENOTEMPTY（POSIX 语义，见该函数注释），逐条记
+   ERROR 等于把"探测空目录"变成刷 fuse_crash.log 的开关。EACCES/EPERM 不在此列：
+   那是真的权限拒绝，值得看见。 */
 static void log_fuse_err(const char* op, const char* path, int err_code) {
     int err = err_code < 0 ? -err_code : err_code;
-    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS) {
+    if (err != 0 && err != ENOENT && err != EEXIST && err != EROFS && err != ENOTEMPTY) {
         char current_pkg[128] = "unknown";
         struct fuse_context* ctx = fuse_get_context();
         if (ctx) {
@@ -326,8 +333,8 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
        按普通条目可见、可 getattr/open——保留取证与手工回收能力，
        既不做列举过滤，也不在列举时就地删除。 */
     char norm_base[2048], norm_fuse_base[2048];
-    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：非规范 sub_path
-       （如 "/Android/data/"）会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
+    /* base 先剥尾部 '/'（与 getattr/child_ino 同一合成语义）：带尾部斜杠的
+       非规范 sub_path 会拼出 "//name"，与 getattr 规范形式的哈希不一致 */
     readdir_base_normalize(norm_base, sizeof norm_base, sub_path);
     readdir_base_normalize(norm_fuse_base, sizeof norm_fuse_base, fuse_path);
     if (readdir_join_checked(item_sub_out, sub_sz, norm_base, name) != 0) return NSP_VIS_TOO_LONG;
@@ -345,26 +352,22 @@ static NspVisibility vfs_entry_visibility(const char* sub_path, const char* fuse
     bool skip_sandbox = (path_user_id < 0) || g_disable_sandbox;
     bool hide_others = (!skip_sandbox && current_pkg && current_pkg[0] &&
                         strcmp(current_pkg, "system") != 0 && strcmp(current_pkg, "unknown") != 0);
-    if (hide_others &&
-        (strcmp(sub_path, "/Android/data") == 0 || strcmp(sub_path, "/Android/data/") == 0 ||
-         strcmp(sub_path, "/Android/obb") == 0 || strcmp(sub_path, "/Android/obb/") == 0)) {
+    bool container_obb = false;
+    if (hide_others && fw_acl_is_android_container(sub_path, &container_obb)) {
         uid_t owner_uid = 0;
         bool same_app = (strcmp(name, current_pkg) == 0) ||
                         (fw_pkg_uid_for_package(name, &owner_uid) && owner_uid == uid);
-        bool is_obb = (strncmp(sub_path, "/Android/obb", 12) == 0);
         if (!same_app &&
-            fw_rules_cross_app_access_snapshot(current_pkg, uid, is_obb) == NSP_XAPP_NONE)
+            fw_rules_cross_app_access_snapshot(current_pkg, uid, container_obb) == NSP_XAPP_NONE)
             return NSP_VIS_SKIP;
     }
 
     /* 子项轻量探测：只判 hidden/redirect_target，不构建真实路径、不触发
        sandbox 目录创建（无规则时直通不过滤） */
-    bool uid_dir = false;
-    if (item_sub_out[0] == '/' && isdigit((unsigned char)item_sub_out[1])) {
-        const char* dg = item_sub_out + 1;
-        while (isdigit((unsigned char)*dg)) dg++;
-        uid_dir = (*dg == '\0' || *dg == '/');
-    }
+    /* 用户层判定走唯一出口：手写 isdigit 循环把 /999999999999 也当 uid 目录，
+       而 common_parse_user_layer 对超出 int 的数字串 fail-closed（atoi 溢出是 UB，
+       实测 /4294967296/x 会被别名成 /0/x——把别人的存储当成本用户）。 */
+    const bool uid_dir = (common_parse_user_layer(item_sub_out, NULL, NULL) == 1);
     struct fuse_context* c = fuse_get_context();
     NspQueryCtx q = {
         .uid = uid, .pid = c ? c->pid : 0, .gid = c ? c->gid : 0, .path = item_fuse_out};
@@ -1408,10 +1411,17 @@ static bool vfs_readdir_emit_raw(VfsReaddirCtx* d, const char* name) {
 /* 本地目录扫描：probe 条目级过滤（hidden/redirect_target）+ ht 去重 +
    lstat + filler，并记录 Android/data/obb/自身包名骨架项是否已出现。
    dp 由调用方打开并负责关闭。返回 false = filler 缓冲已满，须立即结束。 */
-static bool vfs_readdir_scan_local(VfsReaddirCtx* d, DIR* dp) {
+static bool vfs_readdir_scan_local(VfsReaddirCtx* d, DIR* dp, int* scan_err) {
     char item_sub_path[2048], item_fuse_path[2048], item_real_path[2048];
     struct dirent* de;
-    while ((de = readdir(dp)) != nullptr) {
+    for (;;) {
+        errno = 0;
+        de = readdir(dp);
+        if (!de) {
+            /* 读目录出错与读完必须分开：当成读完会把半份目录报成完整列举 */
+            if (errno != 0 && scan_err) *scan_err = -errno;
+            break;
+        }
         if (strcmp(de->d_name, ".") == 0 || strcmp(de->d_name, "..") == 0) continue;
         /* 可见性判定走框架单点（C2）：路径归一/过长 fail-closed/uid 目录豁免/
            hidden+redirect_target 探测/Android/data|obb 自身包名，三条列举路径
@@ -1613,17 +1623,32 @@ static int vfs_readdir(const char* path, void* buf, fuse_fill_dir_t filler, off_
     DIR* dp = opendir(p);
     if (!dp) {
         int err = errno;
-        /* 骨架/虚拟目录允许无真实底层目录，不视为错误 */
-        if (!is_android_skel_dir(sub_path) &&
-            !(err == ENOENT && (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET))) {
+        /* 骨架目录与祖先/目标虚拟路径允许没有真实底层目录，不视为错误；
+           但只有「真的不存在」才算——EACCES/EMFILE/EIO 是实打实的列举失败，
+           按空目录放过去，应用会据此删/覆盖看不见的内容 */
+        bool no_backing = (err == ENOENT) &&
+                          (is_android_skel_dir(sub_path) || rr.virtual_kind == NSP_VK_ANCESTOR ||
+                           rr.virtual_kind == NSP_VK_TARGET);
+        if (!no_backing) {
             log_fuse_err("READDIR", path, err);
+            /* 所有失败都如实返回：普通目录在列举前消失也是失败（应用看到空目录
+               就会当成「里面没东西」继续删/覆盖），只有合成视图的路径可以没有
+               真实底层目录——那一种已在 no_backing 里放行 */
+            vfs_hash_free(&d.ht);
+            VFS_RETURN(-err);
         }
     } else {
-        bool scan_ok = vfs_readdir_scan_local(&d, dp);
+        int scan_err = 0;
+        bool scan_ok = vfs_readdir_scan_local(&d, dp, &scan_err);
         closedir(dp);
         if (!scan_ok) {
             vfs_hash_free(&d.ht);
             VFS_RETURN(0);
+        }
+        if (scan_err != 0) {
+            vfs_hash_free(&d.ht);
+            log_fuse_err("READDIR", path, -scan_err);
+            VFS_RETURN(scan_err);
         }
     }
     /* 合成阶段：任一 filler 缓冲已满即短路停止（各阶段返回码同为 0） */
@@ -1877,7 +1902,11 @@ static int vfs_rmdir(const char* path) {
                monitor_on);
     if (rr.virtual_kind == NSP_VK_ANCESTOR || rr.virtual_kind == NSP_VK_TARGET) {
         if (!fw_virtual_dir_empty(path, sub_path, p, current_pkg, path_user_id, ctx->uid)) {
-            log_fuse_err("RMDIR_NOT_EMPTY", path, ENOTEMPTY);
+            /* 这是我方主动拒绝（虚拟目录里的结构条目非空），不是内核答案：不走
+               log_fuse_err——它的静默集含 ENOTEMPTY（内核 rmdir 非空的普通答案），
+               套到这里会让"拒绝删除结构条目"变成零记录。降级为 DEBUG：逐事件 ERROR
+               会被应用探测刷爆，但现场仍需能看见是谁在试。 */
+            LOG_DBG("rmdir 拒绝：虚拟目录里的结构条目非空，不改动存储根 %s", path);
             VFS_RETURN(-ENOTEMPTY);
         }
         int ret = rmdir(p);
@@ -2246,10 +2275,20 @@ static int recursive_rmdir(const char* path) {
     if (!d) return -errno;
     struct dirent* p;
     int r = 0;
-    while (!r && (p = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        p = readdir(d);
+        if (!p) {
+            if (errno != 0) r = -errno; /* 读目录出错不能被当成读完 */
+            break;
+        }
         if (!strcmp(p->d_name, ".") || !strcmp(p->d_name, "..")) continue;
         char buf[PATH_MAX];
-        snprintf(buf, sizeof(buf), "%s/%s", path, p->d_name);
+        int n = snprintf(buf, sizeof(buf), "%s/%s", path, p->d_name);
+        if (n < 0 || (size_t)n >= sizeof(buf)) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         struct stat statbuf;
         if (lstat(buf, &statbuf) != 0) {
             r = -errno;
@@ -2259,6 +2298,7 @@ static int recursive_rmdir(const char* path) {
             r = recursive_rmdir(buf);
         else
             r = unlink(buf) == 0 ? 0 : -errno;
+        if (r != 0) break;
     }
     closedir(d);
     if (!r) r = rmdir(path) == 0 ? 0 : -errno;
@@ -2276,11 +2316,24 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
     if (!d) return -errno;
     struct dirent* p;
     int r = 0;
-    while (!r && (p = readdir(d))) {
+    for (;;) {
+        errno = 0;
+        p = readdir(d);
+        if (!p) {
+            /* 读目录出错必须报错：旧实现把它当 EOF 返回成功，调用方随即删掉
+               源树 → 未列出的条目永久丢失 */
+            if (errno != 0) r = -errno;
+            break;
+        }
         if (!strcmp(p->d_name, ".") || !strcmp(p->d_name, "..")) continue;
         char s_path[PATH_MAX], d_path[PATH_MAX];
-        snprintf(s_path, sizeof(s_path), "%s/%s", src, p->d_name);
-        snprintf(d_path, sizeof(d_path), "%s/%s", dst, p->d_name);
+        int sn = snprintf(s_path, sizeof(s_path), "%s/%s", src, p->d_name);
+        int dn = snprintf(d_path, sizeof(d_path), "%s/%s", dst, p->d_name);
+        /* 截断的路径会指到别的条目上：宁可整体失败，也不按截短名继续 */
+        if (sn < 0 || (size_t)sn >= sizeof(s_path) || dn < 0 || (size_t)dn >= sizeof(d_path)) {
+            r = -ENAMETOOLONG;
+            break;
+        }
         struct stat s_st;
         /* lstat 失败必须报错：旧实现静默跳过该条目仍返回成功，随后调用方
            删掉源树 → 条目永久丢失（§A2） */
@@ -2332,7 +2385,12 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
                     } else {
                         r = -EIO;
                     }
-                    close(fd_dst);
+                    /* 延迟写错误由 close 报出：不检查就会把残缺目标报成成功，
+                       调用方随即删源 */
+                    if (close(fd_dst) != 0 && copy_ok) {
+                        copy_ok = false;
+                        r = -errno;
+                    }
                     if (!copy_ok) unlink(d_path);
                 } else {
                     r = -errno;
@@ -2360,6 +2418,7 @@ static int recursive_copy_dir(const char* src, const char* dst, uid_t uid, gid_t
             LOG_WRN("跨设备复制：不支持的条目类型（mode=0%o）: %s", s_st.st_mode & 07777, s_path);
             r = -EOPNOTSUPP;
         }
+        if (r != 0) break;
     }
     closedir(d);
     return r;
@@ -2413,6 +2472,9 @@ static int vfs_rename_copy_file(const char* src, const char* dst, struct stat* s
     if (!buf) {
         close(fd_src);
         close(fd_dst);
+        /* 已创建的目标文件必须收回：临时名随即就位，残留空文件会被当成
+           搬移结果 */
+        unlink(dst);
         return -ENOMEM;
     }
     ssize_t r_len;
@@ -2444,7 +2506,7 @@ static int vfs_rename_copy_file(const char* src, const char* dst, struct stat* s
 #endif
     }
     close(fd_src);
-    close(fd_dst);
+    if (close(fd_dst) != 0 && copy_err == 0) copy_err = -errno; /* 延迟写错误 */
     if (copy_err < 0) {
         unlink(dst);
         return copy_err;
@@ -2594,27 +2656,34 @@ static int vfs_rename(const char* from, const char* to, unsigned int flags) {
                 p_to);
         return -ferr;
     }
-    /* 无 flags：走普通 rename + 跨设备(EXDEV)回退。strdup 须判 NULL（§A3） */
-    char* p_to_dup = strdup(p_to);
-    if (!p_to_dup) return -ENOMEM;
-    char* p_to_dir = dirname(p_to_dup);
-    /* 目标父目录补建走守卫出口：永不创建存储根一级条目（见 common.h） */
-    int mkdir_res = common_mkdir_within_storage(p_to_dir, 0775);
-    int mkdir_err = mkdir_res != 0 ? errno : 0;
-    free(p_to_dup); /* p_to_dir 随之失效：此后只许用 p_to 打日志 */
-    if (mkdir_res != 0) {
-        if (mkdir_err == 0) mkdir_err = EIO;
-        LOG_ERR("重命名创建目标父目录失败: %s (errno=%d)", p_to, mkdir_err);
-        return -mkdir_err; /* 旧实现 free 后用 p_to_dir 打日志（UAF）且取残留 errno */
+    /* 无 flags：先尝试直接 rename，仅 ENOENT 时再走守卫补建父目录并重试一次。
+       若无条件补父，目标位于存储根一级目录（如 /0/a -> /0/b，父为 /data/media/0）时
+       common_mkdir_within_storage 会因禁止创建一级条目而返回 ENOENT，导致 /sdcard 顶层改名失败。 */
+    int ren_rc = rename(p_from, p_to);
+    int err = ren_rc == 0 ? 0 : errno;
+    if (ren_rc != 0 && err == ENOENT) {
+        char* p_to_dup = strdup(p_to);
+        if (!p_to_dup) return -ENOMEM;
+        char* p_to_dir = dirname(p_to_dup);
+        int mkdir_res = common_mkdir_within_storage(p_to_dir, 0775);
+        int mkdir_err = mkdir_res != 0 ? errno : 0;
+        free(p_to_dup); /* p_to_dir 随之失效：此后只许用 p_to 打日志 */
+        if (mkdir_res != 0) {
+            if (mkdir_err == 0) mkdir_err = EIO;
+            LOG_ERR("重命名创建目标父目录失败: %s (errno=%d:%s)", p_to, mkdir_err,
+                    strerror(mkdir_err));
+            return -mkdir_err;
+        }
+        ren_rc = rename(p_from, p_to);
+        err = ren_rc == 0 ? 0 : errno;
     }
-    if (rename(p_from, p_to) == 0) {
+    if (ren_rc == 0) {
         /* 跨树搬移（应用私有树 -> /sdcard）落位后重挂属性：rename 不产生新条目，
            否则条目带着来源树的属主与 0600 落地，共享存储里除写入者谁也打不开 */
         nsp_rehome_moved_entry(p_to);
         vfs_rename_event(from, to, ctx->uid, ctx->pid);
         return 0;
     }
-    int err = errno;
     if (err == EXDEV) {
         struct stat st;
         if (lstat(p_from, &st) != 0) return -errno;
@@ -2712,7 +2781,9 @@ static int vfs_fallocate(const char* path, int mode, off_t offset, off_t length,
     if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
         fd = (int)fi->fh;
     } else {
-        fd = open(p, O_WRONLY);
+        /* 与 vfs_truncate 同一口径：O_CLOEXEC 防被 fork+exec 的子进程继承成长期写句柄，
+           O_NONBLOCK 防 backing 里的 FIFO 把 worker 线程阻塞在只写打开上。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
         own_fd = true;
     }
     if (fd == -1) {
@@ -2803,11 +2874,25 @@ static int vfs_fsyncdir(const char* path, int datasync, struct fuse_file_info* f
     VFS_RETURN(0);
 }
 
-/* ACL chmod 的丢弃结果不变，观测沿用框架首个/每 1024 次的有界计数。 */
+/* 属性丢弃（chmod/chown 对结构条目、chmod 对带 ACL 条目）的结果恒定：操作
+   静默成功、mode/属主不变。逐事件记一条等于给应用一个刷日志的开关——文件管理器
+   遍历目录会连打成百上千次，故统一走"首个 + 每 1024 次"的有界计数。
+   **三种原因各自一条序列**：合并成一个计数器时，高频的一类（结构条目 chown）会把
+   另外两类（结构条目 chmod、带 ACL 的 chmod）的"首个"与 1024 序列整体吃掉，日志
+   里就再也分不清到底是谁在丢属性。返回 true 表示这次该打，*out_n 给该原因的累计值
+   （首条 n=1）。why 只能取下面枚举值，调用方是固定字面量，无需范围检查。 */
+enum { DROP_STRUCT_CHMOD = 0, DROP_STRUCT_CHOWN = 1, DROP_ACL_CHMOD = 2, DROP_CAUSE_N };
+
+static bool setattr_drop_due(int why, unsigned long* out_n) {
+    static atomic_ulong seq[DROP_CAUSE_N];
+    unsigned long n = atomic_fetch_add_explicit(&seq[why], 1, memory_order_relaxed) + 1;
+    if (out_n) *out_n = n;
+    return n == 1 || (n & 1023u) == 0;
+}
+
 static void chmod_acl_drop_note(const char* path, mode_t mode) {
-    static atomic_ulong seq;
-    unsigned long n = atomic_fetch_add_explicit(&seq, 1, memory_order_relaxed) + 1;
-    if (n == 1 || (n & 1023u) == 0)
+    unsigned long n = 0;
+    if (setattr_drop_due(DROP_ACL_CHMOD, &n))
         LOG_WRN("丢弃带 ACL 条目的 chmod: path=%s mode=%04o（累计 %lu 次）",
                 path, (unsigned)(mode & 07777), n);
 }
@@ -2823,7 +2908,10 @@ static int vfs_chmod(const char* path, mode_t mode, struct fuse_file_info* fi) {
        没有任何调用栈可看）。 */
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o", path, (unsigned)(mode & 07777));
+        unsigned long n = 0;
+        if (setattr_drop_due(DROP_STRUCT_CHMOD, &n))
+            LOG_WRN("丢弃结构条目的 chmod: path=%s mode=%04o（累计 %lu 次）", path,
+                    (unsigned)(mode & 07777), n);
         VFS_RETURN(0);
     }
     /* 带 POSIX ACL 的条目同样丢弃：chmod(2) 会就地改写 ACL 的 mask 条目，把
@@ -2847,8 +2935,10 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     /* 结构条目同 chmod：属主由存储层决定，丢弃变更并静默成功（AOSP 口径）。 */
     if (fw_acl_is_structure_entry(path)) {
-        LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u", path, (unsigned)uid,
-                (unsigned)gid);
+        unsigned long n = 0;
+        if (setattr_drop_due(DROP_STRUCT_CHOWN, &n))
+            LOG_WRN("丢弃结构条目的 chown: path=%s uid=%u gid=%u（累计 %lu 次）", path,
+                    (unsigned)uid, (unsigned)gid, n);
         VFS_RETURN(0);
     }
     int ret = lchown(p, uid, gid);
@@ -2861,7 +2951,6 @@ static int vfs_chown(const char* path, uid_t uid, gid_t gid, struct fuse_file_in
 }
 
 static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi) {
-    (void)fi;
     VFS_SETUP_CORE_OP(path, VFS_OP_MUTATE, NSP_ACL_OP_SETATTR);
     /* 后端分派：truncate 由模块方法截断 */
     const NspModuleOps* bops = NULL;
@@ -2881,9 +2970,37 @@ static int vfs_truncate(const char* path, off_t size, struct fuse_file_info* fi)
             VFS_RETURN(0);
         }
     }
-    int ret = truncate(p, size);
-    if (ret == -1) {
+    /* 与 vfs_write/vfs_fallocate 同一口径：本地打开句柄就放在 fi->fh。已经
+       open-unlink 的文件 backing 名字已被删掉，按名 truncate 拿到 ENOENT，而句柄
+       仍指向那个 inode——编辑器/下载器「先删后截」的顺序全靠这条。 */
+    bool own_fd = false;
+    int fd = -1;
+    if (fi && fi->fh > 0 && !(fi->fh & NSP_FH_BACKEND_FLAG)) {
+        fd = (int)fi->fh;
+    } else {
+        /* O_CLOEXEC：这个 fd 只在 ftruncate 期间短暂存在，daemon 随时可能 fork+exec
+           出 ns 操作/pm/logcat 子进程，继承下去会变成长期持有的写句柄（unlink 后
+           空间不回收）。O_NONBLOCK：backing 里若有 FIFO（root/MediaProvider 能建），
+           只写打开会一直阻塞 worker 线程；普通文件上 O_NONBLOCK 无副作用。 */
+        fd = open(p, O_WRONLY | O_CLOEXEC | O_NONBLOCK);
+        own_fd = true;
+    }
+    if (fd == -1) {
         int err = errno;
+        log_fuse_err("TRUNCATE", path, err);
+        VFS_RETURN(-err);
+    }
+    int ret = ftruncate(fd, size);
+    int err = errno; /* ftruncate 成功时 errno 可能被改写，先存 */
+    if (ret == -1 && !own_fd && (err == EBADF || err == EINVAL)) {
+        /* 调用方的句柄是只读打开的：内核会先判写权限，正常到不了这里，但真到了
+           就按名截断，别把本来能过的请求变成失败 */
+        ret = truncate(p, size);
+        err = errno;
+    }
+    if (ret == 0) hidden_stat_refresh(path, fd); /* 截断改了 size/mtime：刷新删除快照 */
+    if (own_fd) close(fd);
+    if (ret == -1) {
         log_fuse_err("TRUNCATE", path, err);
         VFS_RETURN(-err);
     }
@@ -3267,10 +3384,16 @@ static bool is_fuse_bpf_supported(void) {
    条数与最近一条路径样本。
    注意：LOG_DBG 在 log_internal 里**不受级别过滤**（前身 LOG_MON 要求监控日志
    恒可见，见该函数注释），所以限频是这里唯一的抑制手段，别指望 --log-level。 */
-enum { BACKING_DECLINE_RULE = 0, BACKING_DECLINE_GLOBAL_DAC, BACKING_DECLINE_N };
+enum {
+    BACKING_DECLINE_RULE = 0,
+    BACKING_DECLINE_GLOBAL_DAC,
+    BACKING_DECLINE_OPEN,
+    BACKING_DECLINE_N
+};
 static const char* const g_backing_decline_what[BACKING_DECLINE_N] = {
     "规则需仲裁，放弃挂接",
     "全局实例按调用方凭证 DAC，不挂接（见 vfs_backing_setup 注释）",
+    "open backing 目录失败，回落仲裁",
 };
 /* nsp_log_gate 非线程安全：FUSE 多 worker 并发进 vfs_backing_setup，故加锁。
    该分支本就回退全量 mediation（内核不再走 backing），一把短锁的代价可忽略。 */
@@ -3346,8 +3469,18 @@ static int vfs_backing_setup(const char* path, struct fuse_entry_param* e) {
 
     int bfd = open(real, O_CLOEXEC | O_DIRECTORY | O_RDONLY);
     if (bfd < 0) {
-        LOG_DBG("FUSE backing: open(%s) = %s", real, strerror(errno));
-        return -errno;
+        /* 与上面两个 decline 同一类洪水：内核不缓存「这个 dentry 挂不上 backing」
+           的结论，热点子树每查一次就再问一次，同一个 EACCES/ENOENT 能刷满 sys.log
+           （线上 /0/MM1TT 就是这么被刷爆的）。errno 先存下来（限频闸里会动 errno），
+           再把路径与 errno 并进样本按原因限频。 */
+        const int open_errno = errno;
+        char why[NSP_LOG_GATE_SAMPLE_MAX + 64];
+        /* 路径显式截到样本一半宽：real 是 PATH_MAX，直接 %s 会被
+           -Wformat-truncation 判成可能截断（这条日志只要前缀就够定位） */
+        snprintf(why, sizeof why, "%.*s (errno=%d %s)", (int)(sizeof(why) / 2), real,
+                 open_errno, strerror(open_errno));
+        backing_decline_log(BACKING_DECLINE_OPEN, why);
+        return -open_errno;
     }
 
     /* 线程所有权建立失败则保持 mediation；尚未发布的 fd 可以直接关，不能
@@ -3610,9 +3743,10 @@ int main(int argc, char* argv[]) {
         LOG_WRN("全局 SANDBOX ON：未被 ALLOW 覆盖的用户根目录会整树重定向到应用沙盒"
                 "（<存储根>/<用户id>/Android/data/<包名>/<沙盒目录>），文件落盘但其它应用"
                 "看不见；需要哪些目录共享，就在规则里为它们写 ALLOW");
-    /* 顶层目录体检：<base>/<uid> 下的默认目录权限被写坏（属组位丢失，d---------
-       形态）时改回 drwxrwx---，非默认目录只记日志。放在导出视图之前：视图一旦
-       导出，应用就会按错误权限读写，事后修正不会让已经失败的调用重试。 */
+    /* 顶层目录体检：<base>/<uid> 下的默认目录权限被写坏时改回 AOSP 的 drwxrws---
+       （02770），非默认目录只记日志；厂商容器（2771，如 HyperOS_Sandbox）合法静默。
+       放在导出视图之前：视图一旦导出，应用就会按错误权限读写，事后修正不会让
+       已经失败的调用重试。 */
     {
         char sbase[PATH_MAX];
         common_storage_base(sbase, sizeof(sbase));
@@ -3656,18 +3790,22 @@ int main(int argc, char* argv[]) {
         LOG_ERR("FUSE: 缺少挂载点");
         fmain_rc = 2;
     } else if ((f = fuse_new(&fa, &vfs_ops, sizeof(struct fuse_operations), nullptr)) == NULL) {
-        LOG_ERR("FUSE 会话创建失败（fuse_new）");
+        LOG_ERR("FUSE 会话创建失败（fuse_new）: mountpoint=%s root=%s errno=%d(%s)",
+                fopts.mountpoint, g_real_root, errno, strerror(errno));
         fmain_rc = 3;
     } else if (fuse_mount(f, fopts.mountpoint) != 0) {
-        LOG_ERR("FUSE 挂载失败: %s", fopts.mountpoint);
+        LOG_ERR("FUSE 挂载失败: mountpoint=%s root=%s errno=%d(%s)", fopts.mountpoint, g_real_root,
+                errno, strerror(errno));
         fmain_rc = 4;
     } else if (fuse_daemonize(fopts.foreground) != 0) {
-        LOG_ERR("FUSE 后台化失败");
+        LOG_ERR("FUSE 后台化失败: mountpoint=%s errno=%d(%s)", fopts.mountpoint, errno,
+                strerror(errno));
         fmain_rc = 5;
     } else {
         struct fuse_session* se = fuse_get_session(f);
         if (fuse_set_signal_handlers(se) != 0) {
-            LOG_ERR("FUSE 信号处理器安装失败");
+            LOG_ERR("FUSE 信号处理器安装失败: mountpoint=%s errno=%d(%s)", fopts.mountpoint, errno,
+                    strerror(errno));
             fmain_rc = 6;
         } else {
             /* 关键：libfuse 刚接管故障信号（SIGSEGV/SIGBUS/SIGFPE/SIGILL/

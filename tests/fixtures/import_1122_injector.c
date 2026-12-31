@@ -16,6 +16,7 @@
 #include <time.h>
 #include "retry_queue.h"
 #include "nsp_constants.h"
+#include "nsp_util.h"
 #include "ns_mnt_wait.h"
 #include "fuse_recover.h"
 static void fixture_log(const char* format, ...) __attribute__((format(printf, 1, 2)));
@@ -42,7 +43,7 @@ uid_t get_app_uid(int pid) {
     if (attempts > observed_attempts) observed_attempts = attempts;
     return ++uid_reads > 1 ? uid_after : uid;
 }
-bool is_isolated_uid(uid_t value); /* 实现从当前 inject_target.c 原样抽取。 */
+/* isolated/skip 判据来自 nsp_util.c（真实实现，夹具不复制） */
 bool is_target_app(const char* pkg, uid_t value, int pid, bool quiet) {
     (void)pkg; (void)value; (void)pid; (void)quiet; return target;
 }
@@ -51,12 +52,13 @@ void arm_due_timer(void) { armed++; }
 void add_tracked(int pid) { (void)pid; tracked++; }
 void remove_tracked(int pid) { (void)pid; removed++; }
 void schedule_retry_mount(const char* pkg, int pid) { queued++; nsp_retry_schedule(pkg, pid); }
+/* 恒放行：本套件只验重试队列语义，存储就绪门不参与。 */
+static bool data_gate_check(void) { return true; }
 void retry_mount_succeeded(int pid) { nsp_retry_done(pid); }
 void mark_injected(int pid) { (void)pid; }
 void print_active_rules(const char* pkg, int pid, uid_t value, const char* why) {
     (void)pkg; (void)pid; (void)value; (void)why;
 }
-void nsp_set_thread_name(const char* name) { (void)name; }
 int perform_app_mount(const char* pkg, int pid, uid_t value, const char* category, const char* why) {
     (void)pkg; (void)pid; (void)value; (void)category; (void)why; mounts++; return 0;
 }
@@ -108,6 +110,8 @@ bool ns_mnt_wait_capture(int pid, dev_t* dev, ino_t* ino) {
    这里按「总能拿到锁」的边界替身，专注重试记账本身。 */
 static int64_t g_retry_defer_ms;
 #define NSP_RETRY_DEFER_MS 20
+/* 存储就绪门关着时的复查节奏（生产侧 injector.c 的文件内常量，见那里的注释）。 */
+#define NSP_DATA_GATE_RETRY_MS 100
 static bool mount_ops_try_begin(void) { return true; }
 static void mount_ops_end(void) {}
 

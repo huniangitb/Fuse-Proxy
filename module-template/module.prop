@@ -1,0 +1,6 @@
+id=Namespace-Proxy
+name=Fuse-Proxy
+version=1
+versionCode=1
+author=huniangitb
+description=FUSE based storage redirect proxy for Android

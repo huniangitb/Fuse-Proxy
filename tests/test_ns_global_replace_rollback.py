@@ -49,6 +49,7 @@ def main():
             "-I", str(ROOT / "src" / "injector"),
             "-ffunction-sections", "-fdata-sections",
             str(DRIVER),
+            str(ROOT / "src" / "core" / "nsp_util.c"),  # nsp_mono_us
             "-Wl,--gc-sections",
             "-Wl,--wrap=fopen", "-Wl,--wrap=mount", "-Wl,--wrap=umount2",
             "-o", str(exe),

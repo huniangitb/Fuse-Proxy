@@ -38,11 +38,17 @@ static bool parse_header(const char* line, char* name_out, size_t name_sz) {
     return name_out[0] != '\0';
 }
 
-/* 键行解析：含 `=` 则拆 key（去空白，非空）与 value（剥行内注释后去空白）。
+/* 键行解析：整行注释（前导空白后以 #/; 开头）与超长行都不是键行；
+   普通行含 `=` 则拆 key（去空白，非空）与 value（剥行内注释后去空白）。
    `#` 仅在行首或前导空白后起注释——与 ftp_conf.c 同口径。此前无条件
    `strchr(v,'#')` 截断，含 `#` 的密码（`pass = p#ssw0rd`）被静默改成 `p`，
    服务器 530 拒绝且配置看不出异常（review §A26 同类缺陷）。 */
 static bool parse_kv(char* line, char** key_out, char** val_out) {
+    if (strlen(line) > NSP_INI_MAX_LINE) return false; /* 超长行原样保留但不参与匹配 */
+    /* 整行注释不是键：`# key = value` 含 '=' 也会被拆出键名，枚举/计数会多出虚构项 */
+    char* lead = line;
+    while (*lead == ' ' || *lead == '\t') lead++;
+    if (*lead == '#' || *lead == ';') return false;
     char* eq = strchr(line, '=');
     if (!eq) return false;
     *eq = '\0';
@@ -284,6 +290,9 @@ int nsp_ini_set(NspIniStore* s, const char* section, const char* key, const char
     }
     section = sec;
     key = kbuf;
+    char newline[NSP_INI_MAX_LINE];
+    int w = snprintf(newline, sizeof newline, "%s = %s", key, value);
+    if (w < 0 || (size_t)w >= sizeof newline) return -1; /* 组合超长：拒写，防静默截断。先校验再建段，失败不留空段 */
     int hdr = nsp_ini_find_section(s, section);
     if (hdr < 0) {
         /* 追段到文件尾（与前文用空行分隔，保持可读） */
@@ -302,9 +311,6 @@ int nsp_ini_set(NspIniStore* s, const char* section, const char* key, const char
     }
     size_t end = 0;
     if (!section_block(s, hdr, &end)) return -1;
-    char newline[NSP_INI_MAX_LINE];
-    int w = snprintf(newline, sizeof newline, "%s = %s", key, value);
-    if (w < 0 || (size_t)w >= sizeof newline) return -1; /* 组合超长：拒写，防静默截断 */
     for (size_t i = (size_t)hdr + 1; i < end; i++) {
         char* tmp = strdup(s->lines[i]);
         if (!tmp) return -1;

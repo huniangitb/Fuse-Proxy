@@ -58,7 +58,8 @@ typedef enum {
     NSP_PATH_USER_ROOT,      /* 用户根（/0 = /sdcard 本体）：**可列举**，与卷根不同 */
     NSP_PATH_SKELETON,       /* /Android/data、/Android/obb、/Android/media 本身 */
     NSP_PATH_OWNED,          /* /Android/data/<pkg>[/...]、/Android/obb/<pkg>[/...] */
-    NSP_PATH_ANDROID_MEDIA,  /* /Android/media/<pkg>[/...]（AOSP 明确「不是私有目录」） */
+    NSP_PATH_ANDROID_MEDIA,  /* /Android/media/<pkg> 本身（AOSP 明确「不是私有目录」；
+                                其下条目按 NORMAL 裁决） */
     NSP_PATH_TOPLEVEL,       /* 用户根下的一级条目 /Download、/DCIM… */
     NSP_PATH_NORMAL,         /* 其余 */
 } NspPathClass;
@@ -104,13 +105,19 @@ NspAclVerdict fw_acl_decide(const NspAclQuery* q, const NspAclIdentity* id);
    无包名时写空串）。 */
 NspPathClass fw_acl_classify(const char* path, char* owner_pkg, size_t size);
 
-/* 启动期体检：<base>/<uid> 下一级目录的权限修正（默认目录改回 0770，非默认目录
-   只记日志）。base 由 common_storage_base 给出。挂载点不可读时静默返回。 */
+/* 启动期体检：<base>/<uid> 下一级目录的权限修正（默认目录改回 AOSP 规范的 02770，
+   非默认目录只记日志；厂商容器 02771 合法静默）。base 由 common_storage_base 给出。
+   挂载点不可读时静默返回。 */
 void fw_acl_repair_storage_toplevel(const char* base);
 
 /* 是否为存储结构条目（卷根、用户根、/Android/{data,obb,media} 本身、用户根下
    一级条目）：这些条目的 mode 由存储层决定，调用方的 mode/属主变更应被丢弃。 */
 bool fw_acl_is_structure_entry(const char* path);
+
+/* sub_path（已剥 user_id 层）是否是 Android 私有容器本身（/Android/data 或
+   /Android/obb，允许尾部 '/'）；is_obb 非空时写入是哪一种。比较与路径分类
+   同口径（见 fw_acl.c 的折叠注释），供列举过滤复用同一份判据。 */
+bool fw_acl_is_android_container(const char* sub_path, bool* is_obb);
 
 /* 判定结果 → 负 errno（ALLOW 返回 0）。 */
 int fw_acl_errno(NspAclVerdict v);

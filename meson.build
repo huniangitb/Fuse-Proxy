@@ -189,6 +189,9 @@ else
       fuse_lib = fuse3_sp.get_variable('libfuse_dep')
       fuse_inc = []
       compat_inc = include_directories('compat')
+      # GNU 子模块构建：通知源码改引子模块的 fuse_kernel.h（系统 linux/fuse.h
+      # 在 Ubuntu 24.04 上太旧，缺 FUSE_DEV_IOC_BACKING_OPEN 等定义）。
+      add_project_arguments('-DNSP_LIBFUSE_SUBPROJECT=1', language: 'c')
     endif
   endif
 
@@ -290,33 +293,36 @@ all_inc_dirs += include_directories('.')
 # 契约：common_sources 被多个二进制逐源重编译（Meson 正常行为，非错误）。
 # 规则引擎已内建（fw_rules.c 随 fuse_daemon 编译，唯一的规则语义实现）——
 # 修改 trie/变量静态性时跑 tests/test_rules.py 与 tests/test_path_vars.py。
+framework_io_sources = [
+    'src/core/build_info.c',
+    'src/config/config_parser.c',
+    'src/config/path_vars.c',
+    'src/core/path_trie.c',
+    'src/core/fast_search.c',
+    'src/core/uid_map.c',
+    'src/core/sys_pkg.c',
+]
+
 common_sources = [
     'src/core/common.c',
-    'src/core/build_info.c',
     # 崩溃诊断窗口（只读「本次启动后」的 fuse_crash.log）与事件通道归属快照：
     # 两者都被 injector / fuse_daemon / log_ctl 共用，不引入项目全局依赖。
     'src/core/crash_tail.c',
     'src/core/nsp_events_status.c',
-    'src/core/path_trie.c',
-    'src/config/config_parser.c',
-    'src/config/path_vars.c',
-    'src/core/fast_search.c',
-    'src/core/uid_map.c',
-    'src/core/sys_pkg.c'
-]
+] + framework_io_sources
 
-fuse_daemon_sources = ['src/daemon/fuse_daemon.c', 'src/daemon/vfs_synth.c', 'src/daemon/fw_config.c', 'src/daemon/fw_pkg.c', 'src/daemon/fw_rules.c', 'src/daemon/fw_acl.c', 'src/daemon/fw_events.c', 'src/daemon/fw_ingest.c', 'src/daemon/fd_close_queue.c', 'src/daemon/cfg_watch.c', 'src/core/crash_dump.c', 'src/core/build_info.c', 'src/core/fast_pid.c', 'src/module/loader.c', 'src/module/fault_fence.c', 'src/module/module_guard.c',
-  # 配置**读取**在框架侧完成（文件 I/O + inotify + 词法/段头识别，产出扁平视图
-  # 经 fw_config 下发给模块），模块不再自行读文件。框架另建一份 AppConfig 索引
-  # （config_build_from_view），但只用于回答 MONITOR 的三层合并——它是配置开关，
-  # 不得随规则模块的可用性一起失效（fw_pkg.c 提供其 uid→包名输入）；路径决策
-  # （REDIRECT/HIDE/RO）仍由模块自己的索引决定。
-  'src/config/config_parser.c', 'src/config/path_vars.c', 'src/core/path_trie.c',
-  'src/core/fast_search.c', 'src/core/uid_map.c', 'src/core/sys_pkg.c',
-  # pthread_create 截持：libfuse worker 默认命名 fuse_worker（见文件头），
-  # 仅 fuse_daemon 编入（injector/log_monitor 自有线程均已自命名，无需截持）
-  'src/daemon/fuse_thread_naming.c']
-injector_sources = ['src/injector/injector.c', 'src/injector/async_refresh.c', 'src/injector/reload_stage.c', 'src/injector/fuse_recover.c', 'src/injector/mount_ops.c', 'src/injector/uid_cache_writer.c', 'src/injector/audit_worker.c', 'src/injector/inject_target.c', 'src/injector/mount_manager.c', 'src/injector/ipc_server.c', 'src/injector/config_publisher.c', 'src/injector/ns_utils.c', 'src/injector/ns_mount_health.c', 'src/injector/ns_global_replace.c', 'src/injector/ns_mountinfo.c', 'src/injector/ns_mnt_watch.c', 'src/injector/ns_mnt_wait.c', 'src/injector/reaped_managed.c', 'src/injector/retry_queue.c', 'src/core/fast_pid.c']
+fuse_daemon_sources = [
+    'src/daemon/fuse_daemon.c', 'src/daemon/vfs_synth.c', 'src/daemon/fw_config.c',
+    'src/daemon/fw_pkg.c', 'src/daemon/fw_rules.c', 'src/daemon/fw_acl.c',
+    'src/daemon/fw_events.c', 'src/daemon/fw_ingest.c', 'src/daemon/fd_close_queue.c',
+    'src/daemon/cfg_watch.c', 'src/core/crash_dump.c', 'src/core/fast_pid.c',
+    'src/module/loader.c', 'src/module/fault_fence.c', 'src/module/module_guard.c',
+    # pthread_create 截持：libfuse worker 默认命名 fuse_worker（见文件头），
+    # 仅 fuse_daemon 编入（injector/log_monitor 自有线程均已自命名，无需截持）
+    'src/daemon/fuse_thread_naming.c',
+] + framework_io_sources
+injector_sources = ['src/injector/injector.c', 'src/injector/async_refresh.c', 'src/injector/reload_stage.c', 'src/injector/fuse_recover.c', 'src/injector/mount_ops.c', 'src/injector/uid_cache_writer.c', 'src/injector/audit_worker.c', 'src/injector/inject_target.c', 'src/injector/mount_manager.c', 'src/injector/ipc_server.c', 'src/injector/config_publisher.c', 'src/injector/ns_utils.c', 'src/injector/ns_mount_health.c', 'src/injector/ns_global_replace.c', 'src/injector/ns_mountinfo.c', 'src/injector/ns_mnt_watch.c', 'src/injector/ns_mnt_wait.c', 'src/injector/grepl_gate.c',
+    'src/injector/data_gate.c', 'src/injector/reaped_managed.c', 'src/injector/retry_queue.c', 'src/core/fast_pid.c']
 
 # ================= 构建可执行文件 =================
 install_bin_dir = 'bin'
@@ -403,6 +409,9 @@ else
     ['src/injector/global_replace_ctl.c', 'src/injector/ns_utils.c', 'src/injector/ns_global_replace.c',
      'src/injector/ns_mountinfo.c', 'src/injector/ns_mount_health.c',
      'src/injector/inject_target.c', 'src/injector/mount_manager.c',
+      # mount_manager 挂载前要问存储门：控制工具也链真实 TU，否则
+      # nsp_data_gate_ready / nsp_data_why_name 无定义。
+      'src/injector/data_gate.c',
       # inject_target 的 uid 表写回走后台落盘线程：控制工具也要链真实 TU，
       # 否则 update_uid_map_locked 的 uid_cache_write_request 无定义。
       'src/injector/uid_cache_writer.c',

@@ -1,0 +1,14 @@
+allow untrusted_app_all fuse lnk_file { getattr read write open }
+allow untrusted_app_all fuse dir { add_name create getattr open read remove_name search write rmdir }
+allow untrusted_app_all fuse file { append create getattr open read rename setattr unlink write lock map }
+allow untrusted_app_all zygote unix_stream_socket { connectto read setopt write sendto }
+allow mediaprovider_app su unix_dgram_socket  { connectto read setopt write sendto }
+allow untrusted_app_all su unix_stream_socket { connectto read setopt write sendto }
+allow system_app zygote unix_stream_socket { connectto read setopt write sendto }
+allow platform_app zygote unix_stream_socket { connectto read setopt write sendto }
+allow priv_app zygote unix_stream_socket { connectto read setopt write sendto }
+allow mediaprovider_app ksu unix_dgram_socket { sendto read setopt write }
+allow system_app ksu unix_dgram_socket { sendto read setopt write }
+allow platform_app ksu unix_dgram_socket { sendto read setopt write }
+allow priv_app ksu unix_dgram_socket { sendto read setopt write }
+allow untrusted_app_all ksu unix_dgram_socket { sendto read setopt write }

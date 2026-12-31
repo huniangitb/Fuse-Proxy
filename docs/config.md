@@ -18,7 +18,7 @@
 `MODULE_CONF_SCHEMA` 渲染、条目由 `MODULE_CONF_ADD/SET` 落盘，文件里的示例反而会被
 解析器/前端当成真条目或已停用规则。
 
-`CONFIG_DIR` Android 为 `/data/Namespace-Proxy`、GNU 为 `/var/fuse-proxy`（见 `include/nsp_constants.h`，`common.h` 以别名暴露）。目录名约定：**uid 0 用 `App-rules`，uid 非 0 用 `App-rules-<uid>`**（由 `nsp_app_rule_dir` 合成）。主文件先加载，再扫描各 `App-rules*/` 目录；一个 `<pkg>.conf` 对应一个应用；目录缺失时仅 injector 会创建（只读加载方不 mkdir）。
+`CONFIG_DIR` Android 为 `/data/Namespace-Proxy`、GNU 为 `/var/fuse-proxy`（见 `include/nsp_constants.h`，`common.h` 以别名暴露）。目录名约定：**uid 0 用 `App-rules`，uid 非 0 用 `App-rules-<uid>`**（由 `nsp_app_rule_dir` 合成；反向解析唯一实现 `nsp_app_rules_dir_uid`——目录名后缀必须是纯十进制且小于 `MAX_REASONABLE_UID`（`include/nsp_constants.h`，1000），`App-rules-`/`App-rules-abc`/`App-rules-5000` 这类垃圾名一律跳过，config 扫描与 rule_server 的用户/应用列表共用这一条口径）。主文件先加载，再扫描各 `App-rules*/` 目录；一个 `<pkg>.conf` 对应一个应用；目录缺失时仅 injector 会创建（只读加载方不 mkdir）。
 
 **注入方法（v1/v2/v3）是运行期控制项，不写在配置里**：文件 `<CONFIG_DIR>/inject_method` 写一行 `v1`/`v2`/`v3`，再 `kill -HUP <injector pid>` 即生效，不用重启设备。切换是一次显式迁移：切到 v1 先把三族族根从备份还原成系统视图（失败则保持原方法不动），切到 v2/v3 立刻对账一次全局替换；随后应用对账按新方法执行。启动时该文件优先于 `--inject-method=` 参数，缺失或写错保持当前方法。
 
@@ -101,7 +101,7 @@
 - **按包名白名单**：`[GLOBAL] ALLOW_CROSS_APP_PKGS com.a,com.b` 列出的**调用方**包名可以访问他包 `Android/data|obb`（完整放行，等同能力档的 `FULL`），与 appops 授权无关，用于「不想给全盘权限、又确实要读某个他包目录」的场合（迁移工具、备份应用）。匹配用调用方自身包名精确比较，**不做 uid 兜底**：同 uid 的兄弟包要访问也各自写一行——`uid.map` 是 uid→单包名，按 uid 放行等于让共享 uid 的所有包互相看光。未列出的应用照常隔离；白名单只解除隔离，`HIDE`/`RO`/`REDIRECT` 规则照旧生效，沙盒生效时同样有效（沙盒对他包路径让位，见上一条）。
 - **能力档（默认开）**：`[GLOBAL] ALLOW_CROSS_APP_BY_CAPABILITY` 默认 **ON**，按调用方能力分两档，对应原生挂载模式的两档：持 **MANAGE_EXTERNAL_STORAGE**（All files access）的放行他包 `Android/data` 与 `Android/obb`（原生 `MOUNT_MODE_EXTERNAL_PASS_THROUGH`：lowerfs 直通，结构规则与私有目录判定都绕过）；持 **INSTALL_PACKAGES** / **REQUEST_INSTALL_PACKAGES**（能装包）的只放行 `Android/obb`（原生 `MOUNT_MODE_EXTERNAL_INSTALLER`：额外拿 `EXT_OBB_RW_GID`，装应用时要读他包 obb）。开着时按 uid 查一次 appops，两个结论同一次查询取得，结果按 uid 缓存、配置重载后失效重查，另设 30s 有效期——运行期新授予的权限最多 30s 内生效，不必重启 daemon。写 `OFF` 时能力不再参与跨应用裁决（只剩白名单与 platform 签名），这是「比原生更严」的显式选择；顶层目录创建（`NSP_ACL_OP_MKDIR`）的能力旁路不受本开关约束（AOSP `shouldBypassFuseRestrictions` 等价物，见 `architecture.md` §4.5.1）。`legacy storage` 不参与：Android 16 已无 legacy 挂载模式。边界与白名单一致：只解除隔离，`HIDE`/`RO` 等显式规则照旧生效。
 - **边界（共享 uid）**：`uid.map` 是「uid → 单个包名」，所以**调用方身份**只能按包名展示；但「是否他应用」看的是 uid（见上一条），同 uid 多包互访不再被拦。仍然拦的情形：两个不同 uid 的应用互读对方私有目录（正常跨应用隔离）、目标包在 `packages.list` 里查不到 uid（无法证明同 uid，维持隔离）。逃生阀不变（`ALLOW_CROSS_APP_DATA ON`，或 `ALLOW /Android/data/B` 这类按路径放行的规则）。
-- **代价**：全局实例（服务所有被注入应用的那个 daemon）**不做任何 backing 直通**，全部 I/O 由 daemon 代理——隔离需要 per-caller 裁决只是原因之一，更硬的原因是下层 DAC：backing 之后内核按**调用方凭证**访问 `/data/media`（归 MediaProvider `10277:1023`、顶层目录 `0770`、属组 `media_rw`），应用通常不在该属组里（补充组不含 `media_rw`），一律 EACCES。加速只在 media 实例（调用方恒为 MediaProvider 自身）保留，见 `architecture.md` §跨应用隔离。
+- **代价**：全局实例（服务所有被注入应用的那个 daemon）**不做任何 backing 直通**，全部 I/O 由 daemon 代理——隔离需要 per-caller 裁决只是原因之一，更硬的原因是下层 DAC：backing 之后内核按**调用方凭证**访问 `/data/media`（归 MediaProvider `10277:1023`、顶层目录 `2770`、属组 `media_rw`），应用通常不在该属组里（补充组不含 `media_rw`），一律 EACCES。加速只在 media 实例（调用方恒为 MediaProvider 自身）保留，见 `architecture.md` §跨应用隔离。
 
 > **`REDIRECT <vpath> <target>` 的 `<vpath>` 会遮蔽同名的真实条目**：该名字在列举里由虚拟目录提供（内容取 `<target>`），底层若存在同名文件/目录则不再单独列出——否则会出现「列表里是真实目录、`stat` 却落到重定向目标」的不一致；虚拟前缀的父目录在底层缺失时也会被合成为目录。`<target>`（真实目标）**不受影响**，仍是普通路径，照常列举与访问。
 

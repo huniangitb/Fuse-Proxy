@@ -38,7 +38,6 @@
 #define ERROR_LOG_PATH       LOG_DIR "/error.log"
 #define INJECTOR_CONFIG_PATH CONFIG_DIR "/injector.conf"
 #define MONITOR_IGNORE_PATH  CONFIG_DIR "/monitor_ignore.conf"
-#define APP_RULES_DIR        CONFIG_DIR "/" NSP_APP_RULES_DIRNAME
 /* 运行期注入方法（v1|v2|v3）：存在时 SIGHUP 即按它切换，缺失/非法保持当前值 */
 #define INJECT_METHOD_PATH   CONFIG_DIR "/inject_method"
 /* 热插拔模块目录：模块 = 一个子目录，内含 <name>.so（规则/后端模块）与可选配置 */
@@ -52,7 +51,6 @@
 #define BACKUP_DIR   "/var/fuse-proxy/backup"
 #define MODULES_ROOT "/etc/fuse-proxy/modules"
 #endif
-#define REAL_STORAGE_PATH       STORAGE_BASE
 #define LOG_SOCKET_NAME         "nsp_log_socket"
 #define IPC_SOCKET_NAME         "nsp_ipc_socket"
 #define CONFIG_BROADCAST_SOCKET "nsp_config_broadcast"
@@ -95,7 +93,8 @@ void nsp_new_entry_attrs(const char* real_path, mode_t caller_mode);
    一个 0600、属主为应用的条目被搬进 /sdcard 后，除它自己谁也打不开。这里把落进
    共享存储的条目按目标父目录重新归属（属主/属组跟随父目录、mode 补上共享存储的
    历史形状）。私有树落点按 nsp_new_entry_attrs 的同一条窄口径：属主跟随目标父
-   目录、普通文件补组位（0060），目录与符号链接不动。语义与失败口径见实现。 */
+   目录、普通文件补组位（0060），目录与符号链接不动。搬的是目录时同口径走整棵
+   子树（否则子树条目仍是来源应用的 uid 与 0600）。语义与失败口径见实现。 */
 void nsp_rehome_moved_entry(const char* real_path);
 /* 读取整个文件到堆内存（动态扩容，尾随 NUL）。失败返回 NULL（max_size 超限时
    errno=EFBIG）。max_size > 0 时超过该上限即失败；0 表不限制。

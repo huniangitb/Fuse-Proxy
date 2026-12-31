@@ -7,7 +7,6 @@
 #define UID_MAP_INIT_CAPACITY 256  /* uid_map_upsert 初始堆分配大小，支持动态扩容 */
 
 /* uid_map_upsert 错误码 */
-#define UID_MAP_ERR_FULL    -1  /* 条目已满(不再使用，保留兼容) */
 #define UID_MAP_ERR_IO      -2  /* 文件操作失败 / 内存分配失败 */
 #define UID_MAP_ERR_RENAME  -3  /* 原子重命名失败 */
 

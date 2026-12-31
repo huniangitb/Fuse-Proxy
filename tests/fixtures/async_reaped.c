@@ -71,10 +71,6 @@ uid_t get_app_uid(int pid) {
     (void)pid;
     return g_target_uid;
 }
-bool is_isolated_uid(uid_t uid) {
-    uid %= 100000;
-    return uid >= 90000 && uid <= 99999;
-}
 bool nsp_retry_done(int pid) { (void)pid; g_cleared++; return true; }
 void get_target_storage_path(uid_t uid, char* path, size_t size) {
     (void)uid;

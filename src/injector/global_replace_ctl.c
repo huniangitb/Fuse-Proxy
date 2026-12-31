@@ -225,6 +225,11 @@ int main(int argc, char* argv[]) {
         char mps[64][PATH_MAX];
         int n = ns_collect_mounts_under(pid, argv[3], include_self, include_fuse, mps, 64);
         printf("collect count=%d\n", n);
+        if (n < 0) {
+            /* 负数不是「收集到 0 条」：脚本据此判断子树是否已清空，必须非零退出 */
+            fprintf(stderr, "collect failed: %s\n", strerror(errno));
+            return 1;
+        }
         for (int i = 0; i < n; i++) printf("  %s\n", mps[i]);
         return 0;
     }

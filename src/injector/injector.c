@@ -10,6 +10,9 @@
 #include "ns_utils.h"
 #include "ns_mnt_watch.h"
 #include "ns_mnt_wait.h"
+#include "ns_global_replace.h"
+#include "grepl_gate.h"
+#include "data_gate.h"
 #include "fast_pid.h"
 #include "inject_target.h"
 #include "reaped_managed.h"
@@ -74,6 +77,11 @@ static bool g_global_replace_scanned_once = false;
 #define GREPL_STEADY_EVENT  (-1) /* 稳态：等挂载表变化事件 */
 #define GREPL_RETRY_MIN_SEC 1
 #define GREPL_RETRY_MAX_SEC 30
+/* FUSE 未就绪时的复探节奏：此时不动任何挂载，但要维持一个自己会走的时钟，
+   让「就绪通知没到」这类情况仍然有下一次机会。 */
+#define GREPL_NOT_READY_SEC 5
+/* 视图不可用（源不在 / 族根丢了）时重建动作的最小间隔 */
+#define GREPL_HEAL_GAP_MS 30000
 /* 连续动挂载的观察窗口：替换自身也改挂载表，事件源会立刻回报自己的动作。
    只有「窗口内反复动挂载」才把最小间隔加倍——健康的单次替换（开机一次、
    vold 重挂一次、新用户出现一次）不该把间隔越推越大，否则紧随其后出现的
@@ -94,6 +102,22 @@ static int g_grepl_watch_fd = -1;
    复位时清掉，于是一次不可用只留一条 WRN + 一条回落 INFO。 */
 static bool g_grepl_watch_warned;
 static bool g_grepl_fallback_logged;
+/* 对账目标命名空间：默认 init（pid 1）。挂载表读出来才有族根，所以这个值跟着
+ * 观测走——pid 1 的挂载表里看不到族根时改用真能看到的那一个（见
+ * grepl_pick_ns_pid）。动手仍在 fork+setns 之后，读表不进命名空间。 */
+static int g_grepl_ns_pid = 1;
+/* 视图不可用时自愈的限频水位：重建 FUSE 会 kill 旧实例并重挂全部追踪应用，
+ * 比单次替换重得多，观测与执行之间的抖动不能把它变成循环。 */
+static int64_t g_grepl_heal_ms;
+/* 「这一轮为什么不动挂载」只报一次：持续状态按秒刷同一条是没有用的噪音，
+ * 换了理由（startup → no-backup 之类）才值得再报一条。 */
+static int g_grepl_why_logged = -1;
+/* 存储就绪门的理由水位，同一个理由只报一次（理由 = data_gate.h 的 NspDataWhy）。
+ * -1 表示门是开的：只有它从关到开的那一次值得在 INFO 里留一行。 */
+static int g_data_why_logged = -1;
+/* 第一次判定总会留一行，哪怕门当场就是开的：现场要能区分「这道门根本没接上」
+ * 与「接上了、当场就放行」——两者的日志在别的线索上看起来一模一样。 */
+static bool g_data_gate_logged_once;
 struct GlobalFuseInfo g_global_fuse = {.pid = 1,
                                        .fuse_pid = 0,
                                        .mnt_path = "/mnt/nsp_global",
@@ -126,6 +150,9 @@ static _Atomic int g_pending_remount = 0;
 /* 挂载锁竞争时的重试派发延后时刻（毫秒，0=未延后）：只在事件循环线程读写 */
 static int64_t g_retry_defer_ms;
 #define NSP_RETRY_DEFER_MS 20
+/* 存储就绪门未开时的重试轮询间隔：门关着不取条目（不消耗尝试次数），但定时器
+   不能跟着队首的"已到期"走成 1ms（那是 1kHz 空转）。 */
+#define NSP_DATA_GATE_RETRY_MS 100
 /* 维护 worker 不可用时回退到事件循环的任务位与延后时刻（0=没有待办） */
 static unsigned g_fuse_jobs_pending;
 static int64_t g_fuse_jobs_defer_ms;
@@ -278,14 +305,18 @@ static void arm_due_timer(void) {
     int64_t now = nsp_retry_now_ms();
     int64_t wait = -1;
     int64_t retry_wait = nsp_retry_next_due_ms(now);
-    if (retry_wait >= 0) wait = retry_wait;
-    /* 挂载锁被 worker 占着时派发被延后：定时器也要按延后时刻重臂，否则这条重试
-       可能一直等不到下一次 tick（tick 由 nsp_retry_next_due_ms 决定）。 */
-    if (g_retry_defer_ms > 0) {
+    /* 重试被显式延后（挂载锁被 worker 占着 / 存储就绪门还没开）时，本轮重试一律
+       不许跑：重试唤醒必须**推迟到 defer 到期**。旧实现把 defer 当成"另一个更早
+       的 deadline"取 min——队首条目在 defer 期间恒为已到期（nsp_retry_next_due_ms
+       给 0），min 永远是 0，定时器被臂成 1ms，主循环 1kHz 空转（每次唤醒还带 3 次
+       __system_property_get + 一次 opendir），锁屏 direct-boot 期间门不开就是无限
+       空转。 */
+    if (retry_wait >= 0 && g_retry_defer_ms > 0) {
         int64_t dw = g_retry_defer_ms - now;
         if (dw < 0) dw = 0;
-        if (wait < 0 || dw < wait) wait = dw;
+        if (dw > retry_wait) retry_wait = dw;
     }
+    if (retry_wait >= 0) wait = retry_wait;
     if (g_fuse_jobs_defer_ms > 0) {
         int64_t fw = g_fuse_jobs_defer_ms - now;
         if (fw < 0) fw = 0;
@@ -300,8 +331,7 @@ static void arm_due_timer(void) {
     memset(&its, 0, sizeof its);
     if (wait >= 0) {
         if (wait == 0) wait = 1; /* 0 表示"解除"，立即到期用 1ms 表达 */
-        its.it_value.tv_sec = (time_t)(wait / 1000);
-        its.it_value.tv_nsec = (long)((wait % 1000) * 1000000L);
+        nsp_timespec_add_ms(&its.it_value, wait);
     }
     timerfd_settime(g_due_fd, 0, &its, nullptr);
 }
@@ -364,12 +394,7 @@ const char* get_media_mnt_src() {
     return g_media_fuse.mnt_path;
 }
 
-void notify_fuses(int sig) {
-    if (g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, sig) != 0 && errno != ESRCH)
-        LOG_ERR("通知全局 FUSE 失败");
-    if (g_media_fuse.fuse_pid > 0 && kill(g_media_fuse.fuse_pid, sig) != 0 && errno != ESRCH)
-        LOG_ERR("通知媒体 FUSE 失败");
-}
+
 
 /* 建监听并挂到 epoll。返回是否**全部**成功；失败 loud 告警（此前静默吞掉
    返回值 → 规则改了不生效且无任何提示）。
@@ -425,7 +450,13 @@ static void reload_injector_config() {
        成整进程无响应；锁内只做解析与 COW 发布。 */
     NspCfgRec* recs = nullptr;
     int count = 0;
-    config_read_view(INJECTOR_CONFIG_PATH, &recs, &count);
+    if (config_read_view(INJECTOR_CONFIG_PATH, &recs, &count) < 0) {
+        /* 读取失败时发布半份视图等于凭空删规则（挂载/注入判定随即翻转） */
+        LOG_ERR("注入器配置读取失败，保留当前配置: %s", INJECTOR_CONFIG_PATH);
+        /* 监听仍要装上：没有它，之后把配置改回来也不会触发重载 */
+        setup_inotify_watches();
+        return;
+    }
     config_lock_write();
     config_build_from_view(recs, count);
     config_unlock_write();
@@ -508,6 +539,7 @@ static void recover_clear_deadline(void);
 static void maybe_retry_recover(void);
 static void maybe_reconcile_global_replace(void);
 static void grepl_reconcile_reset(void);
+static void grepl_set_ns_pid(int pid);
 
 void handle_fuse_ready_event(void* ptr) {
     FuseReadyCtx* ctx = (FuseReadyCtx*)ptr;
@@ -517,8 +549,10 @@ void handle_fuse_ready_event(void* ptr) {
     close(ctx->pipe_fd);
     if (r == 1) {
         LOG_DBG("FUSE 守护进程成功通知就绪，执行共享视图转换");
-        if (ns_make_shared(g_global_fuse.pid, g_global_fuse.mnt_path) != 0) {
-            LOG_ERR("FUSE 共享传播设置失败: make_shared(%s)", g_global_fuse.mnt_path);
+        int msrc = ns_make_shared(g_global_fuse.pid, g_global_fuse.mnt_path);
+        if (msrc != 0) {
+            LOG_ERR("FUSE 共享传播设置失败: pid=%d path=%s rc=%d errno=%d(%s)",
+                    g_global_fuse.pid, g_global_fuse.mnt_path, msrc, errno, strerror(errno));
         } else {
             if (faccessat(g_global_root_fd, g_global_fuse.mnt_path + 1, F_OK, 0) != 0) {
                 LOG_ERR("FUSE 就绪验证失败: stat(%s) → %s", g_global_fuse.mnt_path,
@@ -1113,8 +1147,7 @@ static bool remount_all_tracked() {
     fast_pid_cache_clear();
     fast_pid_each(remount_cb, (void*)mnt_src);
     clock_gettime(CLOCK_MONOTONIC, &ts_end);
-    long elapsed_ms = (ts_end.tv_sec - ts_start.tv_sec) * 1000L +
-                      (ts_end.tv_nsec - ts_start.tv_nsec) / 1000000L;
+    long elapsed_ms = (long)nsp_timespec_delta_ms(&ts_start, &ts_end);
     LOG("FUSE 崩溃恢复重挂完成: 重挂 %d 个（用时 %ldms）", g_remount_done, elapsed_ms);
     return true;
 }
@@ -1195,7 +1228,8 @@ static void check_and_recover_fuse() {
          * 全局替换模式下无需媒体专属 FUSE（全局 FUSE 已提供代理视图）。
          */
         if (is_media_module_injected_target()) {
-            LOG("惰性启动媒体 FUSE 实例 (com.android.providers.media.module 专属)");
+            /* 不在这里再报一条"启动媒体 FUSE"：真正的拉起在维护 worker 里
+               （media_fuse_worker 的"拉起专属媒体 FUSE 实例"），同一事实只留一处 */
             request_fuse_jobs(NSP_FUSE_JOB_MEDIA);
         }
     } else if (g_media_fuse.fuse_pid > 0 && !is_media_module_injected_target()) {
@@ -1225,8 +1259,8 @@ static void find_zygotes() {
     struct dirent* de;
     while ((de = readdir(dir)) != nullptr && g_zygote_count < 4) {
         if (de->d_type != DT_DIR) continue;
-        if (!isdigit(de->d_name[0])) continue;
-        int pid = atoi(de->d_name);
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
         char cmdline[64] = {0};
         if (proc_get_cmdline(pid, cmdline, sizeof(cmdline))) {
             if (strcmp(cmdline, "zygote") == 0 || strcmp(cmdline, "zygote64") == 0 ||
@@ -1253,8 +1287,7 @@ int scan_zygote_children() {
     find_zygotes();
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-        long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                       (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
         LOG("初次扫描 - zygote查询完成, 耗时: %ldms", elapsed);
     }
 #define MAX_CANDIDATES 8192
@@ -1273,8 +1306,7 @@ int scan_zygote_children() {
     if (proc_fd < 0) {
         if (first_scan) {
             clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-            long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                           (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+            long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
             LOG("初次扫描 - open /proc失败, 耗时: %ldms", elapsed);
             first_scan = false;
         }
@@ -1297,8 +1329,8 @@ int scan_zygote_children() {
             if (d->d_reclen == 0) break;
             bpos += d->d_reclen;
             if (d->d_type != DT_DIR) continue;
-            if (!isdigit((unsigned char)d->d_name[0])) continue;
-            int pid = atoi(d->d_name);
+            int pid;
+            if (!nsp_proc_pid_name(d->d_name, &pid)) continue;
             if (pid < 1000) continue;
             if (!proc_get_cmdline(pid, cmdline, sizeof(cmdline))) continue;
             if (!is_process_safe_to_inject(cmdline)) continue;
@@ -1314,16 +1346,16 @@ int scan_zygote_children() {
             while (*line) {
                 char* nl = strchr(line, '\n');
                 if (nl) *nl = '\0';
-                if (line[0] == 'P' && line[1] == 'P' && line[2] == 'i' && line[3] == 'd' &&
-                    line[4] == ':')
-                    ppid = atoi(line + 5);
-                else if (line[0] == 'U' && line[1] == 'i' && line[2] == 'd' && line[3] == ':')
-                    uid = atoi(line + 4);
+                int v;
+                if (nsp_proc_status_int(line, "PPid:", &v))
+                    ppid = v;
+                else if (nsp_proc_status_int(line, "Uid:", &v))
+                    uid = v;
                 if (!nl) break;
                 line = nl + 1;
             }
             if (!is_parent_zygote(ppid)) continue;
-            if (is_isolated_uid(uid)) continue;
+            if (nsp_uid_is_isolated(uid)) continue;
             /* 全量应用 PID 缓存：无条件记录所有 zygote 子进程（含已停用/
                未追踪应用），规则变化时可快速定位 pid 立即挂载 */
             all_apps_upsert(pid, uid, cmdline);
@@ -1339,8 +1371,7 @@ int scan_zygote_children() {
     close(proc_fd);
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_zygote);
-        long elapsed = (ts_zygote.tv_sec - ts_start.tv_sec) * 1000 +
-                       (ts_zygote.tv_nsec - ts_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_start, &ts_zygote);
         LOG("初次扫描 - 扫描 /proc 完成, 收集 %d 个候选进程, 耗时: %ldms", entry_count, elapsed);
     }
 
@@ -1403,8 +1434,7 @@ int scan_zygote_children() {
             if (first_scan) {
                 struct timespec ts_mnt_end;
                 clock_gettime(CLOCK_MONOTONIC, &ts_mnt_end);
-                long el = (ts_mnt_end.tv_sec - ts_mnt.tv_sec) * 1000 +
-                          (ts_mnt_end.tv_nsec - ts_mnt.tv_nsec) / 1000000;
+                long el = (long)nsp_timespec_delta_ms(&ts_mnt, &ts_mnt_end);
                 LOG_DBG("初次扫描 - %s %s(PID:%d) 完成, 耗时: %ldms",
                         inject_is_global_replace() ? "还原" : "挂载", m_tasks[i].cmdline,
                         m_tasks[i].pid, el);
@@ -1413,8 +1443,7 @@ int scan_zygote_children() {
     }
     if (first_scan) {
         clock_gettime(CLOCK_MONOTONIC, &ts_match_end);
-        long elapsed = (ts_match_end.tv_sec - ts_match_start.tv_sec) * 1000 +
-                       (ts_match_end.tv_nsec - ts_match_start.tv_nsec) / 1000000;
+        long elapsed = (long)nsp_timespec_delta_ms(&ts_match_start, &ts_match_end);
         LOG("初次扫描 - 配置匹配完成, %d 候选/%d 配置, 耗时: %ldms", m_count, g_app_cfg_count,
             elapsed);
         first_scan = false;
@@ -1836,10 +1865,65 @@ static bool retry_mount_ns_ready(int pid, RetryMountIdentity* identity) {
     return true;
 }
 
+/* 存储就绪门：替换与重试都先问一句「存储能读了吗」。四个事实一起留在日志里——
+ * 现场只有这一行能区分「门没开」与「门开了但替换失败」。 */
+static bool data_gate_check(void) {
+    NspDataFacts facts;
+    nsp_data_gate_probe(0, &facts);
+    const NspDataDecision dec = nsp_data_gate_decide(&facts);
+    const int why = (int)dec.why;
+    if (!g_data_gate_logged_once) {
+        g_data_gate_logged_once = true;
+        LOG("存储就绪门: %s（boot=%d vold=%d ce=%d root=%d）", nsp_data_why_name(dec.why),
+            facts.boot_completed, facts.post_fs_data_done, facts.ce_unlocked,
+            facts.storage_root_readable);
+    }
+    if (!dec.ready) {
+        if (why != g_data_why_logged) {
+            g_data_why_logged = why;
+            LOG_DBG("存储就绪门: 未就绪（%s），推迟替换与挂载重试", nsp_data_why_name(dec.why));
+        }
+        return false;
+    }
+    if (g_data_why_logged >= 0) {
+        g_data_why_logged = -1;
+        LOG("存储就绪门: 已就绪（%s），恢复替换与挂载重试", nsp_data_why_name(dec.why));
+    }
+    return true;
+}
+
+/* 重试挂载的 DEBUG 预算：每次尝试都打一条 = 挂不上的应用 20 行。只在**进档**那几次
+   报——档位由 retry_queue.c 的 nsp_retry_backoff_ms 决定（20ms×10 → 100ms×5 →
+   1/2/4/8s，故档位起点是第 1/11/16 次，20 是最后一次），中间同因重试不重复。 */
+static bool retry_log_due(int attempts) {
+    return attempts == 1 || attempts == 11 || attempts == 16 || attempts == 20;
+}
+
 static void retry_pending_mounts(void) {
     if (!g_fuse_ready) return;
+    /* 存储未就绪时连条目都不取：nsp_retry_next 会给取出的条目累加尝试次数，
+       门关着的这段时间空转会把 NSP_RETRY_MAX_ATTEMPTS 次预算耗光，等门放开时
+       应用已经处在「重试耗尽、保持原生视图」的收尾状态，再也不会被挂上。 */
+    if (!data_gate_check()) {
+        /* 门关着：条目一个都不取（不消耗尝试次数），但定时器必须推远——门关期间
+           队首条目恒为"已到期"，不设 defer 就每 1ms 唤醒一次主循环空转。
+           100ms 的轮询足够跟上 vold / 解锁的节奏，也不至于让门开后多等。
+           队列空时不必设：arm_due_timer 空队列本来就把定时器解除，而留下的过期
+           defer 会把门开后入队的第一轮重试再拖 100ms。 */
+        if (nsp_retry_next_due_ms(nsp_retry_now_ms()) >= 0) {
+            g_retry_defer_ms = nsp_retry_now_ms() + NSP_DATA_GATE_RETRY_MS;
+            arm_due_timer();
+        }
+        return;
+    }
     if (g_retry_defer_ms > 0) {
-        if (nsp_retry_now_ms() < g_retry_defer_ms) return;
+        if (nsp_retry_now_ms() < g_retry_defer_ms) {
+            /* 早退也要重臂：本轮可能是被入队 eventfd 或 reload 窗口提前唤醒的，
+               一次性定时器已经烧掉，不重臂就没人按 defer 再叫醒一次，首轮快档
+               重试（20ms 档）要等到下一个 1s tick。 */
+            arm_due_timer();
+            return;
+        }
         g_retry_defer_ms = 0;
     }
     const char* mnt_src_retry = get_active_mnt_src();
@@ -1871,7 +1955,7 @@ static void retry_pending_mounts(void) {
             continue;
         }
         uid_t uid = get_app_uid(e.pid);
-        if (uid == 0 || uid == (uid_t)-1 || is_isolated_uid(uid)) {
+        if (nsp_uid_is_skipped(uid)) {
             nsp_retry_done(e.pid);
             remove_tracked(e.pid);
             continue;
@@ -1885,7 +1969,7 @@ static void retry_pending_mounts(void) {
         }
         /* UID 可在 specialize 中变化；配置裁决后再验证，禁止用 pre 的旧 UID 挂。 */
         uid_t current_uid = get_app_uid(e.pid);
-        if (current_uid == 0 || current_uid == (uid_t)-1 || is_isolated_uid(current_uid)) {
+        if (nsp_uid_is_skipped(current_uid)) {
             nsp_retry_done(e.pid);
             remove_tracked(e.pid);
             continue;
@@ -1896,7 +1980,8 @@ static void retry_pending_mounts(void) {
             before.start != after.start || before.parent_start != after.parent_start ||
             before.dev != after.dev || before.parent_dev != after.parent_dev ||
             before.ino != after.ino || before.parent_ino != after.parent_ino) continue;
-        LOG_DBG("重试挂载 %s(PID:%d, UID:%d) 第 %d 次", e.pkg, e.pid, uid, e.attempts);
+        if (retry_log_due(e.attempts))
+            LOG_DBG("重试挂载 %s(PID:%d, UID:%d) 第 %d 次", e.pkg, e.pid, uid, e.attempts);
         /* 结果由 handle_async_mount_event 收尾：成功清账、失败重新入队等下一轮退避。
            这里**不**按返回值摘条目——异步派发成功不等于挂载成功（旧实现正是在此
            把条目摘掉，于是每个 tick 都从头再试）。 */
@@ -1942,7 +2027,7 @@ static void retry_pending_mounts(void) {
    取不到只告警一次，g_grepl_watch_fd 保持 -1（对账退回 GREPL_STEADY_SEC 周期）。 */
 static void grepl_watch_arm(void) {
     if (g_grepl_watch_fd >= 0 || g_epoll_fd < 0) return;
-    int fd = ns_mnt_watch_open(g_global_fuse.pid);
+    int fd = ns_mnt_watch_open(g_grepl_ns_pid);
     if (fd < 0) {
         if (!g_grepl_watch_warned) {
             g_grepl_watch_warned = true;
@@ -1966,7 +2051,7 @@ static void grepl_watch_arm(void) {
     g_grepl_watch_fd = fd;
     g_grepl_watch_warned = false;  /* 事件源回来了：下次再坏值得重新报一条 */
     g_grepl_fallback_logged = false;
-    LOG_DBG("全局替换对账: 挂载表变化事件源就绪(/proc/%d/mountinfo)", g_global_fuse.pid);
+    LOG_DBG("全局替换对账: 挂载表变化事件源就绪(/proc/%d/mountinfo)", g_grepl_ns_pid);
 }
 
 /* 记账复位：FUSE 重建或注入方法切换后按「什么都没做过」重新开始，别让上一轮攒下的
@@ -1978,19 +2063,125 @@ static void grepl_reconcile_reset(void) {
     g_grepl_last_replace_ms = 0;
     g_grepl_churn_n = 0;
     g_grepl_churn_pos = 0;
+    /* 走唯一入口：直接改 g_grepl_ns_pid 会把旧目标的事件源 fd 留在 epoll 里，
+       对账目标换了、事件还从旧命名空间来（grepl_set_ns_pid 负责关掉它）。 */
+    grepl_set_ns_pid(g_global_fuse.pid);
+    g_grepl_heal_ms = 0;
+    g_grepl_why_logged = -1;
 }
+
+/* ==================== 对账观测 ====================
+ * 对账要判断的不只是「替换成没成」，还有「现在还能不能替换」：源还在不在、族根还在
+ * 不在、系统视图是不是已经丢了。这些事实一次 mountinfo 就能全部读出来，判定本身
+ * 交给 grepl_decide()（纯逻辑，见 include/grepl_gate.h）。 */
+
+/* 备份点可用性：<backup_root>/user_<id>/emulated 且未被项目视图污染。判据与
+   ns_backup_point_state 一致，这里只是复用手里已经读出来的这份挂载表。 */
+static bool grepl_backup_mount_ok(const NsMountEntry* e) {
+    const size_t blen = strlen(GLOBAL_BACKUP_ROOT);
+    const char* p = e->mount_point;
+    if (strncmp(p, GLOBAL_BACKUP_ROOT, blen) != 0) return false;
+    p += blen;
+    if (strncmp(p, "/user_", 6) != 0) return false;
+    p += 6;
+    if (!ns_is_digit_char(*p)) return false;
+    while (ns_is_digit_char(*p)) p++;
+    if (strcmp(p, "/emulated") != 0) return false;
+    /* 系统视图备份的 source 是 /dev/fuse（fstype=fuse），那是正常特征；
+       只有 source/fstype 带 fuse_daemon 时才是项目视图叠上去的污染。 */
+    return strstr(e->source, "fuse_daemon") == nullptr &&
+           strstr(e->fstype, "fuse_daemon") == nullptr;
+}
+
+/* 读 pid 的挂载表并归纳成本轮观测。返回 false = 表读不到（结论未知），此时
+   backup 置 UNKNOWN，调用方不得据此动挂载。 */
+static bool grepl_observe_ns(int ns_pid, GreplView* v) {
+    memset(v, 0, sizeof *v);
+    v->fuse_ready = g_fuse_ready != 0;
+    v->fuse_alive = g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, 0) == 0;
+    v->replaced_once = g_grepl_replaced_once;
+    v->backup = GREPL_BACKUP_ABSENT;
+    NsMountEntry* all = nullptr;
+    const int n = ns_read_mountinfo_pid(ns_pid, &all);
+    if (n < 0) {
+        free(all);
+        v->backup = GREPL_BACKUP_UNKNOWN;
+        return false;
+    }
+    for (int i = 0; i < n; i++) {
+        const NsMountEntry* e = &all[i];
+        if (strcmp(e->mount_point, g_global_fuse.mnt_path) == 0) {
+            v->src_mounted = true;
+        } else if (ns_is_family_root(e->mount_point)) {
+            v->root_count++;
+        } else if (grepl_backup_mount_ok(e)) {
+            v->backup = GREPL_BACKUP_VALID;
+        } else if (strncmp(e->mount_point, "/storage/emulated", 17) == 0 ||
+                   strncmp(e->mount_point, "/mnt/pass_through/", 18) == 0) {
+            /* vold 建卷时族根与这两类系统视图同时出现：它们还在而族根没了，
+               说明族根是被卸掉的，不是还没建。 */
+            v->storage_view = true;
+        }
+    }
+    free(all);
+    return true;
+}
+
+/* 换一个对账目标命名空间。挂载表变化事件源跟着目标走，旧 fd 必须关掉
+   （close 即从 epoll 摘除），下一次 grepl_watch_arm() 按新 pid 重开。 */
+static void grepl_set_ns_pid(int pid) {
+    if (pid <= 0 || pid == g_grepl_ns_pid) return;
+    g_grepl_ns_pid = pid;
+    if (g_grepl_watch_fd >= 0) {
+        close(g_grepl_watch_fd);
+        g_grepl_watch_fd = -1;
+    }
+    g_grepl_watch_warned = false;
+    g_grepl_fallback_logged = false;
+}
+
+/* 自愈动作的最小间隔闸：重建 FUSE 会 kill 旧实例并重挂全部追踪应用，比单次替换
+   重得多，观测与执行之间的抖动不能把它变成循环。闸门在放行时顺手记水位。 */
+static bool grepl_heal_allowed(void) {
+    const int64_t now = nsp_retry_now_ms();
+    if (g_grepl_heal_ms > 0 && now - g_grepl_heal_ms < GREPL_HEAL_GAP_MS) return false;
+    g_grepl_heal_ms = now;
+    return true;
+}
+
 
 static void maybe_reconcile_global_replace(void) {
     if (!inject_is_global_replace()) return;
-    if (g_global_fuse.disabled || g_global_fuse.pid <= 0 || !g_fuse_ready) return;
+    if (g_global_fuse.disabled || g_global_fuse.pid <= 0) return;
     grepl_watch_arm();
+    /* 倒计时先走，再问就绪。就绪是别的线程置的一个内存布尔：把时钟压在它就后面，
+       「等 FUSE 回来继续对账」就退化成「等那个布尔被再次置真」——它未必有第二次，
+       对账会就此停摆（进程还在跑、日志一片安静，只能靠整组重启救回来）。 */
     if (g_grepl_next_sec > 0) { /* 退避/自检倒计时（1s tick 递减） */
         g_grepl_next_sec--;
         return;
     }
+    if (!g_fuse_ready) {
+        /* 未就绪不动挂载（此时替换只会把空目录 bind 进族根），但保留短节奏复探：
+           稳态（next_sec<0）等事件时就绪丢了，也得能把表重新开起来。 */
+        g_grepl_next_sec = GREPL_NOT_READY_SEC;
+        return;
+    }
+    /* 存储还没解到可读时同样不动：此时替换上去的族根指向的是一棵打不开的树，
+       系统视图随即变成「空」。与就绪门一样保留短节奏复探——这道门由外部状态
+       （vold 与用户解锁）决定，只有轮询才看得到它放开。 */
+    if (!data_gate_check()) {
+        g_grepl_next_sec = GREPL_NOT_READY_SEC;
+        return;
+    }
     if (g_grepl_next_sec < 0) return; /* 稳态：等挂载表变化事件 */
-    int st = ns_global_status(g_global_fuse.pid, g_global_fuse.mnt_path);
-    if (st == NSP_GLOBAL_STATUS_REPLACED) {
+    /* 「已替换」只由 dev 指纹判定：守护进程死后族根的 dev 与挂载记录都不变，光看
+       status 会一直回稳态，下面的自愈分支永远到不了（应用侧就是 ENOTCONN 的存储，
+       只能整组重启救回来）。活性是这条早退的第二个条件：不活就往下走观测，
+       由判定表给出 REBUILD_FUSE。 */
+    const bool fuse_alive = g_global_fuse.fuse_pid > 0 && kill(g_global_fuse.fuse_pid, 0) == 0;
+    int st = ns_global_status(g_grepl_ns_pid, g_global_fuse.mnt_path);
+    if (st == NSP_GLOBAL_STATUS_REPLACED && fuse_alive) {
         g_grepl_next_sec = (g_grepl_watch_fd >= 0) ? GREPL_STEADY_EVENT : GREPL_STEADY_SEC;
         if (g_grepl_watch_fd < 0 && !g_grepl_fallback_logged) {
             /* 事件源不可用：此后没有任何东西会主动唤醒对账，族根变化只能等一个
@@ -2004,6 +2195,81 @@ static void maybe_reconcile_global_replace(void) {
         g_grepl_backoff = GREPL_RETRY_MIN_SEC;
         g_grepl_replace_gap = GREPL_RETRY_MIN_SEC;
         g_grepl_churn_n = 0; /* 收敛了：间隔闸的观察窗口清零 */
+        g_grepl_heal_ms = 0;  /* 视图健康：下一次故障可以立刻处置 */
+        g_grepl_why_logged = -1;
+        return;
+    }
+    /* 不是「已替换」。先取一份观测再决定这一轮该等、该重建视图，还是该替换。
+       当前目标命名空间看不到族根时换一个能看到的：读 /proc/<pid>/mountinfo 不需要
+       进命名空间，换个 pid 试一遍几乎不花钱，而「对账目标不是持有族根的那个进程」
+       会让下面每个分支永远等下去。 */
+    GreplView view;
+    bool obs_ok = grepl_observe_ns(g_grepl_ns_pid, &view);
+    if (!obs_ok || view.root_count == 0) {
+        const int cand[3] = {1, (int)getpid(), g_global_fuse.fuse_pid};
+        for (int i = 0; i < 3; i++) {
+            if (cand[i] <= 0 || cand[i] == g_grepl_ns_pid) continue;
+            GreplView alt;
+            if (!grepl_observe_ns(cand[i], &alt) || alt.root_count <= 0) continue;
+            LOG("全局替换对账: pid %d 的挂载表里没有 emulated 族根，改按 pid %d 的命名空间对账",
+                g_grepl_ns_pid, cand[i]);
+            grepl_set_ns_pid(cand[i]);
+            view = alt;
+            obs_ok = true;
+            break;
+        }
+    }
+    if (!obs_ok) {
+        /* 表读不到（读失败/超长行被整行丢弃）是「不知道」，不是「源不在」：
+           按未知退避复查，不动任何挂载。 */
+        const int delay = g_grepl_backoff;
+        g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+        g_grepl_next_sec = delay;
+        LOG_DBG("全局替换对账: 挂载表读不到，本轮不动挂载，%ds 后复查", delay);
+        return;
+    }
+    const GreplDecision dec = grepl_decide(&view);
+    if (dec.action == GREPL_ACT_REBUILD_FUSE) {
+        if (!grepl_heal_allowed()) {
+            g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+            return;
+        }
+        LOG_WRN("全局替换对账: 源 %s 在 pid %d 的命名空间里不是挂载点（%s），重建全局 FUSE 视图",
+                g_global_fuse.mnt_path, g_grepl_ns_pid, grepl_reason_name(dec.why));
+        request_fuse_jobs(NSP_FUSE_JOB_RECOVER);
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+        return;
+    }
+    if (dec.action == GREPL_ACT_RESTORE) {
+        if (!grepl_heal_allowed()) {
+            g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+            return;
+        }
+        LOG_WRN("全局替换对账: 族根全部不见（%s），系统视图备份仍可用，按备份重建三族族根",
+                grepl_reason_name(dec.why));
+        if (ns_global_restore_system(g_grepl_ns_pid, GLOBAL_BACKUP_ROOT) != 0) {
+            const int delay = g_grepl_backoff;
+            g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+            g_grepl_next_sec = delay;
+            return;
+        }
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC; /* 下一轮按重建出来的族根重新替换 */
+        return;
+    }
+    if (dec.action == GREPL_ACT_WAIT) {
+        /* 等。开机早期 vold 还没建族根是正常路径，稳定运行中视图丢了则值得一条告警；
+           理由变化才报一次，持续状态不按秒刷同一个句子。 */
+        if (dec.why != GREPL_WHY_STARTUP && (int)dec.why != g_grepl_why_logged) {
+            g_grepl_why_logged = (int)dec.why;
+            LOG_WRN("全局替换对账: 本轮不动挂载，等条件自行恢复（%s）",
+                    grepl_reason_name(dec.why));
+        } else if (dec.why == GREPL_WHY_STARTUP) {
+            g_grepl_why_logged = -1;
+        }
+        const int delay = g_grepl_backoff;
+        g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
+        g_grepl_next_sec = delay;
+        LOG_DBG("全局替换对账: 本轮不动挂载（%s），%ds 后复查", grepl_reason_name(dec.why), delay);
         return;
     }
     /* 不是「已替换」：要动挂载，先过最小间隔闸（见函数头注释） */
@@ -2013,8 +2279,18 @@ static void maybe_reconcile_global_replace(void) {
         g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
         return;
     }
-    int ret =
-        ns_global_replace_system(g_global_fuse.pid, g_global_fuse.mnt_path, GLOBAL_BACKUP_ROOT);
+    int ret = ns_global_replace_system(g_grepl_ns_pid, g_global_fuse.mnt_path, GLOBAL_BACKUP_ROOT);
+    if (ret == NS_GREPL_RC_SRC_GONE) {
+        /* 观测之后、执行之前源没了：与「源不在」同一条处置（整条重挂），
+           不当作「族根还没建」去退避——等下去不会把源等回来。 */
+        if (grepl_heal_allowed()) {
+            LOG_WRN("全局替换对账: 源 %s 在执行期间消失，重建全局 FUSE 视图",
+                    g_global_fuse.mnt_path);
+            request_fuse_jobs(NSP_FUSE_JOB_RECOVER);
+        }
+        g_grepl_next_sec = GREPL_RETRY_MIN_SEC;
+        return;
+    }
     if (ret > 0) {
         int delay = g_grepl_backoff;
         g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
@@ -2048,7 +2324,19 @@ static void maybe_reconcile_global_replace(void) {
     int delay = g_grepl_backoff;
     g_grepl_backoff = (delay * 2 > GREPL_RETRY_MAX_SEC) ? GREPL_RETRY_MAX_SEC : delay * 2;
     g_grepl_next_sec = delay;
-    LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试", delay);
+    /* 对账失败在稳态按退避无限重试（1→2→…→30s 封顶 ≈ 2 条/分、2880 条/天），
+       逐轮 ERROR 的信息增量是零：首条 loud，其后 10 分钟内只累计，闸门放开时把
+       折叠条数带进同一行。理由变化只在 WAIT 分支报一次（g_grepl_why_logged），
+       这里是同一范式。 */
+    static NspLogGate grepl_fail_gate;
+    unsigned folded = 0;
+    if (nsp_log_gate(&grepl_fail_gate, nullptr, 600, &folded)) {
+        if (folded)
+            LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试（另有 %u 次同因已折叠）",
+                    delay, folded);
+        else
+            LOG_ERR("全局替换对账失败（系统视图保持原样），%ds 后重试", delay);
+    }
 }
 
 /* 挂载表变了：稳态立刻复查；退避中把倒计时压到最小档——开机阶段挂载事件密集，
@@ -2097,9 +2385,10 @@ static void apply_inject_method_switch(void) {
     InjectMethod had = g_inject_method;
     if (want == INJECT_METHOD_V1) {
         if (inject_is_global_replace() && g_global_fuse.pid > 0) {
-            if (ns_global_restore_system(g_global_fuse.pid, GLOBAL_BACKUP_ROOT) != 0) {
-                LOG_ERR("注入方法切换 v%d -> v1: 系统视图还原失败，保持 v%d 不变", (int)had,
-                        (int)had);
+            int rrc = ns_global_restore_system(g_global_fuse.pid, GLOBAL_BACKUP_ROOT);
+            if (rrc != 0) {
+                LOG_ERR("注入方法切换 v%d -> v1: 系统视图还原失败(pid=%d rc=%d errno=%d:%s)，保持 v%d 不变",
+                        (int)had, g_global_fuse.pid, rrc, errno, strerror(errno), (int)had);
                 return;
             }
         }
@@ -2187,18 +2476,108 @@ static void on_inotify_event(void) {
     if (conf_events > 0) injector_request_reload(first_name, conf_events);
 }
 
+/* ================== IPC 连接记账与空闲回收 ==================
+
+   accept 之后对端一言不发时，epoll 只会在**有数据**时唤醒：这条连接就此挂在
+   fd 表与 epoll 注册表里，直到 injector 重启。injector 的 fd 配额同时供挂载、
+   inotify 与各类管道使用，泄漏几十条就足以让后续 accept 拿到 EMFILE——现场
+   表现为"注入突然不工作了"，而日志里只有客户端连不上。
+   这里按建立时刻记账：主循环每次唤醒先回收超期未使用的连接，并把 epoll_wait
+   的超时设到最近一条的到期点；没有在册连接时仍是无限等待，稳态不引入唤醒。
+   表有界，满时先回收超期的，仍无空位就拒掉新连接（链表都没建）。 */
+
+#define IPC_CLIENT_MAX 64
+#define IPC_CLIENT_IDLE_MS 5000
+
+typedef struct {
+    bool in_use; /* 占用位不能拿 fd 当哨兵：fd 0 是合法值，零初始化会把满表当空格 */
+    int fd;
+    int64_t since;
+} IpcClientSlot;
+
+static IpcClientSlot g_ipc_clients[IPC_CLIENT_MAX];
+static int g_ipc_client_count = 0; /* 在册条数（0 时不做任何到期计算） */
+
+static void ipc_client_forget(int fd) {
+    if (fd < 0) return;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use || g_ipc_clients[i].fd != fd) continue;
+        g_ipc_clients[i].in_use = false;
+        g_ipc_clients[i].fd = -1;
+        if (g_ipc_client_count > 0) g_ipc_client_count--;
+        return;
+    }
+}
+
+/* 回收超期连接（EPOLL_CTL_DEL + close），返回回收条数。只在事件循环线程上跑。 */
+static int ipc_client_reap(int64_t now) {
+    if (g_ipc_client_count == 0) return 0;
+    int n = 0;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use) continue;
+        int fd = g_ipc_clients[i].fd;
+        if (now - g_ipc_clients[i].since < IPC_CLIENT_IDLE_MS) continue;
+        g_ipc_clients[i].in_use = false;
+        g_ipc_clients[i].fd = -1;
+        g_ipc_client_count--;
+        epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, fd, nullptr);
+        close(fd);
+        n++;
+    }
+    if (n > 0) LOG_DBG("回收 %d 条空闲 IPC 连接（超 %dms 未发请求）", n, IPC_CLIENT_IDLE_MS);
+    return n;
+}
+
+/* 距最近一条到期的毫秒数；无在册连接返回 -1（无限等待）。上限就是空闲阈值，
+   故不需要再夹一次。 */
+static int ipc_client_wait_ms(int64_t now) {
+    if (g_ipc_client_count == 0) return -1;
+    int64_t min_left = IPC_CLIENT_IDLE_MS;
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (!g_ipc_clients[i].in_use) continue;
+        int64_t left = IPC_CLIENT_IDLE_MS - (now - g_ipc_clients[i].since);
+        if (left < min_left) min_left = left;
+    }
+    return min_left <= 0 ? 0 : (int)min_left;
+}
+
+static bool ipc_client_track(int fd, int64_t now) {
+    for (int i = 0; i < IPC_CLIENT_MAX; i++) {
+        if (g_ipc_clients[i].in_use) continue;
+        g_ipc_clients[i].in_use = true;
+        g_ipc_clients[i].fd = fd;
+        g_ipc_clients[i].since = now;
+        g_ipc_client_count++;
+        return true;
+    }
+    return false;
+}
+
 static void on_ipc_accept(int ipc_sock) {
     int client_fd = accept(ipc_sock, nullptr, nullptr);
-    if (client_fd >= 0) {
-        int flags = fcntl(client_fd, F_GETFL, 0);
-        fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
-        fcntl(client_fd, F_SETFD, FD_CLOEXEC);
-        struct epoll_event ev_client = {.events = EPOLLIN | EPOLLONESHOT, .data.fd = client_fd};
-        epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, client_fd, &ev_client);
+    if (client_fd < 0) return;
+    int flags = fcntl(client_fd, F_GETFL, 0);
+    fcntl(client_fd, F_SETFL, flags | O_NONBLOCK);
+    fcntl(client_fd, F_SETFD, FD_CLOEXEC);
+    int64_t now = nsp_retry_now_ms();
+    if (!ipc_client_track(client_fd, now)) {
+        ipc_client_reap(now); /* 表满先腾一次地方 */
+        if (!ipc_client_track(client_fd, now)) {
+            LOG_WRN("IPC 连接表已满（%d 条），拒绝新连接", IPC_CLIENT_MAX);
+            close(client_fd);
+            return;
+        }
+    }
+    struct epoll_event ev_client = {.events = EPOLLIN | EPOLLONESHOT, .data.fd = client_fd};
+    if (epoll_ctl(g_epoll_fd, EPOLL_CTL_ADD, client_fd, &ev_client) != 0) {
+        ipc_client_forget(client_fd);
+        close(client_fd);
     }
 }
 
 static void on_client_fd(int fd) {
+    /* 两条分支都在自己手里 DEL + close 消费掉这条 fd，故先撤记账。 */
+    ipc_client_forget(fd);
     /* 先在锁内摘表取出 ctx（消费即摘）：命中说明这是异步挂载的 status pipe，
        否则才是普通 IPC 客户端。事件处理放在锁外（可能耗时）。 */
     pthread_mutex_lock(&g_async_mount_mutex);
@@ -2288,7 +2667,10 @@ static void handle_pending_reload_begin(void) {
        宁可慢一次也不能丢重载——重载失败会让规则与运行视图长期不一致。 */
     NspCfgRec* reload_recs = nullptr;
     int reload_count = 0;
-    config_read_view(INJECTOR_CONFIG_PATH, &reload_recs, &reload_count);
+    if (config_read_view(INJECTOR_CONFIG_PATH, &reload_recs, &reload_count) < 0) {
+        LOG_ERR("配置重载读取失败，保留当前配置，等下次事件再试");
+        return;
+    }
     reload_apply_view(reload_recs, reload_count);
 }
 
@@ -2316,7 +2698,15 @@ static void on_due_event(int due_fd) {
 static void injector_event_loop(const InjectorFds* fds) {
     struct epoll_event events[64];
     while (!g_should_exit) {
-        int nfds = epoll_wait(g_epoll_fd, events, 64, -1);
+        /* 有在册 IPC 连接才需要定时唤醒：先回收超期的，再把等待上限设到最近
+           一条的到期点。没有在册连接时保持无限等待。 */
+        int timeout_ms = -1;
+        if (g_ipc_client_count > 0) {
+            int64_t now = nsp_retry_now_ms();
+            ipc_client_reap(now);
+            timeout_ms = ipc_client_wait_ms(now);
+        }
+        int nfds = epoll_wait(g_epoll_fd, events, 64, timeout_ms);
         if (nfds < 0) {
             if (errno == EINTR) continue;
             PERROR("epoll_wait 失败");

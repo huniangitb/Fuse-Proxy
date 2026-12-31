@@ -37,7 +37,8 @@ def main():
                        str(ROOT / "tests/fixtures/log_persist_isolation.c"),
                        str(ROOT / "src/core/nsp_util.c"), "-pthread", "-Wl,--gc-sections",
                        "-Wl,--wrap=open", "-Wl,--wrap=write", "-Wl,--wrap=unlink",
-                       "-Wl,--wrap=rename", "-Wl,--wrap=close", "-Wl,--wrap=pthread_create"]
+                       "-Wl,--wrap=rename", "-Wl,--wrap=close", "-Wl,--wrap=pthread_create",
+                       "-Wl,--wrap=fopen"]
         if sanitizers:
             compile_cmd += [f"-fsanitize={sanitizers}"]
         compile_cmd += shlex.split(env.get("LOG_PERSIST_TEST_CFLAGS", ""))
@@ -50,7 +51,8 @@ def main():
             print(compiled.stderr, end="")
             if compiled.returncode:
                 return 1
-            for case in ("isolation", "partial", "zero", "start-fail", "clear", "lazy", "format", "rotation"):
+            for case in ("isolation", "partial", "zero", "start-fail", "clear", "lazy", "format",
+                 "rotation", "ignore"):
                 case_dir = private / case
                 case_dir.mkdir()
                 result = subprocess.run([str(binary), str(case_dir), case], cwd=ROOT,

@@ -4,6 +4,7 @@
    opendir 兜底依赖：口径漂移会让「列表里看得见、stat 却失败」这类缺陷复现，
    故独立成模块，由 tests/test_vfs_synth.py 直编守住。 */
 #include "vfs_synth.h"
+#include "nsp_util.h"
 
 #include <limits.h>
 #include <pthread.h>
@@ -98,11 +99,10 @@ static size_t g_listed_cursor;
 static pthread_mutex_t g_listed_mu = PTHREAD_MUTEX_INITIALIZER;
 static uint64_t (*g_listed_clock)(void); /* 测试注入，生产为 NULL */
 
+/* 测试注入钩子留在调用方，时钟本体收敛到 nsp_mono_ms()。 */
 static uint64_t listed_now_ms(void) {
     if (g_listed_clock) return g_listed_clock();
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)(ts.tv_nsec / 1000000);
+    return nsp_mono_ms();
 }
 
 /* sub_path 落在 /Android/data|obb 时返回容器种类，末段名字写入 name（容器自身为

@@ -14,6 +14,7 @@
 #include "nsp_constants.h"
 #include "uid_map.h"
 #include "fast_pid.h"
+#include "nsp_util.h"
 
 #include <errno.h>
 #include <fcntl.h>
@@ -35,14 +36,44 @@ extern char** environ;
 #define FW_PKG_NAME_MAX 128
 
 /* 槽位：uid→包名是进程事实，规则重载只使代际失效（gen 不匹配即重新解析）。
-   热路径（每次 FUSE 请求读 current_pkg）用 seqlock 无锁读，填充走互斥锁。 */
+   热路径（每次 FUSE 请求读 current_pkg）用 seqlock 无锁读，填充走互斥锁。
+
+   负载字段一律 relaxed 原子访问，正常顺序由 seq 两侧的 fence 成对保证：seq 只能
+   说明「两次读到的序号一样」，而这些字段若是普通访问，按 C11 就是与并发填充的
+   数据竞争；aarch64 的 store-store 重排还能让负载写先于序号可见，读者看到偶数
+   序号却读到半新半旧的值。包名是字节数组、整段 memcpy 没有原子性，故按 8 字节
+   字存放：读写各走一趟逐字原子访问，字内不会撕裂。 */
+#define FW_PKG_WORDS (FW_PKG_NAME_MAX / 8)
+
 typedef struct {
     _Atomic uint64_t seq; /* 奇数 = 写者进行中 */
-    uint64_t gen;
-    uid_t uid;
-    bool lookup_ok;
-    char pkg[FW_PKG_NAME_MAX];
+    _Atomic uint64_t gen;
+    _Atomic uid_t uid;
+    _Atomic bool lookup_ok;
+    _Atomic uint64_t pkg_words[FW_PKG_WORDS];
 } FwPkgSlot;
+
+/* 包名的字节视图与字视图：union 同时给出 8 字节对齐（char 数组本身只保证 1 字节
+   对齐，直接强转 uint64_t* 是未定义行为）。 */
+typedef union {
+    char b[FW_PKG_NAME_MAX];
+    uint64_t w[FW_PKG_WORDS];
+} FwPkgNameBuf;
+
+static void fw_pkg_slot_store(FwPkgSlot* s, const char* pkg) {
+    FwPkgNameBuf tmp = {{0}};
+    snprintf(tmp.b, sizeof tmp.b, "%s", pkg ? pkg : "");
+    for (int i = 0; i < FW_PKG_WORDS; i++)
+        atomic_store_explicit(&s->pkg_words[i], tmp.w[i], memory_order_relaxed);
+}
+
+static void fw_pkg_slot_load(const FwPkgSlot* s, char* out, size_t size) {
+    FwPkgNameBuf tmp;
+    for (int i = 0; i < FW_PKG_WORDS; i++)
+        tmp.w[i] = atomic_load_explicit(&s->pkg_words[i], memory_order_relaxed);
+    tmp.b[FW_PKG_NAME_MAX - 1] = '\0';
+    snprintf(out, size, "%s", tmp.b);
+}
 
 static FwPkgSlot g_slots[FW_PKG_CACHE_SIZE];
 static pthread_mutex_t g_fill_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -203,7 +234,6 @@ static bool seinfo_is_privileged(const char* seinfo) {
    1s 与 appops 失败冷却同量级；成功结论不受这个 TTL 限制（按 gen 失效）。 */
 #define FW_PKG_PRIV_MISS_TTL_MS 1000u
 
-static uint64_t ext_clock_ms(void); /* 单调毫秒，定义见 appops 缓存段 */
 
 /* 取特权槽的可用快照：已知结论，或 TTL 内的负结论。判定快路与槽内只读查询
    （fw_pkg_priv_cached）必须同一口径，故只写在这一个函数里。 */
@@ -227,14 +257,14 @@ bool fw_pkg_is_privileged(uid_t uid) {
     uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     uint64_t claim = atomic_load_explicit(&s->seq, memory_order_seq_cst);
     bool priv = false;
-    if (priv_cached_lookup(s, uid, gen, ext_clock_ms(), &priv) &&
+    if (priv_cached_lookup(s, uid, gen, nsp_mono_ms(), &priv) &&
         gen == atomic_load_explicit(&g_gen, memory_order_acquire)) return priv;
 
     /* 只认领版本，不把外部 I/O 变成其它 uid 的等待点。并发同 uid miss 可独立查询。 */
     pthread_mutex_lock(&g_priv_fill_lock);
     gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     claim = atomic_load_explicit(&s->seq, memory_order_seq_cst);
-    if (priv_cached_lookup(s, uid, gen, ext_clock_ms(), &priv)) {
+    if (priv_cached_lookup(s, uid, gen, nsp_mono_ms(), &priv)) {
         pthread_mutex_unlock(&g_priv_fill_lock);
         return gen == atomic_load_explicit(&g_gen, memory_order_acquire) && priv;
     }
@@ -260,7 +290,7 @@ bool fw_pkg_is_privileged(uid_t uid) {
         s->known = known;
         s->priv = priv;
         s->gen = gen;
-        s->stamp_ms = ext_clock_ms();
+        s->stamp_ms = nsp_mono_ms();
         atomic_store_explicit(&s->seq, claim + 2, memory_order_seq_cst);
     }
     pthread_mutex_unlock(&g_priv_fill_lock);
@@ -273,7 +303,7 @@ bool fw_pkg_priv_cached(uid_t uid, bool* priv_out) {
     FwPkgPrivSlot* s = &g_priv_slots[uid % FW_PKG_CACHE_SIZE];
     uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     bool priv = false;
-    if (!priv_cached_lookup(s, uid, gen, ext_clock_ms(), &priv)) return false;
+    if (!priv_cached_lookup(s, uid, gen, nsp_mono_ms(), &priv)) return false;
     if (gen != atomic_load_explicit(&g_gen, memory_order_acquire)) return false;
     if (priv_out) *priv_out = priv;
     return true;
@@ -339,12 +369,6 @@ static bool g_appops_cv_ready;
 static bool g_appops_reaper_started;
 static bool g_appops_stopping;
 
-static uint64_t ext_clock_ms(void) {
-    struct timespec ts;
-    if (clock_gettime(CLOCK_MONOTONIC, &ts) != 0) return 0;
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 /* 只收自己移交的 pid，不抢模块的子进程；D 状态子进程也不能卡住回收线程。 */
 static void* appops_reaper(void* arg) {
     (void)arg;
@@ -365,13 +389,11 @@ static void* appops_reaper(void* arg) {
         if (!pending) {
             pthread_cond_wait(&g_appops_child_cv, &g_appops_child_lock);
         } else {
+            /* 该条件变量没改过 clock attr（默认 CLOCK_REALTIME），但这里的等待
+               语义是「20ms 后复查一次」，用单调钟做基准同样成立且不受改系统时间
+               影响——沿用原 clockid，别顺手换成 REALTIME。 */
             struct timespec until;
-            if (clock_gettime(CLOCK_MONOTONIC, &until) != 0) break;
-            until.tv_nsec += 20000000;
-            if (until.tv_nsec >= 1000000000) {
-                until.tv_sec++;
-                until.tv_nsec -= 1000000000;
-            }
+            if (!nsp_deadline_after_ms(CLOCK_MONOTONIC, 20, &until)) break;
             pthread_cond_timedwait(&g_appops_child_cv, &g_appops_child_lock, &until);
         }
     }
@@ -415,14 +437,14 @@ static void appops_child_finish(int slot, pid_t pid, bool reaped) {
         kill(pid, SIGKILL);
         /* 总预算预留 20ms 给通常立即退出的 cmd；仍只用 WNOHANG。
            超出这段或 D 状态交后台，绝不退回无限 waitpid。 */
-        uint64_t start = ext_clock_ms();
+        uint64_t start = nsp_mono_ms();
         for (;;) {
             pid_t w = waitpid(pid, nullptr, WNOHANG);
             if (w == pid || (w < 0 && errno == ECHILD)) {
                 reaped = true;
                 break;
             }
-            uint64_t now = ext_clock_ms();
+            uint64_t now = nsp_mono_ms();
             if (start == 0 || now == 0 || now - start >= FW_PKG_APPOPS_REAP_MS) break;
             poll(nullptr, 0, 1);
         }
@@ -453,7 +475,7 @@ static bool appops_query_storage_ops(const char* pkg, bool* manage_external_out,
                                      bool* installer_out) {
     *manage_external_out = false;
     *installer_out = false;
-    uint64_t start = ext_clock_ms();
+    uint64_t start = nsp_mono_ms();
     if (start == 0) return false;
     int slot = appops_child_reserve();
     if (slot < 0) return false;
@@ -499,11 +521,11 @@ static bool appops_query_storage_ops(const char* pkg, bool* manage_external_out,
     bool ok = false;
     int status = 0;
     for (;;) {
-        uint64_t now = ext_clock_ms();
+        uint64_t now = nsp_mono_ms();
         if (now == 0 || now - start >= FW_PKG_APPOPS_QUERY_MS) break;
         while (!eof) {
             /* 持续输出也必须服从总预算，不能仅在 poll 前检查。 */
-            now = ext_clock_ms();
+            now = nsp_mono_ms();
             if (now == 0 || now - start >= FW_PKG_APPOPS_QUERY_MS) goto done;
             char tmp[256];
             ssize_t n = read(fds[0], tmp, sizeof tmp);
@@ -534,7 +556,7 @@ static bool appops_query_storage_ops(const char* pkg, bool* manage_external_out,
             ok = WIFEXITED(status) && WEXITSTATUS(status) == 0;
             break;
         }
-        now = ext_clock_ms();
+        now = nsp_mono_ms();
         if (now == 0 || now - start >= FW_PKG_APPOPS_QUERY_MS) break;
         int remaining = (int)(FW_PKG_APPOPS_QUERY_MS - (now - start));
         int interval = remaining < 5 ? remaining : 5;
@@ -592,11 +614,11 @@ static bool ext_cached(FwPkgExtSlot* s, uid_t uid, uint64_t gen, uint64_t now,
 static void ext_lookup(uid_t uid, bool* manage_external_out, bool* installer_out) {
     FwPkgExtSlot* s = &g_ext_slots[uid % FW_PKG_CACHE_SIZE];
     uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
-    if (ext_cached(s, uid, gen, ext_clock_ms(), manage_external_out, installer_out)) return;
+    if (ext_cached(s, uid, gen, nsp_mono_ms(), manage_external_out, installer_out)) return;
     pthread_mutex_lock(&g_ext_fill_lock);
     gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     /* 同 uid 的并发 miss 在锁内复查；进行中的查询不阻塞其它 FUSE worker。 */
-    if (ext_cached(s, uid, gen, ext_clock_ms(), manage_external_out, installer_out)) {
+    if (ext_cached(s, uid, gen, nsp_mono_ms(), manage_external_out, installer_out)) {
         pthread_mutex_unlock(&g_ext_fill_lock);
         return;
     }
@@ -638,7 +660,7 @@ static void ext_lookup(uid_t uid, bool* manage_external_out, bool* installer_out
         s->query_ok = done;
         s->manage_external = manage_external;
         s->installer = installer;
-        s->stamp_ms = ext_clock_ms();
+        s->stamp_ms = nsp_mono_ms();
         atomic_store_explicit(&s->seq, claim + 2, memory_order_release);
     }
     pthread_mutex_unlock(&g_ext_fill_lock);
@@ -667,7 +689,7 @@ bool fw_pkg_ext_cached(uid_t uid, bool* manage_external_out, bool* installer_out
     uint64_t gen = atomic_load_explicit(&g_gen, memory_order_acquire);
     bool manage_external = false;
     bool installer = false;
-    if (!ext_cached(s, uid, gen, ext_clock_ms(), &manage_external, &installer)) return false;
+    if (!ext_cached(s, uid, gen, nsp_mono_ms(), &manage_external, &installer)) return false;
     if (gen != atomic_load_explicit(&g_gen, memory_order_acquire)) return false;
     if (manage_external_out) *manage_external_out = manage_external;
     if (installer_out) *installer_out = installer;
@@ -819,8 +841,9 @@ static bool resolve_from_pid(uid_t uid, pid_t tid, char* out, size_t size) {
     if (fp) {
         char line[256];
         while (fgets(line, sizeof line, fp)) {
-            if (strncmp(line, "Tgid:", 5) == 0) {
-                main_pid = (pid_t)atoi(line + 5);
+            int tgid;
+            if (nsp_proc_status_int(line, "Tgid:", &tgid)) {
+                main_pid = (pid_t)tgid;
                 break;
             }
         }
@@ -868,8 +891,9 @@ static void resolve_uncached(uid_t uid, pid_t tid, char* out, size_t size, bool*
         if (fp) {
             char line[256];
             while (fgets(line, sizeof line, fp)) {
-                if (strncmp(line, "Tgid:", 5) == 0) {
-                    main_pid = (pid_t)atoi(line + 5);
+                int tgid;
+                if (nsp_proc_status_int(line, "Tgid:", &tgid)) {
+                    main_pid = (pid_t)tgid;
                     break;
                 }
             }
@@ -905,12 +929,14 @@ bool fw_pkg_resolve_exact(uid_t uid, pid_t tid, char* out, size_t size) {
     for (;;) {
         uint64_t s1 = atomic_load_explicit(&s->seq, memory_order_acquire);
         if (s1 & 1) continue; /* 填充进行中：重试 */
-        uid_t suid = s->uid;
-        uint64_t sgen = s->gen;
-        bool sok = s->lookup_ok;
+        uid_t suid = atomic_load_explicit(&s->uid, memory_order_relaxed);
+        uint64_t sgen = atomic_load_explicit(&s->gen, memory_order_relaxed);
+        bool sok = atomic_load_explicit(&s->lookup_ok, memory_order_relaxed);
         char spkg[FW_PKG_NAME_MAX];
-        memcpy(spkg, s->pkg, sizeof spkg);
-        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_acquire);
+        fw_pkg_slot_load(s, spkg, sizeof spkg);
+        /* 负载读排在 s1 之后、s2 之前：acquire fence 阻止它们被重排到 s2 之后 */
+        atomic_thread_fence(memory_order_acquire);
+        uint64_t s2 = atomic_load_explicit(&s->seq, memory_order_relaxed);
         if (s1 != s2) continue; /* 快照撕裂：重试 */
         if (suid == uid && sgen == gen) {
             snprintf(out, size, "%s", spkg);
@@ -925,12 +951,14 @@ bool fw_pkg_resolve_exact(uid_t uid, pid_t tid, char* out, size_t size) {
 
     pthread_mutex_lock(&g_fill_lock);
     uint64_t seq = atomic_load_explicit(&s->seq, memory_order_relaxed);
-    atomic_store_explicit(&s->seq, seq + 1, memory_order_release);
-    s->uid = uid;
-    s->gen = gen;
-    s->lookup_ok = lookup_ok;
-    memcpy(s->pkg, pkg, sizeof s->pkg);
-    atomic_store_explicit(&s->seq, seq + 2, memory_order_release);
+    atomic_store_explicit(&s->seq, seq + 1, memory_order_relaxed);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->uid, uid, memory_order_relaxed);
+    atomic_store_explicit(&s->gen, gen, memory_order_relaxed);
+    atomic_store_explicit(&s->lookup_ok, lookup_ok, memory_order_relaxed);
+    fw_pkg_slot_store(s, pkg);
+    atomic_thread_fence(memory_order_release);
+    atomic_store_explicit(&s->seq, seq + 2, memory_order_relaxed);
     pthread_mutex_unlock(&g_fill_lock);
 
     snprintf(out, size, "%s", pkg);

@@ -152,11 +152,52 @@ def main():
     override = os.environ.get("CMD_BOUNDED_SYS_PKG_SRC")
     if override:
         sources[sources.index(str(ROOT / "src/core/sys_pkg.c"))] = str(Path(override).resolve())
+    # 活跃用户表的判别入口：静态断言与编译都用这一份 config_parser.c，
+    # 指向旧副本时静态断言与 users-scan 行为断言必须一起变红。
+    parser_path = Path(os.environ.get("CMD_BOUNDED_PARSER_SRC")
+                       or (ROOT / "src/config/config_parser.c"))
+    if os.environ.get("CMD_BOUNDED_PARSER_SRC"):
+        sources[sources.index(str(ROOT / "src/config/config_parser.c"))] = str(parser_path.resolve())
     exe = build(work, sources, "new", incdir)
     if exe is None:
         return 1
     fails = 0
     log = []
+
+    # 0) 只读加载方的 pm 探测开关是静态行为配置，不应每次初始化都刷一行 DEBUG。
+    parser_src = parser_path.read_text(encoding="utf-8")
+    if "活跃用户 pm 探测: %s" in parser_src:
+        print("❌ config_set_scan_users_skip_pm 又输出了启动期 DEBUG 日志")
+        fails += 1
+
+    # 0b) 活跃用户表：两处数字目录扫描收敛到同一实现，且常态不刷日志。
+    #     旧实现每轮（injector 去抖重载约 0.5 次/s、fuse_daemon 每批 inotify 一次）
+    #     打 1 行「发现 N 个」+ N 行「活跃用户[i]」——多用户设备上约 10 行/秒且内容
+    #     恒定；判定还各写一份 isdigit 循环 + atoi（超长数字是 UB，/4294967296 会被
+    #     当成 0，把别人的存储当成本用户）。
+    for stale in ("发现 %d 个活跃用户", "活跃用户[%d]"):
+        if stale in parser_src:
+            print("❌ scan_active_users 又按轮/按 uid 刷 DEBUG（%r）：集合没变时应零输出" % stale)
+            fails += 1
+    if parser_src.count("collect_user_dirs(") < 3:
+        print("❌ 数字目录扫描没有收敛到 collect_user_dirs（定义 + 两处调用）")
+        fails += 1
+    if "scan_active_users: %d 个活跃用户" not in parser_src:
+        print("❌ 用户集合变化时的签名行不见了：现场将无法判断用户集合何时变过")
+        fails += 1
+    # 磁盘推导口径：只有整段十进制数字的目录名算用户；溢出、带尾巴、非数字、同名文件
+    # 一律跳过（旧实现 atoi 把 4294967296 折成 0，会让 uid 0 被别人的目录命名冒充）。
+    for name in ("App-rules-0", "App-rules-10", "App-rules-10_foo",
+                 "App-rules-4294967296", "App-rules-abc", "App-rules-"):
+        (cfgdir / name).mkdir(exist_ok=True)
+    (cfgdir / "App-rules-11").write_text("not a dir\n", encoding="utf-8")
+    rc, out = run(exe, "users-scan", "fast", bin_dir)
+    log.append(out.strip())
+    m = re.search(r"list=(\S*)", out)
+    got_users = sorted(int(x) for x in m.group(1).split(",") if x) if m else None
+    if rc != 0 or got_users != [0, 10]:
+        print("❌ 磁盘推导的活跃用户表不符：rc=%d got=%r out=%r" % (rc, got_users, out[-300:]))
+        fails += 1
 
     # 1) 行回调语义：printf 三行 -> 三行；末行无换行也要回调（同 fgets）
     rc, out = run(exe, "capture-ok", "fast", bin_dir)

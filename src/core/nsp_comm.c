@@ -59,32 +59,40 @@ static int g_timerfd = -1;
 
 static void* nsp_comm_thread(void* arg);
 
-static uint64_t now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
-static void ch_setup(void) {
-    if (g_ch_init) return;
+/* 幂等且可重试：槽数组分配失败时**不得**把 g_ch_init 置位——投递侧只要看到
+   has_be 就会往 c->slots[...] 写，空槽表直接段错误；而且一次性置位后，后续调用
+   不再重试分配，这条通道永久不可用。cap 为 0 表示该通道尚未初始化过（互斥量
+   只初始化一次，重复 pthread_mutex_init 是未定义行为）。 */
+static bool ch_setup(void) {
+    if (g_ch_init) return true;
+    bool ok = true;
     for (int c = 0; c < NSP_CH__N; c++) {
         channel_t* ch = &g_ch[c];
-        pthread_mutex_init(&ch->lock, NULL);
-        ch->cap = kCap[c];
-        ch->mask = ch->cap - 1;
-        ch->slots = calloc(ch->cap, sizeof(slot_t));
-        ch->max_payload = kMaxPayload[c];
-        atomic_init(&ch->dropped, 0);
-        atomic_init(&ch->pending_report, 0);
-        atomic_init(&ch->has_be, false);
-        ch->backoff_ms = BACKOFF_MIN_MS;
+        if (ch->cap == 0) {
+            pthread_mutex_init(&ch->lock, NULL);
+            ch->cap = kCap[c];
+            ch->mask = ch->cap - 1;
+            ch->max_payload = kMaxPayload[c];
+            atomic_init(&ch->dropped, 0);
+            atomic_init(&ch->pending_report, 0);
+            atomic_init(&ch->has_be, false);
+            ch->backoff_ms = BACKOFF_MIN_MS;
+        }
+        if (!ch->slots) {
+            ch->slots = calloc(ch->cap, sizeof(slot_t));
+            if (!ch->slots) ok = false;
+        }
     }
-    g_ch_init = true;
+    g_ch_init = ok;
+    return ok;
 }
 
 int nsp_comm_init(void) {
     pthread_mutex_lock(&g_init_lock);
-    ch_setup();
+    if (!ch_setup()) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
     if (g_inited) {
         pthread_mutex_unlock(&g_init_lock);
         return 0;
@@ -101,9 +109,26 @@ int nsp_comm_init(void) {
         return -1;
     }
     struct epoll_event ev = {.events = EPOLLIN, .data.u32 = 0};
-    epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_evfd, &ev);
+    /* 两个唤醒描述符都必须真的注册成功：注册失败时投递侧的 write 唤不醒线程，
+       队列空着就没有任何到期时间，epoll_wait(-1) 会一直睡；退出时的唤醒写同样
+       无效 → pthread_join 挂死。 */
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_evfd, &ev) != 0) {
+        close(g_epfd);
+        close(g_evfd);
+        close(g_timerfd);
+        g_epfd = g_evfd = g_timerfd = -1;
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
     ev.data.u32 = 1;
-    epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_timerfd, &ev);
+    if (epoll_ctl(g_epfd, EPOLL_CTL_ADD, g_timerfd, &ev) != 0) {
+        close(g_epfd);
+        close(g_evfd);
+        close(g_timerfd);
+        g_epfd = g_evfd = g_timerfd = -1;
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
     atomic_store(&g_shutdown, false);
     atomic_store(&g_accepting, true);
     if (pthread_create(&g_tid, NULL, nsp_comm_thread, NULL) != 0) {
@@ -123,7 +148,10 @@ int nsp_comm_init(void) {
 int nsp_comm_register(nsp_ch_t ch, const nsp_comm_backend_t* be) {
     if ((int)ch < 0 || ch >= NSP_CH__N || !be || !be->emit) return -1;
     pthread_mutex_lock(&g_init_lock);
-    ch_setup();
+    if (!ch_setup()) {
+        pthread_mutex_unlock(&g_init_lock);
+        return -1;
+    }
     channel_t* c = &g_ch[ch];
     pthread_mutex_lock(&c->lock);
     c->be = *be;
@@ -205,10 +233,9 @@ static void arm_timer(uint64_t at_ms) {
         timerfd_settime(g_timerfd, 0, &ts, NULL); /* 撤防 */
         return;
     }
-    uint64_t now = now_ms();
+    uint64_t now = nsp_mono_ms();
     uint64_t delta = (at_ms > now) ? (at_ms - now) : 1;
-    ts.it_value.tv_sec = (time_t)(delta / 1000u);
-    ts.it_value.tv_nsec = (long)((delta % 1000u) * 1000000u);
+    nsp_timespec_add_ms(&ts.it_value, (int64_t)delta);
     timerfd_settime(g_timerfd, 0, &ts, NULL);
 }
 
@@ -235,7 +262,7 @@ static void drain_channel(nsp_ch_t ch_id, bool for_shutdown, uint64_t* earliest)
     channel_t* c = &g_ch[ch_id];
     if (!atomic_load(&c->has_be)) return;
     for (;;) {
-        uint64_t now = now_ms();
+        uint64_t now = nsp_mono_ms();
         uint64_t pending;
         pthread_mutex_lock(&c->lock);
         pending = c->head - c->tail;
@@ -269,7 +296,7 @@ static void drain_channel(nsp_ch_t ch_id, bool for_shutdown, uint64_t* earliest)
             if (r < 0) {
                 /* 链路断：本批剩余计 dropped（有界损失，替代旧 sender 的整环冻结） */
                 c->link_up = false;
-                c->retry_at_ms = now_ms() + c->backoff_ms;
+                c->retry_at_ms = nsp_mono_ms() + c->backoff_ms;
                 if (c->backoff_ms < BACKOFF_MAX_MS) c->backoff_ms *= 2;
                 if (!for_shutdown) {
                     if (*earliest == 0 || c->retry_at_ms < *earliest) *earliest = c->retry_at_ms;

@@ -8,6 +8,7 @@
 #include <time.h>
 
 #include "mount_ops.h"
+#include "nsp_util.h"
 #include "inject_target.h" /* audit_tracked_apps / audit_and_remount_specific_apps /
                                   audit_running_apps */
 #include "injector.h"      /* inject_is_global_replace / inject_restore_nontarget */
@@ -95,12 +96,8 @@ static void* audit_worker(void* arg) {
         pthread_mutex_lock(&g_aw_mu);
         while (!g_aw_pending && !g_aw_stopping) {
             struct timespec deadline;
-            clock_gettime(CLOCK_REALTIME, &deadline);
-            deadline.tv_nsec += (long)AUDIT_IDLE_MS * 1000000L;
-            if (deadline.tv_nsec >= 1000000000L) {
-                deadline.tv_sec += 1;
-                deadline.tv_nsec -= 1000000000L;
-            }
+            if (!nsp_deadline_after_ms(CLOCK_REALTIME, AUDIT_IDLE_MS, &deadline))
+                break; /* 时钟读不到：当空闲到期处理，worker 退出 */
             /* 空闲到期 = 这一阵子没新请求：worker 自己退出，不常驻 */
             if (pthread_cond_timedwait(&g_aw_cv, &g_aw_mu, &deadline) == ETIMEDOUT) break;
         }

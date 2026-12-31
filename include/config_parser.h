@@ -5,7 +5,9 @@
 #include "path_trie.h"
 #define MAX_PATH_LEN 256
 #define MAX_USERS 64
-#define MAX_REASONABLE_UID 1000
+/* MAX_REASONABLE_UID 的唯一定义在 nsp_constants.h（rule_server 等不链接本头的
+   目标也要用同一条上界），这里只把它引进来，配置侧照旧直接引用。 */
+#include "nsp_constants.h"
 /* [GLOBAL] ZYGISK_POST_WAIT_MS 的上限（毫秒）。与 src/zygisk/post_wait.h 的
    NSP_POST_WAIT_MAX_MS 同值：模块侧按同一上限截断，多写一个 0 不该把应用冻在
    specialize 上几十秒。 */
@@ -180,6 +182,10 @@ bool config_read_end(uint64_t gen);
    并发发布时与外层槽的排空互相等待，因此需要「槽内/槽外」两套语义的入口
    用它在槽内走直接读、槽外才取槽。 */
 bool config_read_in_slot(void);
+/* 当前已发布代际（偶数；发布进行中为奇数）。给「键含代际」的派生缓存当标签用：
+   槽里存的是读到配置那一刻的代际，比对也必须用同一个计数器，不能用别的自增
+   量——发布是先换代际后换索引，只有这个值与被读到的配置严格同步。 */
+uint64_t config_current_gen(void);
 uint64_t config_publish_begin(void);
 void config_drain_readers(uint64_t old_gen);
 void config_publish_end(uint64_t old_gen);

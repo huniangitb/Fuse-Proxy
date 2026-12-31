@@ -27,6 +27,26 @@
 
 static volatile sig_atomic_t g_running = 1;
 
+/* QUERY_* 的行协议按冒号分段、按换行分命令：关键字里的 % : CR LF 必须先转义成
+   %XX（服务端 query_key_decode 原地还原），否则 a:b 会把 limit/offset 顶到错位
+   分段、换行等于往协议里注入一条新命令。返回 false = 关键字太长放不下。 */
+static int query_key_encode(const char* in, char* out, size_t cap) {
+    size_t w = 0;
+    for (const char* p = in; *p; p++) {
+        unsigned char c = (unsigned char)*p;
+        if (c == '%' || c == ':' || c == '\n' || c == '\r') {
+            if (w + 3 >= cap) return 0;
+            snprintf(out + w, cap - w, "%%%02X", c);
+            w += 3;
+        } else {
+            if (w + 1 >= cap) return 0;
+            out[w++] = (char)c;
+        }
+    }
+    out[w] = '\0';
+    return 1;
+}
+
 /* 配置根目录与主配置路径：默认编译期 CONFIG_DIR，可经 --config-dir 覆盖
    （与 rule_server 同名选项一致，测试可指向临时目录，无需写 /var/fuse-proxy）。
    g_main_conf 由 config_paths_init 在参数解析后填充。 */
@@ -110,42 +130,9 @@ static void json_api_error(bool api_mode, const char* cmd, const char* error_msg
 }
 
 /* ========== 配置文件读写辅助 ========== */
-/* /proc/<pid>/comm 是内核写死的任务名，PID 被回收后必然对不上，
-   比仅凭 kill(pid,0) 判活更可靠 */
-static bool proc_comm_is(int pid, const char* name) {
-    char path[64];
-    char buf[64];
-    snprintf(path, sizeof(path), "/proc/%d/comm", pid);
-    FILE* fp = fopen(path, "r");
-    if (!fp) return false;
-    bool match = false;
-    if (fgets(buf, sizeof(buf), fp)) {
-        size_t n = strlen(buf);
-        while (n > 0 && (buf[n - 1] == '\n' || buf[n - 1] == ' ')) buf[--n] = '\0';
-        match = (strcmp(buf, name) == 0);
-    }
-    fclose(fp);
-    return match;
-}
-
-static int read_proc_ppid(int pid) {
-    char path[64];
-    char buf[512];
-    snprintf(path, sizeof(path), "/proc/%d/stat", pid);
-    FILE* fp = fopen(path, "r");
-    if (!fp) return -1;
-    int ppid = -1;
-    if (fgets(buf, sizeof(buf), fp)) {
-        /* pid (comm) state ppid ...：comm 可能含空格与括号，从最后一个 ')' 往后数 */
-        char* rp = strrchr(buf, ')');
-        if (rp) {
-            int ppid_field = 0;
-            if (sscanf(rp + 1, " %*c %d", &ppid_field) == 1) ppid = ppid_field;
-        }
-    }
-    fclose(fp);
-    return ppid;
-}
+/* 进程身份（comm / PPid）一律走 nsp_util.h 的公共实现：收敛前这两件事在
+   log_ctl / rule_server / inject_target 各有手写副本（6 份 comm 读、4 份 stat
+   解析），有的不做任何校验就 atoi。 */
 
 /* 注入器 PID 一律从 /proc 现查：进程名由内核维护，进程退出即消失，
    不会像落盘的 PID 文件那样留下指向已回收进程的死号。
@@ -158,12 +145,12 @@ static int resolve_injector_pid(void) {
     int top = -1;
     int any = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || !proc_comm_is(pid, "injector")) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (!nsp_proc_comm_is(pid, "injector")) continue;
         if (any < 0) any = pid;
-        int ppid = read_proc_ppid(pid);
-        if (ppid > 0 && !proc_comm_is(ppid, "injector")) {
+        int ppid = nsp_proc_ppid(pid);
+        if (ppid > 0 && !nsp_proc_comm_is(ppid, "injector")) {
             top = pid;
             break;
         }
@@ -183,12 +170,12 @@ static int resolve_fuse_pid(void) {
     int top = -1;
     int any = -1;
     while ((de = readdir(d)) != NULL) {
-        if (de->d_name[0] < '0' || de->d_name[0] > '9') continue;
-        int pid = atoi(de->d_name);
-        if (pid <= 0 || !proc_comm_is(pid, "fuse_daemon")) continue;
+        int pid;
+        if (!nsp_proc_pid_name(de->d_name, &pid)) continue;
+        if (!nsp_proc_comm_is(pid, "fuse_daemon")) continue;
         if (any < 0) any = pid;
-        int ppid = read_proc_ppid(pid);
-        if (ppid > 0 && !proc_comm_is(ppid, "fuse_daemon")) {
+        int ppid = nsp_proc_ppid(pid);
+        if (ppid > 0 && !nsp_proc_comm_is(ppid, "fuse_daemon")) {
             top = pid;
             break;
         }
@@ -198,18 +185,27 @@ static int resolve_fuse_pid(void) {
 }
 
 /* 全局视图（nsp_global）是否已挂进本进程的挂载表：只做挂载存在性判断。 */
+/* 全局视图是否**有挂载记录**（不是"视图还健康"——那是 fuse.alive 的语义，
+   守护进程死后挂载记录与 fstype 都不变，只看这里会把死视图报成正常）。
+   行缓冲取 4096：mountinfo 的 overlay 行长可以到数百字节，512 会截断后半段的
+   source 字段，于是 nsp_global 落在被截掉的部分 → 明明挂着却报未挂。 */
+static int global_view_cb(const NspMountLine* ln, void* vctx) {
+    /* 收敛前是「整行同时含 fuse 与 nsp_global」的子串判定，路径里带这两个词就能
+       骗过它；现在只在 fstype/source 字段上判。这里只做状态上报，不参与「已替换」
+       对账——视图健康看 fuse.alive。 */
+    const bool fuse = strstr(ln->fstype, "fuse") || strstr(ln->source, "fuse");
+    const bool ours = strstr(ln->fstype, "nsp_global") || strstr(ln->source, "nsp_global");
+    if (!fuse || !ours) return 0;
+    *(bool*)vctx = true;
+    return 1; /* 命中即停 */
+}
+
 static bool global_view_mounted(void) {
-    FILE* fp = fopen("/proc/self/mountinfo", "r");
-    if (!fp) return false;
     bool mounted = false;
-    char line[512];
-    while (fgets(line, sizeof(line), fp)) {
-        if (strstr(line, "fuse") && strstr(line, "nsp_global")) {
-            mounted = true;
-            break;
-        }
-    }
-    fclose(fp);
+    /* 读取与字段解析走 nsp_util 的唯一实现（旧实现自带一份 fgets 循环，
+       行缓冲 512 → 4096 的修补也就一起消失了） */
+    if (nsp_mountinfo_scan((int)getpid(), nullptr, 0, global_view_cb, &mounted, nullptr) < 0)
+        return false;
     return mounted;
 }
 
@@ -1509,7 +1505,11 @@ int main(int argc, char* argv[]) {
         close(sock);
         return 1;
     }
-    char cmd[128];
+    /* 关键字转义后会变长（最多 3 倍），命令行缓冲相应放大；整行放不下时按失败
+       退出，不能把截断的行发出去——服务端只在见到换行时分发命令，截断行会被
+       当成半条命令丢掉，而客户端仍会以 0 退出。 */
+    char cmd[512];
+    int cw = 0;
     if (strstr(pos_args[0], "search") != NULL) {
         const char* key = "";
         const char* limit = "100";
@@ -1518,16 +1518,45 @@ int main(int argc, char* argv[]) {
         if (pos_idx > 2) limit = pos_args[2];
         if (pos_idx > 3) offset = pos_args[3];
         const char* level = level_arg ? level_arg : "-1";
-        snprintf(cmd, sizeof(cmd), "QUERY_%s:%s:%s:%s:%s\n",
-                 strstr(pos_args[0], "io") ? "IO" : "SYS", level, key, limit, offset);
+        char key_enc[192];
+        if (!query_key_encode(key, key_enc, sizeof(key_enc))) {
+            fprintf(stderr, "关键字过长（上限 %zu 字节）\n", sizeof(key_enc) / 3);
+            close(sock);
+            return 1;
+        }
+        cw = snprintf(cmd, sizeof(cmd), "QUERY_%s:%s:%s:%s:%s\n",
+                      strstr(pos_args[0], "io") ? "IO" : "SYS", level, key_enc, limit, offset);
+        if (cw < 0 || (size_t)cw >= sizeof(cmd)) {
+            fprintf(stderr, "命令行过长\n");
+            close(sock);
+            return 1;
+        }
     } else if (strstr(pos_args[0], "clear") != NULL) {
-        snprintf(cmd, sizeof(cmd), "CLEAR_%s\n", strstr(pos_args[0], "io") ? "IO" : "SYS");
+        /* 清空通道按整名精确匹配：旧实现只判「含 io 子串」，任何写错或未知的名字
+           都落到 SYS 分支，等于输入一个错词就把系统日志环与磁盘快照一起清掉。 */
+        const char* ch = strcmp(pos_args[0], "clear-io") == 0   ? "IO"
+                         : strcmp(pos_args[0], "clear-sys") == 0 ? "SYS"
+                                                                 : nullptr;
+        if (!ch) {
+            close(sock);
+            usage(argv[0]);
+            return 1;
+        }
+        cw = snprintf(cmd, sizeof(cmd), "CLEAR_%s\n", ch);
+        if (cw < 0 || (size_t)cw >= sizeof(cmd)) {
+            close(sock);
+            return 1;
+        }
     } else {
         close(sock);
         usage(argv[0]);
         return 1;
     }
-    write(sock, cmd, strlen(cmd));
+    /* 只发组装好的这一条：写与长度必须同源，否则上面两处校验形同虚设 */
+    if (write(sock, cmd, (size_t)cw) != (ssize_t)cw) {
+        close(sock);
+        return 1;
+    }
     shutdown(sock, SHUT_WR);
     struct pollfd pfd = {.fd = sock, .events = POLLIN};
     if (poll(&pfd, 1, 5000) <= 0) {
@@ -1543,6 +1572,7 @@ int main(int argc, char* argv[]) {
     }
     size_t total = 0;
     ssize_t n;
+    bool read_err = false;
     while ((n = read(sock, resp + total, cap - 1 - total)) > 0) {
         total += (size_t)n;
         if (total >= cap - 1) {
@@ -1555,6 +1585,20 @@ int main(int argc, char* argv[]) {
             }
             resp = tmp;
         }
+    }
+    if (n < 0) read_err = true;
+    /* 没有收到任何响应（含对端在处理命令前断开、读到一半出错）不能算成功：
+       清空/查询都靠服务端回执确认，凭「写进去了」就报成功会把没执行的清空
+       记成已执行（清理脚本据此继续往下走）。 */
+    if (total == 0 || read_err) {
+        if (read_err) {
+            fprintf(stderr, "读取响应失败：%s\n", strerror(errno));
+        } else {
+            fprintf(stderr, "服务端无响应\n");
+        }
+        free(resp);
+        close(sock);
+        return 1;
     }
     if (total > 0) {
         resp[total] = '\0';

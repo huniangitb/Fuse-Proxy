@@ -421,18 +421,12 @@ static void async_slot_release(AsyncCtx* ctx, int idx) {
     ctx->entries[idx].big = NULL;
 }
 
-static uint64_t persist_now_ms(void) {
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (uint64_t)ts.tv_sec * 1000u + (uint64_t)ts.tv_nsec / 1000000u;
-}
-
 static void persist_init_writer(PersistWriter* w, const char* name) {
     snprintf(w->path, sizeof(w->path), "%s/%s.log", LOG_DIR, name);
     snprintf(w->rot, sizeof(w->rot), "%s/%s.log.1", LOG_DIR, name);
     w->stage = malloc(PERSIST_STAGE_CAP);
     w->staged = 0;
-    w->last_flush_ms = persist_now_ms();
+    w->last_flush_ms = nsp_mono_ms();
     w->fail_until_ms = 0;
     w->generation = 0;
     atomic_store_explicit(&w->dropped, 0, memory_order_relaxed);
@@ -445,7 +439,7 @@ static void persist_init_writer(PersistWriter* w, const char* name) {
    persist_stage 收口——它在 flush 后仍放不下时按行拒收并计数（dropped）。 */
 static void persist_flush(PersistWriter* w) {
     if (!w->stage || w->staged == 0) return;
-    uint64_t now = persist_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (now < w->fail_until_ms) return;
     int fd = open(w->path, O_WRONLY | O_CREAT | O_APPEND | O_CLOEXEC, 0644);
     if (fd < 0) {
@@ -566,7 +560,7 @@ static void* persist_worker(void* unused) {
     nsp_set_thread_name("nsp_logdisk");
     PersistWriter* writers[2] = {&g_persist_io, &g_persist_sys};
     for (;;) {
-        uint64_t now = persist_now_ms(), deadline = 0;
+        uint64_t now = nsp_mono_ms(), deadline = 0;
         for (unsigned ch = 0; ch < 2; ch++) {
             PersistWriter* w = writers[ch];
             if (!w->stage || !w->staged) continue;
@@ -585,8 +579,10 @@ static void* persist_worker(void* unused) {
         bool stopping = g_persist_queue.stopping;
         if (!have_cmd && !clear_pending && !stopping && (!deadline || deadline > now)) {
             if (deadline) {
-                struct timespec ts = {.tv_sec = (time_t)(deadline / 1000u),
-                                      .tv_nsec = (long)(deadline % 1000u) * 1000000L};
+                /* 绝对单调毫秒 → timespec：该条件变量在 persist_worker_start 里
+                   显式设了 CLOCK_MONOTONIC，deadline 与它同源，别换成 REALTIME。 */
+                struct timespec ts = {0};
+                nsp_timespec_add_ms(&ts, (int64_t)deadline);
                 pthread_cond_timedwait(&g_persist_queue.ready, &g_persist_queue.lock, &ts);
             } else {
                 pthread_cond_wait(&g_persist_queue.ready, &g_persist_queue.lock);
@@ -607,7 +603,7 @@ static void* persist_worker(void* unused) {
                再接纳新代际；不会由旧排队行复活已清理文件。 */
             w->staged = 0;
             w->fail_until_ms = 0;
-            w->last_flush_ms = persist_now_ms();
+            w->last_flush_ms = nsp_mono_ms();
             unlink(w->path);
             unlink(w->rot);
             w->generation = generation[ch];
@@ -615,7 +611,7 @@ static void* persist_worker(void* unused) {
         if (have_cmd && cmd.generation == writers[cmd.channel]->generation)
             persist_append(writers[cmd.channel], &cmd);
         if (stopping && !have_cmd) break;
-        now = persist_now_ms();
+        now = nsp_mono_ms();
         for (unsigned ch = 0; ch < 2; ch++) {
             PersistWriter* w = writers[ch];
             if (w->staged && now - w->last_flush_ms >= PERSIST_LAZY_MS)
@@ -955,7 +951,7 @@ static void report_drops_once(void) {
     uint64_t batch_drop = atomic_load_explicit(&g_drop_batch, memory_order_relaxed);
     uint64_t drops = ring_drop + batch_drop + g_persist_io.dropped + g_persist_sys.dropped;
     if (drops == g_drop_reported) return;
-    uint64_t now = persist_now_ms();
+    uint64_t now = nsp_mono_ms();
     if (g_drop_report_ms != 0 && now - g_drop_report_ms < DROP_REPORT_INTERVAL_MS) return;
     g_drop_reported = drops;
     g_drop_report_ms = now;
@@ -1250,6 +1246,13 @@ static void load_ignore_rules() {
             }
             if (op_mask == 0) op_mask = ~0;
             if (path[0] != '/' && path[0] != '*') continue;
+            /* 非通配规则的尾斜杠在这里摘掉（"/" 本身除外）：前缀判定在整段前缀
+               之后还要一个路径边界，留着尾斜杠时边界字符就是下一段的第一个
+               字母，"/x/Documents/" 再也匹配不到 "/x/Documents/a.txt"。 */
+            if (!strpbrk(path, "*?[]")) {
+                size_t plen = strlen(path);
+                while (plen > 1 && path[plen - 1] == '/') path[--plen] = '\0';
+            }
             IgnoreRule* rule = malloc(sizeof(IgnoreRule));
             rule->op_mask = op_mask;
             rule->path_prefix = strdup(path);
@@ -1298,7 +1301,9 @@ static bool should_ignore_io(const char* line) {
                     break;
                 }
             } else {
-                if (strncmp(path_buf, rule->path_prefix, strlen(rule->path_prefix)) == 0) {
+                /* 前缀必须带边界（旧写法只比 strlen 前缀：忽略 /x/Documents 会把
+                   /x/Documents2 下的事件一起吃掉） */
+                if (nsp_path_under_or_eq(path_buf, rule->path_prefix)) {
                     ignore = true;
                     break;
                 }
@@ -1313,7 +1318,23 @@ static bool search_hit(int level, const char* msg, const char* key, int level_fi
            (!key || key[0] == '\0' || strstr(msg, key));
 }
 
-static void search_emit_line(int fd, time_t t, int level, const char* msg, const char* log_type) {
+/* 缓冲区套接字上的短写必须补写：漏掉的行会让 DONE 里的 remaining 与实际
+   发出的行数对不上，客户端翻页就会跳过记录。返回 false = 对端已不接收。 */
+static bool search_write_all(int fd, const char* buf, size_t len) {
+    size_t off = 0;
+    while (off < len) {
+        ssize_t n = write(fd, buf + off, len - off);
+        if (n > 0) {
+            off += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) continue;
+        return false;
+    }
+    return true;
+}
+
+static bool search_emit_line(int fd, time_t t, int level, const char* msg, const char* log_type) {
     char line[MAX_MSG_LEN + 128];
     struct tm tm_info;
     localtime_r(&t, &tm_info);
@@ -1327,7 +1348,8 @@ static void search_emit_line(int fd, time_t t, int level, const char* msg, const
     } else {
         len = snprintf(line, sizeof(line), "%s|%s\n", time_buf, msg);
     }
-    write(fd, line, len);
+    if (len < 0 || (size_t)len >= sizeof(line)) return false;
+    return search_write_all(fd, line, (size_t)len);
 }
 
 /* 分页查询：内存环（newest→oldest）在前、落盘快照（newest→oldest）在后，
@@ -1357,8 +1379,9 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
             if (skip_count < offset)
                 skip_count++;
             else {
-                search_emit_line(fd, buf->data[idx].t, buf->data[idx].level, buf->data[idx].msg,
-                                 log_type);
+                if (!search_emit_line(fd, buf->data[idx].t, buf->data[idx].level,
+                                      buf->data[idx].msg, log_type))
+                    return; /* 对端已断：不再往下数，也不发 DONE */
                 sent_count++;
             }
         }
@@ -1370,8 +1393,9 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
                 if (skip_count < offset)
                     skip_count++;
                 else {
-                    search_emit_line(fd, disk->data[i].t, disk->data[i].level, disk->data[i].msg,
-                                     log_type);
+                    if (!search_emit_line(fd, disk->data[i].t, disk->data[i].level,
+                                          disk->data[i].msg, log_type))
+                        return;
                     sent_count++;
                 }
             }
@@ -1380,8 +1404,8 @@ static void search_log_paged(int fd, LogBuffer* buf, const DiskLogBuf* disk, con
     (void)log_type; /* 保留参数供行格式分支使用；overflow 查询已移除 */
     int remaining = total_matched - (offset + sent_count);
     if (remaining < 0) remaining = 0;
-    snprintf(line, sizeof(line), "DONE|%d|%d\n", total_matched, remaining);
-    write(fd, line, strlen(line));
+    int dlen = snprintf(line, sizeof(line), "DONE|%d|%d\n", total_matched, remaining);
+    if (dlen > 0 && (size_t)dlen < sizeof(line)) (void)search_write_all(fd, line, (size_t)dlen);
 }
 static void add_active_client(ClientCtx* ctx) {
     ctx->next = g_active_clients;
@@ -1783,8 +1807,7 @@ static void handle_client_timeout_tick(int timer_fd) {
     while (curr_chk) {
         ClientCtx* next_chk = curr_chk->next;
         if (!curr_chk->is_streaming) {
-            long elapsed_ms = (now.tv_sec - curr_chk->start_time.tv_sec) * 1000 +
-                              (now.tv_nsec - curr_chk->start_time.tv_nsec) / 1000000;
+            long elapsed_ms = (long)nsp_timespec_delta_ms(&curr_chk->start_time, &now);
             if (elapsed_ms >= 500) {
                 epoll_ctl(g_epoll_fd, EPOLL_CTL_DEL, curr_chk->fd, nullptr);
                 close(curr_chk->fd);

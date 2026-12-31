@@ -59,8 +59,23 @@ enum {
    访问，不必进入该命名空间。判据只有 statfs：它必然落到超级块、不被属性缓存挡住。 */
 int ns_mount_conn_state(int pid, const char* mount_point);
 
-/* 该路径当前是不是 FUSE 挂载：statfs 一次判 f_type，不经 /proc、不受属性缓存影响。
-   路径按调用方所在命名空间解析（跨 ns 场景由调用方自己拼 /proc/<pid>/root 前缀）。 */
+/* 路径文件系统类型探测的三态结果。合并挂载的两次预检都要区分「非 FUSE」与
+   「探测本身失败」：前者是 ROM 的传播还没把 FUSE 带进来（等重试），后者可能是
+   SELinux 拒绝（EACCES）或底层 IO 错（EIO）——那类重试一万次也一样，必须按失败
+   报出来，不能因为走了后台通道就被降成 DEBUG。 */
+enum {
+    NS_FS_PROBE_FAILED = -1, /* statfs 失败：err 里是 errno */
+    NS_FS_NONFUSE = 0,       /* 读到了，不是 FUSE */
+    NS_FS_FUSE = 1,          /* 读到了，是 FUSE */
+};
+
+/* statfs 一次判类型，不经 /proc、不受属性缓存影响。err_out 可为 NULL，仅在返回
+   NS_FS_PROBE_FAILED 时被写入 errno（其余情况写 0）。 */
+int ns_path_fs_probe(const char* path, int* err_out);
+
+/* 该路径当前是不是 FUSE 挂载。只关心「是/不是」的调用方用这个；需要保留 errno
+   的预检用 ns_path_fs_probe。路径按调用方所在命名空间解析（跨 ns 场景由调用方
+   自己拼 /proc/<pid>/root 前缀）。 */
 bool ns_path_is_fuse_mount(const char* path);
 
 /* 修复判据：目标进程已挂着项目 FUSE（has_project_fuse，来自挂载状态探测）**且**该挂载

@@ -6,7 +6,7 @@
 #   1. 从 Android 交叉构建目录同步最新二进制到模块骨架目录
 #   2. 同步模块 .rules 规则类型注册文件与 conf 配置
 #   3. 设置可执行权限（0755）
-#   4. 自动写入版本号到 module.prop（非发布模式一律写当前仓库提交哈希；
+#   4. 自动写入版本号到 module.prop（非发布模式一律写当前分支提交数；
 #      --release 发布模式用 -v 指定的版本号，默认 2.0）
 #   5. 打包为模块 zip（保留可执行权限位，无系统 zip 依赖）
 #   6. 打包后自动验证（文件数/关键文件/权限位）
@@ -20,13 +20,13 @@
 #   -b, --build-dir <dir>    Android 交叉构建目录（默认 $REPO/build_android）
 #   -r, --rules-dir <dir>    模块 .rules 注册文件源目录（默认 $REPO/src/modules）
 #   -c, --conf-dir <dir>     conf 配置源目录（默认 $REPO/conf）
-#   -o, --out <file>         输出 zip 路径（默认 $HOME/ftp/upload/Namespace-Proxy-<git校验码>.zip）
+#   -o, --out <file>         输出 zip 路径（默认 $HOME/ftp/upload/Namespace-Proxy-<当前分支提交数>.zip）
 #   -v, --version <str>      版本号（仅发布模式生效，默认 2.0；非发布模式
-#                            version 一律写当前仓库提交哈希，-v 被忽略）
+#                            version 一律写当前分支提交数，-v 被忽略）
 #   -s, --symbols-dir <dir>  unstripped 符号构建目录（默认 $REPO/build_android_sym；
 #                            存在则额外产出 <输出名>-symbols.zip，供崩溃 addr2line 归因）
 #   --skip-symbols           跳过符号包（即使符号目录存在也不打包）
-#   --release                发布模式：输出名用版本号（默认非发布用 git 提交校验码）
+#   --release                发布模式：输出名用版本号（默认非发布用当前分支提交数）
 #   -h, --help               显示本帮助
 #
 # 符号构建目录制备（与主构建同 cross-file、同源码，仅保留符号）：
@@ -60,8 +60,8 @@ RULES_DIR="${RULES_DIR:-$REPO_DIR/src/modules}"
 CONF_DIR_SRC="${CONF_DIR_SRC:-$REPO_DIR/conf}"
 OUT_ZIP="${OUT_ZIP:-}"               # 输出 zip 路径（未指定时自动生成）
 [[ -n "${MODULE_VERSION:-}" ]] && MODULE_VERSION_SET=1  # 环境变量显式给了 MODULE_VERSION 也视为显式指定
-MODULE_VERSION="${MODULE_VERSION:-2.0}"  # 模块版本号：发布模式写入 module.prop；非发布模式强制用提交哈希
-RELEASE_MODE="${RELEASE_MODE:-0}"    # 发布模式（--release）：输出名用版本号；默认用 git 提交校验码
+MODULE_VERSION="${MODULE_VERSION:-2.0}"  # 模块版本号：发布模式写入 module.prop；非发布模式强制用当前分支提交数
+RELEASE_MODE="${RELEASE_MODE:-0}"    # 发布模式（--release）：输出名用版本号；默认用当前分支提交数
 SYMBOLS_DIR="${SYMBOLS_DIR:-$REPO_DIR/build_android_sym}"  # unstripped 符号构建目录
 SKIP_SYMBOLS="${SKIP_SYMBOLS:-0}"    # --skip-symbols 置 1 跳过符号包
 
@@ -88,22 +88,23 @@ done
 
 [[ -n "$MODULE_DIR" ]] || { echo "错误: 须用 -m 或 MODULE_DIR 指定模块骨架目录" >&2; exit 1; }
 
-# 非发布模式：module.prop 的 version 一律写当前仓库提交哈希（-v 被忽略）
+# 非发布模式：module.prop 的 version 一律写当前分支提交数（-v 被忽略）
+# 用 git rev-list --count HEAD 而非长哈希，用户看到的版本号是递增整数。
 if [[ "$RELEASE_MODE" != "1" ]]; then
-    GIT_SHA="$(git -C "$REPO_DIR" rev-parse HEAD 2>/dev/null || echo unknown)"
-    [[ -n "${MODULE_VERSION_SET:-}" && "$MODULE_VERSION" != "$GIT_SHA" ]] && \
-        echo "警告: 非发布模式下 -v/$MODULE_VERSION 被忽略，version 使用提交哈希" >&2
-    MODULE_VERSION="$GIT_SHA"
+    COMMIT_COUNT="$(git -C "$REPO_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
+    [[ -n "${MODULE_VERSION_SET:-}" && "$MODULE_VERSION" != "$COMMIT_COUNT" ]] && \
+        echo "警告: 非发布模式下 -v/$MODULE_VERSION 被忽略，version 使用当前分支提交数" >&2
+    MODULE_VERSION="$COMMIT_COUNT"
 fi
 
 # 输出名：显式 -o 优先；未指定时——
 #   发布模式（--release）：Namespace-Proxy-<版本号>.zip
-#   默认（非发布）：Namespace-Proxy-<git 提交校验码>.zip（git rev-parse --short HEAD）
+#   默认（非发布）：Namespace-Proxy-<当前分支提交数>.zip（git rev-list --count HEAD）
 if [[ -z "$OUT_ZIP" ]]; then
     if [[ "$RELEASE_MODE" == "1" ]]; then
         OUT_ZIP="$HOME/ftp/upload/Namespace-Proxy-$MODULE_VERSION.zip"
     else
-        OUT_ZIP="$HOME/ftp/upload/Namespace-Proxy-$(git -C "$REPO_DIR" rev-parse --short HEAD 2>/dev/null || echo unknown).zip"
+        OUT_ZIP="$HOME/ftp/upload/Namespace-Proxy-${MODULE_VERSION}.zip"
     fi
 fi
 
@@ -236,14 +237,14 @@ echo "== 自动设置模块版本号: $MODULE_VERSION ..."
 sed -i "s#^version=.*#version=$MODULE_VERSION#" "$MODULE_DIR/module.prop"
 grep -q '^version=' "$MODULE_DIR/module.prop" || { echo "错误: module.prop 缺少 version 行" >&2; exit 1; }
 
-# versionCode 实时跟随仓库提交数量（git rev-list --count HEAD），缺失则追加
+# versionCode 与 version 同源：都取当前分支提交数，缺失则追加
 VERCODE="$(git -C "$REPO_DIR" rev-list --count HEAD 2>/dev/null || echo 1)"
 if grep -q '^versionCode=' "$MODULE_DIR/module.prop"; then
     sed -i "s#^versionCode=.*#versionCode=$VERCODE#" "$MODULE_DIR/module.prop"
 else
     echo "versionCode=$VERCODE" >> "$MODULE_DIR/module.prop"
 fi
-echo "== versionCode=$VERCODE (仓库提交数)"
+echo "== versionCode=$VERCODE (当前分支提交数)"
 
 # name 字段：非发布模式追加 -Test，发布模式还原（区分测试包与发布包，幂等）
 if [[ "$RELEASE_MODE" == "1" ]]; then
