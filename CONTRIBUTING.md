@@ -259,7 +259,9 @@ python3 scripts/commit_msg.py wrap .git/COMMIT_EDITMSG         # 只折行，不
 ### 5.7 正式发布（版本 tag + GitHub Release）
 
 `dev` 上的自动预发布（`v<提交数>`、`--prerelease`、名称带 `-Test`）只是测试包。
-正式版从 `main` 出，版本号写死（如 `V2.0`），资产含符号包：
+正式版从 `main` 出，版本号写死，资产含符号包。版本号按 `V2.x.y`：主版本 `2`
+固定；`x` 只在功能性变更时递增，`y` 只在缺陷修复时递增（只含缺陷修复的版本
+为 `V2.0.1`）：
 
 1. `dev → main` 开 PR 并用**常规 merge commit** 合入（`gh pr merge --merge`），
    不要把 `dev` squash 进 `main`（§1.1）。
